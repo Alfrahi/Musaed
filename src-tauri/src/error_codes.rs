@@ -52,7 +52,6 @@ pub const RAG_NOT_FOUND: &str = "RAG_NOT_FOUND";
 pub const RAG_FETCH_ERROR: &str = "RAG_FETCH_ERROR";
 pub const RAG_LIST_ERROR: &str = "RAG_LIST_ERROR";
 pub const RAG_SEARCH_ERROR: &str = "RAG_SEARCH_ERROR";
-pub const RAG_STATS_ERROR: &str = "RAG_STATS_ERROR";
 pub const RAG_VALIDATION_ERROR: &str = "RAG_VALIDATION_ERROR";
 pub const RAG_ALREADY_INDEXING: &str = "RAG_ALREADY_INDEXING";
 pub const RAG_INDEX_ERROR: &str = "RAG_INDEX_ERROR";
@@ -66,7 +65,6 @@ pub const CONVERSATION_DELETE_ERROR: &str = "CONVERSATION_DELETE_ERROR";
 pub const CONVERSATION_UPDATE_ERROR: &str = "CONVERSATION_UPDATE_ERROR";
 pub const MESSAGE_APPEND_ERROR: &str = "MESSAGE_APPEND_ERROR";
 pub const MESSAGE_DELETE_ERROR: &str = "MESSAGE_DELETE_ERROR";
-pub const CONVERSATION_LOCK_ERROR: &str = "CONVERSATION_LOCK_ERROR";
 pub const CONVERSATION_SEARCH_ERROR: &str = "CONVERSATION_SEARCH_ERROR";
 
 // ── Dialog ────────────────────────────────────────────
@@ -84,9 +82,6 @@ pub const MENU_BAR_ERROR: &str = "MENU_BAR_ERROR";
 // ── URL Opener ────────────────────────────────────────
 pub const URL_BLOCKED: &str = "URL_BLOCKED";
 pub const OPEN_URL_ERROR: &str = "OPEN_URL_ERROR";
-
-// ── Export ────────────────────────────────────────────
-pub const EXPORT_ERROR: &str = "EXPORT_ERROR";
 
 // ── Migration ─────────────────────────────────────────
 pub const MIGRATION_ERROR: &str = "MIGRATION_ERROR";
@@ -146,7 +141,6 @@ mod tests {
             RAG_FETCH_ERROR,
             RAG_LIST_ERROR,
             RAG_SEARCH_ERROR,
-            RAG_STATS_ERROR,
             RAG_VALIDATION_ERROR,
             RAG_ALREADY_INDEXING,
             RAG_INDEX_ERROR,
@@ -159,7 +153,6 @@ mod tests {
             CONVERSATION_UPDATE_ERROR,
             MESSAGE_APPEND_ERROR,
             MESSAGE_DELETE_ERROR,
-            CONVERSATION_LOCK_ERROR,
             CONVERSATION_SEARCH_ERROR,
             INTERNAL_ERROR,
             ABORTED,

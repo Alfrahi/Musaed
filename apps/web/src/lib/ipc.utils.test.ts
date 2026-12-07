@@ -23,9 +23,10 @@ describe('IPC utility functions', () => {
     expect(isValidOllamaUrl('not-a-url')).toBe(false);
   });
 
-  it('sanitizeOllamaUrl strips path and query', () => {
+  it('sanitizeOllamaUrl strips path and query, and fails closed', () => {
     const url = 'http://localhost:11434/api/v1?foo=bar#section';
     expect(sanitizeOllamaUrl(url)).toBe('http://localhost:11434');
-    expect(sanitizeOllamaUrl('invalid')).toBe('invalid');
+    // Fails closed — never echoes unparseable input (audit M-1).
+    expect(sanitizeOllamaUrl('invalid')).toBe('');
   });
 });

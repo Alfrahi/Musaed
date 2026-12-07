@@ -159,6 +159,16 @@
         "status": "الحالة"
       }
     },
+    "backendMetrics": {
+      "title": "أداء الواجهة الخلفية",
+      "description": "زمن الاستجابة في الطبقة الأصلية للمحادثة وبحث RAG وفهرسة RAG، يُقاس في Rust ويُصفَّر عند كل لقطة.",
+      "noSamples": "لا توجد عينات منذ آخر لقطة.",
+      "samples": "{count} عينة",
+      "chatLatency": "المحادثة — زمن أول رمز",
+      "searchLatency": "بحث RAG",
+      "ragIndex": "فهرسة RAG",
+      "ms": "{ms} مللي ثانية"
+    },
     "searchPlaceholder": "البحث في الإعدادات...",
     "resetPreferences": "إعادة ضبط التفضيلات",
     "confirmReset": "هل أنت متأكد من إعادة جميع الإعدادات إلى وضعها الافتراضي؟ لن يتأثر سجل المحادثات.",
@@ -429,12 +439,12 @@
     },
     "tooltip": {
       "idle": "مُساعد",
-      "active": "مُساعد — {{tasks}} مهام نشطة"
+      "active": "مُساعد — {tasks} مهام نشطة"
     },
     "taskKind": {
-      "chat": "{{count}} بث محادثة",
-      "modelPull": "{{count}} تنزيل نموذج",
-      "ragIndex": "{{count}} مهمة فهرسة"
+      "chat": "{count} بث محادثة",
+      "modelPull": "{count} تنزيل نموذج",
+      "ragIndex": "{count} مهمة فهرسة"
     },
     "notification": {
       "minimizedToTray": "تم تصغير مُساعد إلى شريط النظام — المهام الخلفية لا تزال تعمل."

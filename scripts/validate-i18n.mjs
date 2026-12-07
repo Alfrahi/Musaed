@@ -9,6 +9,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getLeafKeys, compareParity } from './i18n-parity.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const LOCALES_DIR = resolve(__dirname, '..', 'apps', 'web', 'locales');
@@ -29,34 +30,13 @@ function loadDict(lang) {
   return JSON.parse(raw);
 }
 
-/**
- * Recursively collect all leaf keys with dot-separated paths.
- * @param {unknown} obj
- * @param {string} prefix
- * @returns {string[]}
- */
-function getLeafKeys(obj, prefix = '') {
-  if (Array.isArray(obj)) return [];
-  if (typeof obj !== 'object' || obj === null) return [prefix];
-
-  return Object.keys(obj).reduce((acc, key) => {
-    const fullKey = prefix ? `${prefix}.${key}` : key;
-    const value = obj[key];
-    return [...acc, ...getLeafKeys(value, fullKey)];
-  }, []);
-}
-
 // ── Validation 1: Key parity ───────────────────────────────
 
 function validateKeyParity() {
   const en = loadDict('en');
   const ar = loadDict('ar');
 
-  const enKeys = getLeafKeys(en);
-  const arKeys = getLeafKeys(ar);
-
-  const missingInAr = enKeys.filter((k) => !arKeys.includes(k));
-  const missingInEn = arKeys.filter((k) => !enKeys.includes(k));
+  const { missingInAr, missingInEn } = compareParity(en, ar);
 
   if (missingInAr.length === 0 && missingInEn.length === 0) {
     console.log('✅ Key parity: en.json and ar.json are synchronized.');

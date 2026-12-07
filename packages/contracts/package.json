@@ -17,5 +17,8 @@
     "type-check": "tsc --noEmit",
     "docs": "typedoc",
     "docs:serve": "npx serve docs"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
   }
 }

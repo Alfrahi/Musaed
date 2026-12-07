@@ -1,24 +1,20 @@
 import en from '../locales/en.json';
 import ar from '../locales/ar.json';
+// Shared leaf-key walk from the repo root's scripts/ directory — same
+// cross-workspace pattern as ../../eslint.config.mjs; requires a full
+// workspace checkout (audit finding 8).
+import { getLeafKeys } from '../../../scripts/i18n-parity.mjs';
+import { writeFileSync } from 'fs';
+import { logger } from '@/lib/logger';
+import path from 'path';
 
 type Dictionary = { [key: string]: string | Dictionary | string[] };
 const enAny = en as Dictionary;
 const arAny = ar as Dictionary;
 
-function getKeys(obj: Dictionary, prefix = ''): string[] {
-  return Object.keys(obj).reduce((res: string[], el) => {
-    const value = obj[el];
-    if (Array.isArray(value)) {
-      return res;
-    } else if (typeof value === 'object' && value !== null) {
-      return [...res, ...getKeys(value, prefix + el + '.')];
-    }
-    return [...res, prefix + el];
-  }, []);
-}
-
-const enKeys = new Set(getKeys(en));
-const arKeys = new Set(getKeys(ar));
+// Leaf-key walk shared with the root validator (audit finding DUP-06).
+const enKeys = new Set(getLeafKeys(en));
+const arKeys = new Set(getLeafKeys(ar));
 
 // Add missing keys with empty string values
 for (const key of [...enKeys].filter((k) => !arKeys.has(k))) {
@@ -28,9 +24,6 @@ for (const key of [...arKeys].filter((k) => !enKeys.has(k))) {
   enAny[key] = '';
 }
 
-import { writeFileSync } from 'fs';
-import { logger } from '@/lib/logger';
-import path from 'path';
 const enPath = path.resolve(__dirname, '../locales/en.json');
 const arPath = path.resolve(__dirname, '../locales/ar.json');
 writeFileSync(enPath, JSON.stringify(en, null, 2));

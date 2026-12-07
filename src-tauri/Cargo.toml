@@ -65,9 +65,6 @@ tree-sitter-cpp = "0.23"
 tree-sitter-json = "0.24"
 tree-sitter-yaml = "0.7"
 
-# RAG — Language detection for BM25
-# (removed: whatlang was unused — see bm25.rs tokenize)
-
 # RAG — Hashing for content deduplication
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 

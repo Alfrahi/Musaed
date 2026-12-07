@@ -4,12 +4,14 @@ import { useEffect } from 'react';
 import { useSettingsStore } from '@/store/settings-store';
 import { useIsHydrated } from '@/store/hooks';
 import { useNativeUX } from '@/hooks/useNativeUX';
+import { useNativeMenuBar } from '@/hooks/useNativeMenuBar';
 
 const DirectionProvider = ({ children }: { children: React.ReactNode }) => {
   const globalSettings = useSettingsStore((s) => s.globalSettings);
   const isHydrated = useIsHydrated();
 
   useNativeUX();
+  useNativeMenuBar();
 
   // Layout synchronization
   useEffect(() => {

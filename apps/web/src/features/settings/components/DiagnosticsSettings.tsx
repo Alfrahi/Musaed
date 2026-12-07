@@ -6,6 +6,7 @@ import { useLanguage } from '@/store/settings-store';
 import { useTranslation } from '@/lib/i18n';
 import LogViewer from './LogViewer';
 import IpcLatencyPanel from './IpcLatencyPanel';
+import BackendMetricsPanel from './BackendMetricsPanel';
 
 const DiagnosticsSettings = () => {
   const [isLogViewerOpen, setIsLogViewerOpen] = useState(false);
@@ -29,6 +30,7 @@ const DiagnosticsSettings = () => {
           </button>
         </div>
         <IpcLatencyPanel />
+        <BackendMetricsPanel />
       </div>
       <LogViewer isOpen={isLogViewerOpen} onClose={() => setIsLogViewerOpen(false)} />
     </>

@@ -49,7 +49,6 @@ export enum BackendErrorCode {
   RagFetchError = 'RAG_FETCH_ERROR',
   RagListError = 'RAG_LIST_ERROR',
   RagSearchError = 'RAG_SEARCH_ERROR',
-  RagStatsError = 'RAG_STATS_ERROR',
   RagValidationError = 'RAG_VALIDATION_ERROR',
   RagAlreadyIndexing = 'RAG_ALREADY_INDEXING',
   RagIndexError = 'RAG_INDEX_ERROR',
@@ -63,7 +62,6 @@ export enum BackendErrorCode {
   ConversationUpdateError = 'CONVERSATION_UPDATE_ERROR',
   MessageAppendError = 'MESSAGE_APPEND_ERROR',
   MessageDeleteError = 'MESSAGE_DELETE_ERROR',
-  ConversationLockError = 'CONVERSATION_LOCK_ERROR',
 
   // ── Dialog ────────────────────────────────────────────
   DialogError = 'DIALOG_ERROR',
@@ -77,9 +75,6 @@ export enum BackendErrorCode {
   // ── URL Opener ────────────────────────────────────────
   UrlBlocked = 'URL_BLOCKED',
   OpenUrlError = 'OPEN_URL_ERROR',
-
-  // ── Export ────────────────────────────────────────────
-  ExportError = 'EXPORT_ERROR',
 
   // ── Migration ─────────────────────────────────────────
   MigrationError = 'MIGRATION_ERROR',

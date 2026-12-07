@@ -1,4 +1,8 @@
 //! BM25 ranking for hybrid search in RAG.
+//!
+//! Note: a language-detection dependency (`whatlang`) was previously evaluated
+//! for the [`BM25::tokenize`] pipeline and removed as unused — tokenization is
+//! language-agnostic here, so no language identifier is required.
 
 use std::collections::HashMap;
 

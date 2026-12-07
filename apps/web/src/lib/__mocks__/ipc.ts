@@ -1,105 +1,28 @@
 import { vi } from 'vitest';
+import { IPC_LATENCY_BUDGETS } from '@musaed/contracts';
 
-// Mock IPC modules
-export const store = {
-  load: vi.fn().mockResolvedValue({
-    get: vi.fn().mockResolvedValue(null),
-    set: vi.fn().mockResolvedValue(undefined),
-    save: vi.fn().mockResolvedValue(undefined),
-    delete: vi.fn().mockResolvedValue(true),
-  }),
-};
+/**
+ * Test mock for `@/lib/ipc`, installed globally by `vitest.setup.ts` via
+ * `vi.mock('./src/lib/ipc', ...)`.
+ *
+ * PARITY RULE: this file must mirror the real module's export surface
+ * (`lib/ipc.ts` barrel + `lib/ipc/transport.ts`) — every exported symbol the
+ * real module has is mocked here, and no phantom symbols exist that the real
+ * module lacks. Tests needing the real implementation opt out with
+ * `vi.unmock('@/lib/ipc')` (see `ipc.latency.test.ts`).
+ */
 
-// Command-based store API used by createTauriStorage. Without this export
-// every persisted-store write in component tests throws "No storeApi export
-// is defined on the ipc mock", which tauri-storage logs as a fire-and-forget
-// console.error that can outlive the test file and flake the worker-teardown
-// RPC ("Closing rpc while onUserConsoleLog was pending").
-export const storeApi = {
-  load: vi.fn().mockResolvedValue(true),
-  get: vi.fn().mockResolvedValue(null),
-  set: vi.fn().mockResolvedValue(true),
-  save: vi.fn().mockResolvedValue(true),
-  delete: vi.fn().mockResolvedValue(true),
-};
+// ── transport: core dispatch ────────────────────────────────────────────
+export const callInternal = vi.fn().mockResolvedValue(null);
+export const listen = vi.fn().mockResolvedValue(() => {});
+export const listenDragDrop = vi.fn().mockResolvedValue(() => {});
 
-export const logger = {
-  log: vi.fn(),
-  error: vi.fn(),
-  warn: vi.fn(),
-};
-
+// ── transport: platform guards / URL policy ─────────────────────────────
 export const checkIsTauri = vi.fn().mockReturnValue(true);
-
 export const isValidOllamaUrl = vi.fn().mockReturnValue(true);
 export const sanitizeOllamaUrl = vi.fn().mockImplementation((url: string) => url);
 
-// Mock chatApi
-export const chatApi = {
-  chat: vi.fn().mockResolvedValue(true),
-  abort: vi.fn().mockResolvedValue(undefined),
-};
-
-// Mock titleApi
-export const titleApi = {
-  generate: vi.fn().mockResolvedValue(''),
-};
-
-// Mock ollamaApi
-export const ollamaApi = {
-  getModels: vi.fn().mockResolvedValue([
-    { name: 'llama3', size: 1000, digest: 'abc123' },
-    { name: 'mistral', size: 2000, digest: 'def456' },
-  ]),
-  deleteModel: vi.fn().mockResolvedValue(true),
-  pullModel: vi.fn().mockResolvedValue(undefined),
-  checkHealth: vi.fn().mockResolvedValue(null),
-  verifyService: vi.fn().mockResolvedValue('ok'),
-  downloadModel: vi.fn().mockResolvedValue(true),
-  abortPull: vi.fn().mockResolvedValue(undefined),
-};
-
-// Mock ragApi
-export const ragApi = {
-  search: vi.fn().mockResolvedValue([]),
-  assembleContext: vi
-    .fn()
-    .mockResolvedValue({ assembled_context: '', citations: [], token_count: 0 }),
-  addProject: vi.fn().mockResolvedValue(null),
-  removeProject: vi.fn().mockResolvedValue(true),
-  updateProject: vi.fn().mockResolvedValue(null),
-  listProjects: vi.fn().mockResolvedValue([]),
-  indexProject: vi.fn().mockResolvedValue(true),
-  abortIndex: vi.fn().mockResolvedValue(true),
-  reindexProject: vi.fn().mockResolvedValue(true),
-  getFileChunks: vi.fn().mockResolvedValue([]),
-  setEmbeddingModel: vi.fn().mockResolvedValue(true),
-  getProjects: vi.fn().mockResolvedValue([]),
-  createProject: vi.fn().mockResolvedValue(true),
-  deleteProject: vi.fn().mockResolvedValue(true),
-};
-
-// Mock logApi
-export const logApi = {
-  append: vi.fn(),
-  clear: vi.fn().mockResolvedValue(null),
-};
-
-// Mock traceApi
-export const traceApi = {
-  append: vi.fn().mockResolvedValue(undefined),
-  start: vi.fn().mockResolvedValue(null),
-  complete: vi.fn().mockResolvedValue(undefined),
-  getContext: vi.fn().mockResolvedValue(null),
-};
-
-// ── IPC latency budget mock state ────────────────────────────────────────
-// The latency layer tracks per-command call/violation counters and dispatches
-// structured trace entries when a budget is exceeded. Tests that exercise
-// `recordIpcLatency` (via `ipc.latency.test.ts`) opt out of this global mock
-// with `vi.unmock('@/lib/ipc')` and import the real implementation; the stubs
-// below exist so component tests that pull `@/lib/ipc` indirectly (through
-// settings hooks, LogViewer, etc.) do not crash on missing exports.
+// ── transport: latency stats (mirrors real in-process state shape) ──────
 export interface IpcViolationRecord {
   traceId: string;
   timestamp: string;
@@ -109,23 +32,31 @@ export interface IpcViolationRecord {
   overagePct: number;
 }
 
-const mockIpcStats = {
+export interface IpcCallStat {
+  command: string;
+  latencyMs: number;
+  budgetMs: number;
+  status: 'ok' | 'violation';
+}
+
+export interface IpcStats {
+  callCount: number;
+  violationCount: number;
+  calls: IpcCallStat[];
+}
+
+export type LatencyStats = IpcStats;
+
+const mockIpcStats: IpcStats = {
   callCount: 0,
   violationCount: 0,
-  calls: [] as Array<{
-    command: string;
-    latencyMs: number;
-    budgetMs: number;
-    status: 'ok' | 'violation';
-  }>,
+  calls: [],
 };
+
 const ipcViolationSubscribers = new Set<() => void>();
 
 export const ipcStats = mockIpcStats;
-export type IpcStats = typeof mockIpcStats;
-export type LatencyStats = typeof mockIpcStats;
-
-export const snapshotIpcStats = vi.fn(() => ({
+export const snapshotIpcStats = vi.fn((): IpcStats => ({
   callCount: mockIpcStats.callCount,
   violationCount: mockIpcStats.violationCount,
   calls: [...mockIpcStats.calls],
@@ -135,7 +66,6 @@ export const resetIpcStats = vi.fn(() => {
   mockIpcStats.violationCount = 0;
   mockIpcStats.calls.length = 0;
 });
-
 export const getIpcViolations = vi.fn((): IpcViolationRecord[] => []);
 export const getIpcViolationsSince = vi.fn((_traceId: string): IpcViolationRecord[] => []);
 export const resetIpcViolations = vi.fn(() => undefined);
@@ -146,28 +76,110 @@ export function subscribeIpcViolations(listener: () => void): () => void {
   };
 }
 
-// Mock dialogApi
-export const dialogApi = {
-  ask: vi.fn().mockResolvedValue(true),
+// Static shared constant — re-exported verbatim so budget assertions in
+// component tests see the production values.
+export { IPC_LATENCY_BUDGETS };
+
+// ── ollamaApi (lib/ipc/ollama.ts) ───────────────────────────────────────
+export const ollamaApi = {
+  getModels: vi.fn().mockResolvedValue([
+    { name: 'llama3', size: 1000, digest: 'abc123' },
+    { name: 'mistral', size: 2000, digest: 'def456' },
+  ]),
+  deleteModel: vi.fn().mockResolvedValue(true),
+  pullModel: vi.fn().mockResolvedValue(undefined),
+  abortPull: vi.fn().mockResolvedValue(undefined),
+  checkHealth: vi.fn().mockResolvedValue(null),
+  verifyService: vi.fn().mockResolvedValue('ok'),
+  validateModel: vi.fn().mockResolvedValue(null),
 };
 
-// Mock openerApi
+// ── chatApi (lib/ipc/chat.ts) ───────────────────────────────────────────
+export const chatApi = {
+  chat: vi.fn().mockResolvedValue(true),
+  abort: vi.fn().mockResolvedValue(undefined),
+};
+
+// ── titleApi (lib/ipc/title.ts) ─────────────────────────────────────────
+export const titleApi = {
+  generate: vi.fn().mockResolvedValue(''),
+};
+
+// ── logApi (lib/ipc/log.ts) ─────────────────────────────────────────────
+export const logApi = {
+  append: vi.fn().mockResolvedValue(undefined),
+  clear: vi.fn().mockResolvedValue(undefined),
+};
+
+// ── traceApi (lib/ipc/trace.ts) ─────────────────────────────────────────
+export const traceApi = {
+  append: vi.fn().mockResolvedValue(undefined),
+  start: vi.fn().mockResolvedValue(null),
+  complete: vi.fn().mockResolvedValue(undefined),
+  getContext: vi.fn().mockResolvedValue(null),
+};
+
+// ── dialogApi (lib/ipc/dialog.ts) ───────────────────────────────────────
+export const dialogApi = {
+  ask: vi.fn().mockResolvedValue(true),
+  openFile: vi.fn().mockResolvedValue(null),
+  saveFile: vi.fn().mockResolvedValue(null),
+};
+
+// ── openerApi (lib/ipc/opener.ts) ───────────────────────────────────────
 export const openerApi = {
   openUrl: vi.fn().mockResolvedValue(true),
 };
 
-// Mock conversationApi
+// ── storeApi (lib/ipc/store.ts) ─────────────────────────────────────────
+export const storeApi = {
+  load: vi.fn().mockResolvedValue(true),
+  get: vi.fn().mockResolvedValue(null),
+  set: vi.fn().mockResolvedValue(true),
+  save: vi.fn().mockResolvedValue(true),
+  delete: vi.fn().mockResolvedValue(true),
+};
+
+// ── fsApi (lib/ipc/fs.ts) ───────────────────────────────────────────────
+export const fsApi = {
+  readTextFile: vi.fn().mockResolvedValue(null),
+  readFile: vi.fn().mockResolvedValue(null),
+  writeTextFile: vi.fn().mockResolvedValue(true),
+};
+
+// ── ragApi (lib/ipc/rag.ts) ─────────────────────────────────────────────
+export const ragApi = {
+  addProject: vi.fn().mockResolvedValue(null),
+  removeProject: vi.fn().mockResolvedValue(true),
+  updateProject: vi.fn().mockResolvedValue(null),
+  listProjects: vi.fn().mockResolvedValue([]),
+  indexProject: vi.fn().mockResolvedValue(true),
+  abortIndex: vi.fn().mockResolvedValue(true),
+  reindexProject: vi.fn().mockResolvedValue(true),
+  retryIndexProject: vi.fn().mockResolvedValue(true),
+  search: vi.fn().mockResolvedValue([]),
+  getFileChunks: vi.fn().mockResolvedValue([]),
+  listFiles: vi.fn().mockResolvedValue([]),
+  setEmbeddingModel: vi.fn().mockResolvedValue(true),
+  assembleContext: vi
+    .fn()
+    .mockResolvedValue({ assembled_context: '', citations: [], token_count: 0 }),
+};
+
+// ── conversationApi (lib/ipc/conversation.ts) ───────────────────────────
 export const conversationApi = {
   listConversations: vi.fn().mockResolvedValue([]),
   getConversation: vi.fn().mockResolvedValue(null),
   createConversation: vi.fn().mockResolvedValue('conv1'),
   appendMessage: vi.fn().mockResolvedValue(undefined),
+  deleteMessage: vi.fn().mockResolvedValue(undefined),
   deleteConversation: vi.fn().mockResolvedValue(undefined),
   clearAllConversations: vi.fn().mockResolvedValue(undefined),
   updateConversation: vi.fn().mockResolvedValue(undefined),
+  searchMessages: vi.fn().mockResolvedValue([]),
 };
 
-// Mock migrationApi
+// ── migrationApi (lib/ipc/migration.ts) ─────────────────────────────────
 export const migrationApi = {
   run: vi.fn().mockResolvedValue({
     success: true,
@@ -190,29 +202,31 @@ export const migrationApi = {
   list: vi.fn().mockResolvedValue([]),
 };
 
-// Mock dialog
-export const dialog = {
-  ask: vi.fn().mockResolvedValue(true),
-  save: vi.fn().mockResolvedValue(null),
-  open: vi.fn().mockResolvedValue(null),
+// ── contextMenuApi (lib/ipc/contextMenu.ts) ─────────────────────────────
+export const contextMenuApi = {
+  show: vi.fn().mockResolvedValue({ selectedItem: null }),
 };
 
-// Mock opener
-export const opener = {
-  openUrl: vi.fn().mockResolvedValue(undefined),
+// ── appApi (lib/ipc/app.ts) ─────────────────────────────────────────────
+export const appApi = {
+  getVersion: vi.fn().mockResolvedValue('0.0.0-test'),
 };
 
-// Mock fs
-export const fs = {
-  writeTextFile: vi.fn().mockResolvedValue(undefined),
-  readTextFile: vi.fn().mockResolvedValue(null),
-  readFile: vi.fn().mockResolvedValue(null),
+// ── trayApi (lib/ipc/tray.ts) ───────────────────────────────────────────
+export const trayApi = {
+  getBackgroundStatus: vi.fn().mockResolvedValue({ tasks: [], hasActiveTasks: false }),
 };
 
-// Mock store factories
-export const createStore = vi.fn().mockReturnValue({
-  get: vi.fn(),
-  set: vi.fn(),
-  save: vi.fn(),
-  delete: vi.fn(),
-});
+// ── menuBarApi (lib/ipc/menuBar.ts) ─────────────────────────────────────
+export const menuBarApi = {
+  rebuild: vi.fn().mockResolvedValue(true),
+};
+
+// ── metricsApi (lib/ipc/metrics.ts) ─────────────────────────────────────
+export const metricsApi = {
+  snapshot: vi.fn().mockResolvedValue({
+    chatLatency: { count: 0, meanMs: 0, p95Ms: 0, p99Ms: 0 },
+    searchLatency: { count: 0, meanMs: 0, p95Ms: 0, p99Ms: 0 },
+    ragIndexDuration: { count: 0, meanMs: 0, p95Ms: 0, p99Ms: 0 },
+  }),
+};

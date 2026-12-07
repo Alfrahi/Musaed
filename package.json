@@ -15,7 +15,7 @@
     "test": "pnpm --filter web test",
     "lint": "pnpm -F web exec eslint src",
     "type-check": "pnpm --filter \"*\" type-check",
-    "validate": "pnpm lint && pnpm type-check && pnpm --filter web i18n:check && pnpm validate:manifests",
+    "validate": "pnpm lint && pnpm type-check && pnpm validate:i18n && pnpm validate:manifests",
     "i18n:sync": "pnpm --filter web i18n:sync",
     "i18n:check": "pnpm --filter web i18n:check",
     "validate:i18n": "node scripts/validate-i18n.mjs",
@@ -49,12 +49,6 @@
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.70.0",
     "vitest": "^5.0.0"
-  },
-  "dependencies": {
-    "focus-trap-react": "^12.0.0",
-    "framer-motion": "^12.38.0",
-    "unified": "^11.0.5",
-    "zod": "^4.6.5"
   },
   "lint-staged": {
     "apps/**/*.{js,jsx,ts,tsx}": [

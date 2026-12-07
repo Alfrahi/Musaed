@@ -137,6 +137,21 @@ mod tests {
     }
 
     #[test]
+    fn test_blocked_github_mixed_case_variants() {
+        // Only the two exact-case spellings are allowed. Mixed-case variants
+        // must be rejected — this mirrors the frontend pre-filter parity test
+        // in `apps/web/src/lib/url-allowlist.test.ts` (audit DUP-05).
+        assert!(!is_opener_url_allowed("https://github.com/Alfrahi/musaed"));
+        assert!(!is_opener_url_allowed("https://github.com/alfrahi/Musaed"));
+    }
+
+    #[test]
+    fn test_blocked_mailto_with_recipient() {
+        // Bare mailto only — a recipient is not opened (frontend parity).
+        assert!(!is_opener_url_allowed("mailto:user@example.com"));
+    }
+
+    #[test]
     fn test_url_blocked_response_structure() {
         // Test that blocked URLs return proper error response structure
         let error_response: ApiResponse<bool> = ApiResponse {

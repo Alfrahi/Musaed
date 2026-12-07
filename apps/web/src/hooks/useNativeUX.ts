@@ -25,14 +25,10 @@ export function useNativeUX() {
       }
     };
 
-    // The previous global `contextmenu` `preventDefault` in production is gone
-    // Right-click surfaces own their `onContextMenu`
-    // handlers now and route through the native Tauri context-menu IPC
-    // (`cmd_context_menu_show`). A blanket `preventDefault` here would suppress
-    // the platform-native menu on surfaces that have opted into it without
-    // repairing anything, so it has been removed. Drag-region preventive
-    // behavior still targets `[data-tauri-drag-region]` via
-    // `isInsideDragChromeTarget`.
+    // Right-click surfaces own their `onContextMenu` handlers and route through
+    // the native Tauri context-menu IPC (`cmd_context_menu_show`), so no global
+    // `contextmenu` `preventDefault` here. Drag-region prevention targets
+    // `[data-tauri-drag-region]` via `isInsideDragChromeTarget`.
     window.addEventListener('dragover', handleDragOver);
     window.addEventListener('drop', handleDrop);
 

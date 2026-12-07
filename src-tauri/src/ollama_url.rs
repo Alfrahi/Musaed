@@ -116,6 +116,27 @@ mod tests {
         assert_eq!(url.as_str(), "http://192.168.1.5:11434/");
     }
 
+    // ── Frontend parity rows (audit DUP-05) ─────────────────────────────
+    // These mirror the verdict table in
+    // `apps/web/src/lib/url-allowlist.test.ts` so the TypeScript pre-filter
+    // and this authoritative Rust policy accept exactly the same URL set.
+
+    #[test]
+    fn parity_allows_dot_local_and_ipv6_loopback() {
+        assert!(parse_ollama_base_url("http://myserver.local:11434").is_ok());
+        assert!(parse_ollama_base_url("http://[::1]:11434").is_ok());
+        assert!(parse_ollama_base_url("https://localhost:11434").is_ok());
+    }
+
+    #[test]
+    fn parity_rejects_lookalike_and_out_of_range_hosts() {
+        assert!(parse_ollama_base_url("http://localhost.evil.com").is_err());
+        assert!(parse_ollama_base_url("http://172.32.0.1:11434").is_err());
+        assert!(parse_ollama_base_url("http://ollama.com").is_err());
+        assert!(parse_ollama_base_url("not-a-url").is_err());
+        assert!(parse_ollama_base_url("").is_err());
+    }
+
     // --- SSRF path-stripping tests ---
 
     #[test]

@@ -7,10 +7,9 @@ fn main() {
     // Re-run build script if any Rust files in src-tauri/src change
     println!("cargo:rerun-if-changed=src");
 
-    // Generate placeholder for TypeScript types
-    // Specta type generation will be implemented after API finalization
-    std::fs::write(
-        "../packages/contracts/src/generated/specta-types.ts",
-        "// TypeScript types will be generated from Rust using specta\n// Implementation in progress...",
-    ).expect("Failed to write placeholder file");
+    // NOTE: TypeScript type generation from the `specta::Type` derives on the
+    // payload models (payloads/models.rs, rag/types.rs, conversation/models.rs)
+    // is a planned follow-up. Until a real exporter (e.g. specta-typescript) is
+    // wired up, no placeholder file is written — the previous placeholder was
+    // misleading dead output that nothing consumed.
 }

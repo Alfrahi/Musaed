@@ -14,15 +14,50 @@ const IPC_DIR = join(PROJECT_ROOT, "apps/web/src/lib/ipc");
 
 /**
  * Commands that are infrastructure / cross-cutting and may be called from
- * any feature without being declared in a feature manifest. Must stay in
- * sync with `SHARED_COMMANDS` in `packages/contracts/src/command-versions.ts`.
+ * any feature without being declared in a feature manifest.
+ *
+ * Single source of truth: `SHARED_COMMANDS` in
+ * `packages/contracts/src/command-versions.ts`. The list is extracted from
+ * that source text at runtime so the two copies can never drift (audit
+ * finding DUP-07 — the previously hard-coded list here had silently fallen
+ * out of sync with the contracts package).
+ *
+ * @returns {Set<string>} - The shared command names.
  */
-const SHARED_COMMANDS = new Set([
-  "cmd_dialog_ask",
-  "cmd_opener_open_url",
-  "cmd_get_app_version",
-  "cmd_metrics_snapshot",
-]);
+function loadSharedCommands() {
+  const contractsSource = readFileSync(
+    join(PROJECT_ROOT, "packages", "contracts", "src", "command-versions.ts"),
+    "utf-8"
+  );
+  const block = contractsSource.match(/export const SHARED_COMMANDS = \{([\s\S]*?)\} as const/);
+  if (!block) {
+    console.error(
+      "❌ Could not parse SHARED_COMMANDS from packages/contracts/src/command-versions.ts.\n" +
+        "   Expected the source to contain a block shaped like:\n" +
+        "     export const SHARED_COMMANDS = {\n" +
+        "       cmd_dialog_ask: true,\n" +
+        "       ...\n" +
+        "     } as const;\n" +
+        "   If the declaration was renamed or restructured, update loadSharedCommands() " +
+        "in this script — refusing to validate against an unknown allowlist."
+    );
+    process.exit(1);
+  }
+  const names = new Set();
+  for (const m of block[1].matchAll(/(cmd_\w+)\s*:\s*true/g)) {
+    names.add(m[1]);
+  }
+  if (names.size === 0) {
+    console.error(
+      "❌ SHARED_COMMANDS parsed as empty from packages/contracts/src/command-versions.ts — " +
+        "the extraction regex and the source have diverged."
+    );
+    process.exit(1);
+  }
+  return names;
+}
+
+const SHARED_COMMANDS = loadSharedCommands();
 
 /**
  * Extract stateSchemas from a feature manifest file.

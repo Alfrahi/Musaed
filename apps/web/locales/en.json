@@ -159,6 +159,16 @@
         "status": "Status"
       }
     },
+    "backendMetrics": {
+      "title": "Backend performance",
+      "description": "Native-side latency for chat, RAG search, and RAG indexing, measured in Rust and drained on each snapshot.",
+      "noSamples": "No samples since the last snapshot.",
+      "samples": "{count} samples",
+      "chatLatency": "Chat — time to first token",
+      "searchLatency": "RAG search",
+      "ragIndex": "RAG indexing",
+      "ms": "{ms} ms"
+    },
     "searchPlaceholder": "Search settings…",
     "resetPreferences": "Reset Preferences",
     "confirmReset": "Are you sure you want to reset all settings to default? This will not delete your chat history.",
@@ -429,12 +439,12 @@
     },
     "tooltip": {
       "idle": "Musaed",
-      "active": "Musaed — {{tasks}} active"
+      "active": "Musaed — {tasks} active"
     },
     "taskKind": {
-      "chat": "{{count}} chat stream(s)",
-      "modelPull": "{{count}} model pull(s)",
-      "ragIndex": "{{count}} RAG index task(s)"
+      "chat": "{count} chat stream(s)",
+      "modelPull": "{count} model pull(s)",
+      "ragIndex": "{count} RAG index task(s)"
     },
     "notification": {
       "minimizedToTray": "Musaed minimized to tray — background tasks still running."

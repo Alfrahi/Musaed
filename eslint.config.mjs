@@ -477,6 +477,20 @@ export default tseslint.config(
     languageOptions: { parserOptions: { project: null } },
   },
 
+  // ── CLI script exceptions ────────────────────────────────
+  // apps/web/scripts/* are Node CLI tools (run via tsx, outside the browser
+  // bundle). stdout is their interface — the structured logger's Tauri IPC
+  // persistence does not apply there, and `logger.info` is console-silent by
+  // design (lib/logger.ts:60), so plain console output is required for these
+  // scripts to function as validation gates.
+  {
+    files: ['apps/web/scripts/**/*'],
+    rules: {
+      'no-console': 'off',
+      'no-restricted-properties': 'off',
+    },
+  },
+
   // ── Vitest config exception ──────────────────────────────
   {
     files: ['**/vitest*.config.ts'],

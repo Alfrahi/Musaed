@@ -42,5 +42,7 @@ export interface ApiResponse<T> {
 // which cross-checks Rust #[tauri::command] signatures against the TypeScript
 // CommandMap at CI time. See STANDARDS.md §5 and scripts/validate-contracts.mjs.
 
-// Generated types from Rust
-// export * from './generated/specta-types';
+// Rust → TypeScript type generation: the `specta::Type` derives on the payload
+// models (src-tauri/src/payloads/models.rs, rag/types.rs, conversation/models.rs)
+// exist for a future exporter (e.g. specta-typescript). No generated file is
+// produced yet; the previous placeholder was removed as dead output.

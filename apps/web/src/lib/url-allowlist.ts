@@ -16,7 +16,10 @@
 export const isValidOllamaUrl = (url: string): boolean => {
   try {
     const parsed = new URL(url);
-    const { hostname } = parsed;
+    // WHATWG URL keeps IPv6 brackets in `hostname` (e.g. "[::1]"); the policy
+    // compares bare addresses so it matches the Rust allowlist exactly
+    // (ollama_url.rs accepts IPv6 loopback — audit DUP-05 parity).
+    const hostname = parsed.hostname.replace(/^\[/u, '').replace(/\]$/u, '');
     const isLocal =
       ['localhost', '127.0.0.1', '::1'].includes(hostname) || hostname.endsWith('.local');
     const isPrivateIP = /^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(hostname);
@@ -29,7 +32,11 @@ export const isValidOllamaUrl = (url: string): boolean => {
 /**
  * Sanitizes a user-supplied Ollama URL by stripping path, query, and fragment.
  * Returns only scheme + host + port to prevent injection attacks.
- * If URL parsing fails, returns the original string unchanged.
+ *
+ * Fails closed: if URL parsing fails, returns an empty string rather than
+ * echoing the raw input, so no caller can ever persist or render an
+ * unsanitized value (audit M-1). Callers pair this with
+ * {@link isValidOllamaUrl}, which rejects the empty string.
  *
  * @param url - The URL to sanitize
  * @returns A sanitized URL string containing only protocol, host, and optional port
@@ -39,16 +46,24 @@ export const sanitizeOllamaUrl = (url: string): string => {
     const parsed = new URL(url);
     return `${parsed.protocol}//${parsed.host}`;
   } catch {
-    return url;
+    return '';
   }
 };
 
 /**
  * Allowed URL patterns for the opener plugin.
- * Must stay in sync with `src-tauri/capabilities/default.json`.
+ *
+ * SECURITY: this is the frontend *pre-filter*; `src-tauri/src/opener.rs`
+ * (`OPENER_ALLOWED_PATTERNS`) is the authoritative enforcement at the click
+ * boundary. The two lists must accept exactly the same URL set — the parity
+ * is asserted by `url-allowlist.test.ts` on this side and the unit tests in
+ * `opener.rs` on the Rust side (audit finding DUP-05: the previous pattern
+ * `[Aa]lfrahi\/[Mm]usaed` admitted mixed-case variants the Rust allowlist
+ * rejects).
  */
 export const OPENER_ALLOWED_PATTERNS: readonly RegExp[] = [
-  /^https:\/\/github\.com\/[Aa]lfrahi\/[Mm]usaed(?:\/.+)?$/,
+  /^https:\/\/github\.com\/alfrahi\/musaed(?:\/.+)?$/,
+  /^https:\/\/github\.com\/Alfrahi\/Musaed(?:\/.+)?$/,
   /^https:\/\/ollama\.com(?:\/.+)?$/,
   /^https:\/\/ollama\.ai(?:\/.+)?$/,
   // Bare mailto only — matches the Rust allowlist `^mailto:/?$` in
@@ -75,20 +90,22 @@ export const ALLOWED_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
 /**
  * Sanitizes an href to only allow safe protocols and return a safe, resolved
  * URL string for rendering as a link. Returns null for unsafe/invalid URLs.
+ *
+ * Only ABSOLUTE http/https/mailto URLs pass: relative and scheme-relative
+ * hrefs (e.g. "//evil.com/x", "/settings") are rejected — they would inherit
+ * the webview origin, and a desktop app has no useful navigation target for
+ * them anyway (audit M-2).
  */
 export function resolveAllowedHref(href: string | undefined | null): string | null {
   if (!href?.trim()) return null;
 
   try {
-    const base =
-      typeof window !== 'undefined' && window.location?.href
-        ? window.location.href
-        : 'https://invalid.invalid/';
-
-    const url = new URL(href, base);
+    // Parse WITHOUT a base: relative and scheme-relative hrefs throw and are
+    // rejected outright instead of being resolved against the page origin.
+    const url = new URL(href);
     if (ALLOWED_LINK_PROTOCOLS.has(url.protocol)) return url.toString();
   } catch {
-    /* Invalid URL -> treat as unsafe */
+    /* Relative or invalid URL -> treat as unsafe */
   }
 
   return null;

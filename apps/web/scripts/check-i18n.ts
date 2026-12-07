@@ -1,25 +1,19 @@
 import en from '../locales/en.json';
 import ar from '../locales/ar.json';
+// Shared leaf-key walk from the repo root's scripts/ directory. This
+// cross-workspace relative import matches the established repo pattern
+// (e.g. this workspace's lint script consumes ../../eslint.config.mjs) and
+// requires a full workspace checkout — which is how every pnpm script in
+// this repo runs (audit finding 8).
+import { compareParity } from '../../../scripts/i18n-parity.mjs';
 
-type Dictionary = { [key: string]: string | Dictionary | string[] };
-
-function getKeys(obj: Dictionary, prefix = ''): string[] {
-  return Object.keys(obj).reduce((res: string[], el) => {
-    const value = obj[el];
-    if (Array.isArray(value)) {
-      return res;
-    } else if (typeof value === 'object' && value !== null) {
-      return [...res, ...getKeys(value as Dictionary, prefix + el + '.')];
-    }
-    return [...res, prefix + el];
-  }, []);
-}
-
-const enKeys = getKeys(en as Dictionary);
-const arKeys = getKeys(ar as Dictionary);
-
-const missingInAr = enKeys.filter((k) => !arKeys.includes(k));
-const missingInEn = arKeys.filter((k) => !enKeys.includes(k));
+/**
+ * Key-parity gate for the web app's locale dictionaries (part of
+ * `pnpm validate` via the web workspace's `i18n:check`). The leaf-key walk
+ * is shared with the root naming-convention validator — see
+ * `scripts/i18n-parity.mjs` (audit finding DUP-06).
+ */
+const { missingInAr, missingInEn } = compareParity(en, ar);
 
 if (missingInAr.length > 0 || missingInEn.length > 0) {
   console.error('❌ I18n Sync Check Failed:');

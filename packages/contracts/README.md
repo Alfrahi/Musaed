@@ -30,8 +30,6 @@ packages/contracts/
     ├── constants.ts      # App-wide constants
     ├── redactedThinking.ts # Redacted thinking block handling
     ├── validation-limits.ts # Input validation limits
-    ├── generated/
-    │   └── specta-types.ts  # Generated from Rust specta (currently not re-exported)
     ├── types/
     │   ├── ollama.ts      # Ollama model, health, chat types
     │   ├── chat.ts        # Chat message, streaming types

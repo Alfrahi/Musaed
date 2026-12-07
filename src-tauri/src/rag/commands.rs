@@ -289,15 +289,22 @@ mod path_security_tests {
 
     #[test]
     fn test_canonicalize_path_traversal_blocked() {
-        let dir = tempdir().unwrap();
-        let project_root = dir.path();
-        let target = project_root
-            .join("..")
-            .join("..")
-            .join("etc")
-            .join("passwd");
+        // Hermetic: never depend on host paths (e.g. /etc/passwd) or on where
+        // TMPDIR points. Build a common base, place the project root and an
+        // outside target under it, and reach the target from inside the root
+        // via `..` traversal.
+        let base = tempdir().unwrap();
+        let outside = base.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "x").unwrap();
 
-        let result = canonicalize_path_within_project(project_root, &target);
+        let project_root = base.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+
+        // `<root>/../outside/secret.txt` resolves outside the root via `..`.
+        let target = project_root.join("..").join("outside").join("secret.txt");
+
+        let result = canonicalize_path_within_project(&project_root, &target);
         assert!(result.is_err());
         assert!(result
             .unwrap_err()

@@ -43,13 +43,6 @@ import type { BackgroundTasksResponse } from './schemas/tray';
 import type { MenuBarLabels } from './schemas/menu-bar';
 import type { MetricsSnapshot } from './schemas/metrics';
 
-/**
- * Latest RAG SQLite schema version. Mirrors the Rust `LATEST_SCHEMA_VERSION`
- * in `src-tauri/src/rag/store/connection.rs` so the frontend can reason about
- * migration targets without a round trip.
- */
-export const LATEST_SCHEMA_VERSION = 2;
-
 export const COMMAND_VERSIONS = {
   // Ollama
   cmd_ollama_get_models: true,
