@@ -117,6 +117,9 @@ vi.mock('@/lib/logger', () => ({
 
 // Import after mocks are in place.
 import { ChatSendService } from './ChatSendService';
+// Real streaming store (not mocked): the send-during-stream guard test seeds
+// an active stream through the production store implementation.
+import { useStreamingStore } from '@/store/streaming-store';
 
 // --- Injected hook deps (not module-level vi.mock, just plain consts) ------
 
@@ -163,7 +166,13 @@ function createService(
 beforeEach(() => {
   vi.clearAllMocks();
 
-  // Reset state snapshots
+  // Reset the real streaming store and state snapshots
+  useStreamingStore.setState({
+    activeStreams: {},
+    liveContent: {},
+    pendingMetrics: {},
+    flushedStreams: new Set(),
+  });
   messageStoreState.messages = { conv1: [] };
   conversationStoreState.currentConversationId = 'conv1';
   conversationStoreState.conversations = {
@@ -666,6 +675,46 @@ describe('ChatSendService.sendMessage', () => {
       'chat.messageTooLong',
       expect.objectContaining({ limit: expect.any(Number) })
     );
+  });
+
+  // Non-inverted companion to the expected-fail test below: a send attempted
+  // while the conversation is already streaming must complete without
+  // throwing, both before and after the re-entry guard lands. Keeps crashes
+  // and mock drift loud — `.fails` would otherwise swallow them.
+  it('does not throw when a send is attempted while the conversation is already streaming', async () => {
+    useStreamingStore.setState({
+      activeStreams: { conv1: 'req-active' },
+      liveContent: { conv1: { content: 'streaming' } },
+      pendingMetrics: {},
+      flushedStreams: new Set(),
+    });
+
+    const service = createService();
+    await expect(service.sendMessage({ input: 'hello' })).resolves.toBeUndefined();
+  });
+
+  // Expected fail until the send pipeline guards re-entry: while the target
+  // conversation already holds an active stream, sendMessage must show the
+  // "already streaming" feedback and return without registering a second
+  // stream or issuing a second chat call, leaving the in-flight generation
+  // untouched. Remove the `.fails` marker when the guard lands.
+  it.fails('rejects a second send while the conversation is already streaming', async () => {
+    useStreamingStore.setState({
+      activeStreams: { conv1: 'req-active' },
+      liveContent: { conv1: { content: 'streaming' } },
+      pendingMetrics: {},
+      flushedStreams: new Set(),
+    });
+
+    const service = createService();
+    await service.sendMessage({ input: 'hello' });
+
+    // No second stream registration and no second chat call.
+    expect(mockInitiateStreaming).not.toHaveBeenCalled();
+    expect(mockChatApi.chat).not.toHaveBeenCalled();
+
+    // The pre-existing stream registration is left intact.
+    expect(useStreamingStore.getState().activeStreams).toEqual({ conv1: 'req-active' });
   });
 });
 

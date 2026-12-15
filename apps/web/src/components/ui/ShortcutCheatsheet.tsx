@@ -24,7 +24,7 @@ const ShortcutCheatsheet = ({ isOpen, onClose }: ShortcutCheatsheetProps) => {
   const mod = isMac() ? '⌘' : 'Ctrl';
 
   const shortcuts: ShortcutEntry[] = [
-    { keys: [mod, 'N'], description: t('chat.newChat') },
+    { keys: [mod, 'N'], description: t('commandPalette.commands.newChat') },
     { keys: [mod, 'B'], description: t('a11y.toggleSidebar') },
     { keys: [mod, 'F'], description: t('a11y.searchMessages') },
     { keys: [mod, ','], description: t('settings.title') },

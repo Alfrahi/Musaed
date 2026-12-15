@@ -1,4 +1,4 @@
-import { defineConfig } from 'vitest/config';
+import { defineConfig, configDefaults } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 
@@ -9,6 +9,10 @@ export default defineConfig({
       'src/**/*.{test,spec}.?(c|m)[jt]s?(x)',
       '../../packages/contracts/src/**/*.{test,spec}.?(c|m)[jt]s?(x)',
     ],
+    // Integration tests (*.integration.test.ts) run in the dedicated
+    // vitest.integration.config.ts suite with its own setup chain — exclude
+    // them here so the unit suite does not double-run them.
+    exclude: ['**/*.integration.{test,spec}.{ts,tsx}', ...configDefaults.exclude],
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./src/tests/setup.ts', './vitest.setup.ts'],

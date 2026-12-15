@@ -2,12 +2,14 @@ import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 
-/** Runs slower or environment-specific tests when you add `*.integration.test.ts` files. */
+/** Runs the `*.integration.test.ts` suite (multi-layer store/event tests). */
 export default defineConfig({
   plugins: [react()],
   test: {
     include: ['**/*.integration.{test,spec}.{ts,tsx}'],
-    passWithNoTests: true,
+    // The suite must never pass vacuously: if no integration files match,
+    // this is a gap to fix, not a green gate.
+    passWithNoTests: false,
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./src/tests/setup.ts'],
