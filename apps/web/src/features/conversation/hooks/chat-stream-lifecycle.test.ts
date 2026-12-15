@@ -14,6 +14,12 @@
 //      message (append mode), the message is marked done and persisted to
 //      the backend with the full content + token metrics, the stream is
 //      cleared, and the global isStreaming flag is dropped.
+//   3. When the user aborts mid-stream, the flushed partial content is
+//      marked stopped in the store and written to the backend through the
+//      same retrying append wrapper, so the partial reply survives a
+//      restart. (The `stopped` marker itself is a session-only UI flag the
+//      backend schema does not store; what survives is the content and the
+//      terminal `done` flag.)
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, waitFor } from '@testing-library/react';
 import React from 'react';
@@ -36,7 +42,7 @@ const mockPersistMessage = vi.hoisted(() =>
   vi.fn().mockResolvedValue({ success: true, retries: 0 })
 );
 
-vi.mock('@/features/conversation/utils/message-persistence', () => ({
+vi.mock('@/lib/message-persistence', () => ({
   persistMessage: (...args: unknown[]) => mockPersistMessage(...args),
 }));
 
@@ -234,10 +240,21 @@ describe('chat-stream abort lifecycle (real stores)', () => {
     expect(streamState.activeStreams[CONV_ID]).toBeUndefined();
     expect(useUIStore.getState().isStreaming).toBe(false);
 
-    // Backend persistence is driven by the done:true token path only; abort
-    // persists nothing through the token handler (a backend-specific IPC
-    // covers that separately).
-    expect(mockPersistMessage).not.toHaveBeenCalled();
+    // The aborted partial reply must reach the backend through the same
+    // retrying append wrapper the completion path uses, so its content
+    // survives an app restart. Append upserts by message id, so a later
+    // completion safely overwrites the partial.
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      CONV_ID,
+      expect.objectContaining({
+        id: 'm-asst',
+        role: 'assistant',
+        content: 'partial reply',
+        done: true,
+        stopped: true,
+      })
+    );
   });
 
   it('ignores tokens with an unknown requestId (no active stream)', async () => {

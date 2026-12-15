@@ -7,7 +7,30 @@ import { useModelStore } from '@/store/model-store';
 import { useModelParamsStore } from '@/store/model-params-store';
 import { useStreamingStore } from '@/store/streaming-store';
 import { useMessageStore } from '@/store/message-store';
+
+const { mockPersistMessage, mockToastError, mockLoggerError, mockTranslate } = vi.hoisted(() => ({
+  mockPersistMessage: vi.fn().mockResolvedValue({ success: true, retries: 0 }),
+  mockToastError: vi.fn(),
+  mockLoggerError: vi.fn(),
+  mockTranslate: vi.fn((key: string, _lang?: string) => key),
+}));
+
+vi.mock('@/lib/message-persistence', () => ({
+  persistMessage: (...args: unknown[]) => mockPersistMessage(...args),
+}));
+
+vi.mock('react-hot-toast', () => ({ default: { error: mockToastError } }));
+
+vi.mock('@/lib/logger', () => ({
+  logger: { error: mockLoggerError, warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
+}));
+
+vi.mock('@/lib/i18n', () => ({
+  translate: (key: string, lang?: string) => mockTranslate(key, lang),
+}));
+
 import { registerHydrationCoordination, stopStream, STOP_TRANSITIONS } from './coordination';
+import { DEFAULT_SETTINGS } from '@musaed/contracts';
 
 beforeEach(() => {
   (window as any).__TAURI_INTERNALS__ = { invoke: () => undefined };
@@ -97,7 +120,14 @@ describe('stopStream — abort', () => {
       messages: {
         'conv-1': [
           { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1 },
-          { id: 'msg-2', role: 'assistant', content: 'partial', timestamp: 2, done: false },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: 'partial',
+            timestamp: 2,
+            done: false,
+            requestId: 'req-1',
+          },
         ],
       },
     });
@@ -155,7 +185,14 @@ describe('stopStream — abort race guard', () => {
       messages: {
         'conv-1': [
           { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1 },
-          { id: 'msg-2', role: 'assistant', content: 'partial', timestamp: 2, done: false },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: 'partial',
+            timestamp: 2,
+            done: false,
+            requestId: 'req-2',
+          },
         ],
       },
     });
@@ -222,7 +259,14 @@ describe('stopStream — complete', () => {
       messages: {
         'conv-1': [
           { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1 },
-          { id: 'msg-2', role: 'assistant', content: 'partial', timestamp: 2, done: false },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: 'partial',
+            timestamp: 2,
+            done: false,
+            requestId: 'req-1',
+          },
         ],
       },
     });
@@ -258,6 +302,7 @@ describe('stopStream — complete', () => {
             timestamp: 2,
             done: false,
             stopped: true,
+            requestId: 'req-1',
           },
         ],
       },
@@ -324,7 +369,14 @@ describe('stopStream — double-stop resolution guard', () => {
       messages: {
         'conv-1': [
           { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1 },
-          { id: 'msg-2', role: 'assistant', content: 'partial', timestamp: 2, done: false },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: 'partial',
+            timestamp: 2,
+            done: false,
+            requestId: 'req-1',
+          },
         ],
       },
     });
@@ -451,7 +503,14 @@ describe('stopStream — error', () => {
       messages: {
         'conv-1': [
           { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1 },
-          { id: 'msg-2', role: 'assistant', content: 'partial', timestamp: 2, done: false },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: 'partial',
+            timestamp: 2,
+            done: false,
+            requestId: 'req-1',
+          },
         ],
       },
     });
@@ -569,7 +628,14 @@ describe('stopStream — batch-end', () => {
       messages: {
         'conv-1': [
           { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1 },
-          { id: 'msg-2', role: 'assistant', content: 'partial', timestamp: 2, done: false },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: 'partial',
+            timestamp: 2,
+            done: false,
+            requestId: 'req-1',
+          },
         ],
       },
     });
@@ -603,11 +669,12 @@ describe('stopStream — batch-end', () => {
 // ---------------------------------------------------------------------------
 // STOP_TRANSITIONS — the machine-readable transition table
 // ---------------------------------------------------------------------------
-// Pins the structural contract: each StopReason declares `flush` and
-// `stoppedMarker` in one place. Adding a reason without declaring both levers
-// is now a type error; changing a value here is a deliberate policy edit.
+// Pins the structural contract: each StopReason declares `flush`,
+// `stoppedMarker`, and `persist` in one place. Adding a reason without
+// declaring all three levers is now a type error; changing a value here is a
+// deliberate policy edit.
 describe('STOP_TRANSITIONS', () => {
-  it('declares flush and stoppedMarker for every stop reason', () => {
+  it('declares flush, stoppedMarker, and persist for every stop reason', () => {
     const reasons: Array<keyof typeof STOP_TRANSITIONS> = [
       'complete',
       'abort',
@@ -617,13 +684,348 @@ describe('STOP_TRANSITIONS', () => {
     for (const reason of reasons) {
       expect(STOP_TRANSITIONS[reason]).toHaveProperty('flush');
       expect(STOP_TRANSITIONS[reason]).toHaveProperty('stoppedMarker');
+      expect(STOP_TRANSITIONS[reason]).toHaveProperty('persist');
     }
   });
 
   it('matches the documented teardown table', () => {
-    expect(STOP_TRANSITIONS.complete).toEqual({ flush: true, stoppedMarker: false });
-    expect(STOP_TRANSITIONS.abort).toEqual({ flush: true, stoppedMarker: true });
-    expect(STOP_TRANSITIONS.error).toEqual({ flush: true, stoppedMarker: null });
-    expect(STOP_TRANSITIONS['batch-end']).toEqual({ flush: false, stoppedMarker: null });
+    expect(STOP_TRANSITIONS.complete).toEqual({
+      flush: true,
+      stoppedMarker: false,
+      persist: false,
+    });
+    expect(STOP_TRANSITIONS.abort).toEqual({ flush: true, stoppedMarker: true, persist: true });
+    expect(STOP_TRANSITIONS.error).toEqual({ flush: true, stoppedMarker: null, persist: true });
+    expect(STOP_TRANSITIONS['batch-end']).toEqual({
+      flush: false,
+      stoppedMarker: null,
+      persist: false,
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// stopStream — terminal-state persistence
+// ---------------------------------------------------------------------------
+// Every terminal stream state must leave the assistant content persisted to
+// the backend, not only in the in-memory message store. The abort/error
+// resolutions write the final assistant message through the same retrying
+// append wrapper the completion path uses (the append command upserts by
+// message id, so a later completion safely overwrites the partial). Natural
+// completion keeps its single writer — the done-event handler, which persists
+// right after `stopStream` returns — so `stopStream('complete')` must NOT
+// persist here.
+describe('stopStream — terminal-state persistence', () => {
+  beforeEach(() => {
+    // Other describes above also drive abort/error teardowns through the same
+    // mocked persistence wrapper; start each test with a clean call history.
+    vi.clearAllMocks();
+    useStreamingStore.setState({
+      liveContent: { 'conv-1': { content: 'hello' } },
+      pendingMetrics: {},
+      activeStreams: { 'conv-1': 'req-1' },
+      flushedStreams: new Set<string>(),
+    });
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [
+          { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1, requestId: 'req-1' },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: 'partial',
+            timestamp: 2,
+            done: false,
+            requestId: 'req-1',
+          },
+        ],
+      },
+    });
+    useUIStore.setState({ isStreaming: true });
+  });
+
+  it('persists the flushed assistant message with the stop marker on abort', () => {
+    stopStream('conv-1', 'abort');
+
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      'conv-1',
+      expect.objectContaining({
+        id: 'msg-2',
+        role: 'assistant',
+        content: 'partialhello',
+        done: true,
+        stopped: true,
+      })
+    );
+  });
+
+  it('persists the flushed assistant message on error without the stop marker', () => {
+    stopStream('conv-1', 'error');
+
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      'conv-1',
+      expect.objectContaining({
+        id: 'msg-2',
+        role: 'assistant',
+        content: 'partialhello',
+        done: true,
+      })
+    );
+    const persisted = mockPersistMessage.mock.calls[0]?.[1] as { stopped?: boolean };
+    // `stopped` is reserved for user-initiated aborts — an error teardown
+    // must not introduce it on the persisted row either.
+    expect(persisted.stopped).toBeUndefined();
+  });
+
+  it('does not persist on complete — the done-event handler is the single writer there', () => {
+    stopStream('conv-1', 'complete');
+
+    expect(mockPersistMessage).not.toHaveBeenCalled();
+  });
+
+  it('does not persist on batch-end — buffered content is deliberately discarded', () => {
+    stopStream('conv-1', 'batch-end');
+
+    expect(mockPersistMessage).not.toHaveBeenCalled();
+  });
+
+  it('skips persistence when the conversation was deleted mid-stream', () => {
+    useMessageStore.setState({ messages: {} });
+
+    expect(() => stopStream('conv-1', 'abort')).not.toThrow();
+    expect(mockPersistMessage).not.toHaveBeenCalled();
+  });
+
+  it('skips persistence when the last message is not an assistant message', () => {
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [{ id: 'msg-1', role: 'user', content: 'hi', timestamp: 1 }],
+      },
+    });
+
+    stopStream('conv-1', 'abort');
+
+    expect(mockPersistMessage).not.toHaveBeenCalled();
+  });
+
+  it('does not persist when the abort race guard bails out on a stale requestId', () => {
+    // The caller read an older stream's requestId; a newer stream has already
+    // replaced it. Persisting here would write the NEW stream's partial
+    // content under the OLD resolution.
+    stopStream('conv-1', 'abort', 'req-stale');
+
+    expect(mockPersistMessage).not.toHaveBeenCalled();
+    expect(useStreamingStore.getState().activeStreams['conv-1']).toBe('req-1');
+  });
+
+  it('persists exactly once when a late duplicate resolution arrives (abort wins)', () => {
+    stopStream('conv-1', 'abort', 'req-1');
+    stopStream('conv-1', 'complete'); // late duplicate — must bail entirely
+
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      'conv-1',
+      expect.objectContaining({ id: 'msg-2', stopped: true })
+    );
+  });
+
+  it('persists exactly once when both error paths fire for the same failure', () => {
+    stopStream('conv-1', 'error', 'req-1');
+    stopStream('conv-1', 'error'); // duplicate from the second error path
+
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      'conv-1',
+      expect.objectContaining({ id: 'msg-2', content: 'partialhello', done: true })
+    );
+  });
+
+  it('persists the user-stopped message with done:true even when flush found no buffered content', () => {
+    // The user can stop before any token was buffered: flushAndStop makes no
+    // update and the placeholder carries no `done`. Abort is terminal — the
+    // stream can never deliver more tokens — so the message must be
+    // normalized to done:true in the store AND in the persisted payload,
+    // otherwise a restarted app renders it as a permanently streaming bubble.
+    useStreamingStore.setState({ liveContent: {} });
+
+    stopStream('conv-1', 'abort');
+
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      'conv-1',
+      expect.objectContaining({
+        id: 'msg-2',
+        role: 'assistant',
+        done: true,
+        stopped: true,
+      })
+    );
+    const msgs = useMessageStore.getState().messages['conv-1'];
+    expect(msgs[msgs.length - 1].done).toBe(true);
+  });
+
+  it('normalizes an errored message to done:true when no tokens were buffered', () => {
+    // The backend ollama-error event path tears down the stream without
+    // setting `done`; the flush produced nothing. Error is terminal, so the
+    // same done normalization applies as for user aborts.
+    useStreamingStore.setState({ liveContent: {} });
+
+    stopStream('conv-1', 'error');
+
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      'conv-1',
+      expect.objectContaining({ id: 'msg-2', done: true })
+    );
+    const msgs = useMessageStore.getState().messages['conv-1'];
+    expect(msgs[msgs.length - 1].done).toBe(true);
+  });
+
+  it('skips persistence for an empty terminal reply but still marks it done in the store', () => {
+    // A stop before any token arrived leaves an empty placeholder. There is
+    // nothing the user saw worth restoring, so no row is written — a blank
+    // row would come back after a restart as an unexplained empty bubble.
+    // The store is still normalized to done:true so the live UI shows the
+    // turn as terminal instead of typing forever.
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [
+          { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1, requestId: 'req-1' },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: '',
+            timestamp: 2,
+            done: false,
+            requestId: 'req-1',
+          },
+        ],
+      },
+    });
+    useStreamingStore.setState({ liveContent: {} });
+
+    stopStream('conv-1', 'abort');
+
+    expect(mockPersistMessage).not.toHaveBeenCalled();
+    const msgs = useMessageStore.getState().messages['conv-1'];
+    expect(msgs[msgs.length - 1].done).toBe(true);
+    expect(msgs[msgs.length - 1].stopped).toBe(true);
+  });
+
+  it('persists an empty terminal reply that carries structured error metadata', () => {
+    // Error metadata is user-visible state (rendered as a banner), so an
+    // otherwise-empty turn carrying it is still worth persisting.
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [
+          { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1, requestId: 'req-1' },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: '',
+            timestamp: 2,
+            done: false,
+            requestId: 'req-1',
+            error: { code: 'STREAM_FAILED', message: 'generation failed' },
+          },
+        ],
+      },
+    });
+    useStreamingStore.setState({ liveContent: {} });
+
+    stopStream('conv-1', 'error');
+
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      'conv-1',
+      expect.objectContaining({
+        id: 'msg-2',
+        content: '',
+        done: true,
+        error: { code: 'STREAM_FAILED', message: 'generation failed' },
+      })
+    );
+  });
+
+  it('does not persist or mark the previous turn reply when the placeholder does not exist yet', () => {
+    // The send pipeline registers the stream BEFORE adding this turn's
+    // assistant placeholder. A stop during that pre-stream window must not
+    // touch the previous turn's (already persisted) reply — neither the
+    // backend write nor the `stopped` marker may land on it; both target
+    // only the assistant message carrying this stream's requestId.
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [
+          { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1, requestId: 'req-old' },
+          {
+            id: 'msg-old',
+            role: 'assistant',
+            content: 'previous completed reply',
+            timestamp: 2,
+            done: true,
+            requestId: 'req-old',
+            stopped: false,
+          },
+        ],
+      },
+    });
+    useStreamingStore.setState({ liveContent: {} });
+
+    stopStream('conv-1', 'abort', 'req-1');
+
+    expect(mockPersistMessage).not.toHaveBeenCalled();
+    const msgs = useMessageStore.getState().messages['conv-1'];
+    expect(msgs[msgs.length - 1].stopped).toBe(false);
+  });
+
+  it('shows the translated save-failed toast and logs with the completion fields when retries are exhausted', async () => {
+    useSettingsStore.setState({
+      globalSettings: { ...DEFAULT_SETTINGS, language: 'ar' },
+    });
+    mockPersistMessage.mockResolvedValueOnce({
+      success: false,
+      retries: 3,
+      error: 'backend unavailable',
+    });
+
+    stopStream('conv-1', 'abort');
+
+    await vi.waitFor(() => expect(mockToastError).toHaveBeenCalledTimes(1));
+    expect(mockTranslate).toHaveBeenCalledWith('error.messageSaveFailed', 'ar');
+    expect(mockToastError).toHaveBeenCalledWith('error.messageSaveFailed');
+    expect(mockLoggerError).toHaveBeenCalledWith('Message persistence failed after retries', {
+      conversationId: 'conv-1',
+      messageId: 'msg-2',
+      role: 'assistant',
+      retries: 3,
+      error: 'backend unavailable',
+    });
+  });
+
+  it('does not toast or log when persistence succeeds', async () => {
+    stopStream('conv-1', 'abort');
+
+    await vi.waitFor(() => expect(mockPersistMessage).toHaveBeenCalledTimes(1));
+    expect(mockToastError).not.toHaveBeenCalled();
+    expect(mockLoggerError).not.toHaveBeenCalled();
+  });
+
+  it('logs an unexpected persistence rejection instead of leaving it unhandled', async () => {
+    // The wrapper resolves retryable failures into its result; a rejection
+    // means an unexpected crash. Stream teardown must not end in an unhandled
+    // promise rejection, so the rejection is logged and swallowed.
+    mockPersistMessage.mockRejectedValueOnce(new Error('transport crashed'));
+
+    stopStream('conv-1', 'abort');
+
+    await vi.waitFor(() =>
+      expect(mockLoggerError).toHaveBeenCalledWith('Message persistence failed unexpectedly', {
+        conversationId: 'conv-1',
+        messageId: 'msg-2',
+        error: 'transport crashed',
+      })
+    );
+    expect(mockToastError).not.toHaveBeenCalled();
   });
 });

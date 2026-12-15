@@ -10,7 +10,7 @@ import { translate } from '@/lib/i18n';
 import { stopStream } from '@/store/coordination';
 import { useMessageStore } from '@/store/message-store';
 import { triggerAutoTitle } from './useAutoTitle';
-import { persistMessage } from '@/features/conversation/utils/message-persistence';
+import { persistMessage } from '@/lib/message-persistence';
 import {
   sanitizeError,
   BackendErrorSchema,
@@ -85,19 +85,30 @@ const handleToken = (payload: OllamaToken) => {
     const msgs = useMessageStore.getState().messages[convId];
     const lastMsg = msgs?.[msgs.length - 1];
     if (lastMsg && lastMsg.role === 'assistant') {
-      persistMessage(convId, lastMsg).then((result) => {
-        if (!result.success) {
-          const lang = useSettingsStore.getState().globalSettings.language;
-          toast.error(translate('error.messageSaveFailed', lang));
-          logger.error('Message persistence failed after retries', {
+      persistMessage(convId, lastMsg)
+        .then((result) => {
+          if (!result.success) {
+            const lang = useSettingsStore.getState().globalSettings.language;
+            toast.error(translate('error.messageSaveFailed', lang));
+            logger.error('Message persistence failed after retries', {
+              conversationId: convId,
+              messageId: lastMsg.id,
+              role: lastMsg.role,
+              retries: result.retries,
+              error: result.error,
+            });
+          }
+        })
+        .catch((err: unknown) => {
+          // The wrapper resolves retryable failures into its result; a
+          // rejection means an unexpected crash. Log and swallow so event
+          // handling never ends in an unhandled promise rejection.
+          logger.error('Message persistence failed unexpectedly', {
             conversationId: convId,
             messageId: lastMsg.id,
-            role: lastMsg.role,
-            retries: result.retries,
-            error: result.error,
+            error: err instanceof Error ? err.message : String(err),
           });
-        }
-      });
+        });
     }
 
     // Auto-generate title only if the conversation still exists

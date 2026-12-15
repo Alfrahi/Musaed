@@ -57,7 +57,7 @@ const mockPersistMessage = vi.hoisted(() =>
   vi.fn().mockResolvedValue({ success: true, retries: 0 })
 );
 
-vi.mock('@/features/conversation/utils/message-persistence', () => ({
+vi.mock('@/lib/message-persistence', () => ({
   persistMessage: (...args: unknown[]) => mockPersistMessage(...args),
 }));
 
@@ -242,11 +242,11 @@ afterEach(() => {
 });
 
 describe('stream stop persists the partial assistant reply (real stores)', () => {
-  // Non-inverted companions to the expected-fail tests below: the scripted
-  // stop must flush the buffered partial content into the message store with
-  // the terminal-state markers, both before and after persistence is wired
-  // for non-completion terminal states. Keeps crashes and mock drift loud —
-  // `.fails` would otherwise swallow them.
+  // In-memory companions to the persistence tests below: the scripted stop
+  // must flush the buffered partial content into the message store with the
+  // terminal-state markers before the backend write happens. Keeps crashes
+  // and mock drift loud instead of silently masking them as persistence
+  // failures.
   it('flushes the buffered partial content and the stop marker into the message store when the user stops the stream', async () => {
     seedConversationWithActiveStream();
     mountListeners();
@@ -287,41 +287,36 @@ describe('stream stop persists the partial assistant reply (real stores)', () =>
     expect(useUIStore.getState().isStreaming).toBe(false);
   });
 
-  // Expected fail until terminal stream states persist assistant content:
-  // when the user stops a stream, the flushed partial reply must be written
+  // When the user stops a stream, the flushed partial reply must be written
   // to the backend through the same retrying append wrapper the completion
-  // path uses (append upserts by message id, so a later completion safely
-  // overwrites the partial). Remove the `.fails` marker when the persistence
-  // wiring lands.
-  it.fails(
-    'persists the partial reply with the stop marker when the user stops the stream',
-    async () => {
-      seedConversationWithActiveStream();
-      mountListeners();
-      await waitForEventHandlers();
+  // path uses. Append upserts by message id, so a later completion safely
+  // overwrites the partial. The payload carries the session-only `stopped`
+  // marker; what the backend stores (and what a restart restores) is the
+  // content and the terminal `done` flag.
+  it('persists the partial reply with the stop marker when the user stops the stream', async () => {
+    seedConversationWithActiveStream();
+    mountListeners();
+    await waitForEventHandlers();
 
-      streamPartialContent();
-      stopStream(CONV_A, 'abort', REQUEST_A);
+    streamPartialContent();
+    stopStream(CONV_A, 'abort', REQUEST_A);
 
-      expect(mockPersistMessage).toHaveBeenCalledTimes(1);
-      expect(mockPersistMessage).toHaveBeenCalledWith(
-        CONV_A,
-        expect.objectContaining({
-          id: `asst-${REQUEST_A}`,
-          role: 'assistant',
-          content: PARTIAL_CONTENT,
-          done: true,
-          stopped: true,
-        })
-      );
-    }
-  );
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      CONV_A,
+      expect.objectContaining({
+        id: `asst-${REQUEST_A}`,
+        role: 'assistant',
+        content: PARTIAL_CONTENT,
+        done: true,
+        stopped: true,
+      })
+    );
+  });
 
-  // Expected fail for the same reason as the abort test above: an error event
-  // is also a terminal stream state, and the partial content the user saw
-  // must reach the backend through the same retrying append wrapper. Remove
-  // the `.fails` marker when the persistence wiring lands.
-  it.fails('persists the partial reply when the stream ends with an error event', async () => {
+  // An error event is also a terminal stream state: the partial content the
+  // user saw must reach the backend through the same retrying append wrapper.
+  it('persists the partial reply when the stream ends with an error event', async () => {
     seedConversationWithActiveStream();
     mountListeners();
     await waitForEventHandlers();

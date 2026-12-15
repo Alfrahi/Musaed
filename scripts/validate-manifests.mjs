@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-import { readFileSync, readdirSync } from "fs";
+import { readFileSync, readdirSync, existsSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 
@@ -9,6 +9,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = join(__dirname, "..");
 const FEATURES_DIR = join(PROJECT_ROOT, "apps/web/src/features");
 const STORE_DIR = join(PROJECT_ROOT, "apps/web/src/store");
+const SRC_DIR = join(PROJECT_ROOT, "apps/web/src");
 const IPC_TS = join(PROJECT_ROOT, "apps/web/src/lib/ipc.ts");
 const IPC_DIR = join(PROJECT_ROOT, "apps/web/src/lib/ipc");
 
@@ -402,6 +403,66 @@ function parseIpcNamespaceToCommandMap() {
 }
 
 /**
+ * Build the combined regex matching any `namespaceApi.method` call, tolerating
+ * whitespace (including newlines) between the namespace and the `.method`
+ * accessor — common in chained-promise call sites like `ollamaApi\n  .foo()`.
+ *
+ * @param {Map<string, Set<string>>} nsToCmd - Map from parseIpcNamespaceToCommandMap().
+ * @returns {RegExp|null} - Combined matcher, or null when no namespaces exist.
+ */
+function buildIpcCallMatcher(nsToCmd) {
+  const patterns = [];
+  for (const [nsKey] of nsToCmd) {
+    const [ns, method] = nsKey.split('.');
+    patterns.push(`${ns}\\s*\\.${method}\\b`);
+  }
+  return patterns.length > 0 ? new RegExp(patterns.join('|'), 'g') : null;
+}
+
+/**
+ * Match IPC namespace calls in one file's source text and add the mapped
+ * `cmd_xxx` commands to `used`.
+ */
+function collectIpcCommands(content, combined, nsToCmd, used) {
+  // Strip comments so JSDoc mentions like `traceApi.append` in
+  // `* and the underlying trace record persisted via \`traceApi.append\``
+  // don't register as real calls.
+  const stripped = content
+    .replace(/\/\*[\s\S]*?\*\//g, '')   // block comments
+    .replace(/\/\/[^\n]*/g, '');        // line comments
+  // No known namespaces (e.g. ipc.ts is a pure barrel): nothing to match.
+  // An empty regex would otherwise match the empty string forever.
+  if (!combined) return;
+  let match;
+  while ((match = combined.exec(stripped)) !== null) {
+    // Normalize whitespace (incl. newlines) so `ns\n  .method` maps
+    // to the canonical `ns.method` key the map is built with.
+    const nsKey = match[0].replace(/\s+/g, '');
+    const cmds = nsToCmd.get(nsKey);
+    if (cmds) for (const cmd of cmds) used.add(cmd);
+    // Safe-guard: zero-length matches don't advance lastIndex on old
+    // V8; don't rely on it.
+    if (combined.lastIndex === match.index) combined.lastIndex++;
+  }
+}
+
+/**
+ * Scan one .ts/.tsx file for IPC namespace API usage.
+ *
+ * @param {string} filePath - Path to a TypeScript source file.
+ * @param {Map<string, Set<string>>} nsToCmd - Map from parseIpcNamespaceToCommandMap().
+ * @returns {Set<string>} - Set of `cmd_xxx` names invoked in the file.
+ */
+function scanFileIpcUsage(filePath, nsToCmd) {
+  const used = new Set();
+  try {
+    const raw = readFileSync(filePath, 'utf-8');
+    collectIpcCommands(raw, buildIpcCallMatcher(nsToCmd), nsToCmd, used);
+  } catch { /* unreadable or missing file contributes nothing */ }
+  return used;
+}
+
+/**
  * Scan all .ts/.tsx files in a feature directory for IPC namespace API usage
  * and return the set of `cmd_xxx` commands actually invoked.
  *
@@ -411,47 +472,19 @@ function parseIpcNamespaceToCommandMap() {
  */
 function scanFeatureIpcUsage(featureDir, nsToCmd) {
   const used = new Set();
-  // Build a regex that matches any `namespaceApi.method` call, tolerating
-  // whitespace (including newlines) between the namespace and the `.method`
-  // accessor — common in chained-promise call sites like `ollamaApi\n  .foo()`.
-  const patterns = [];
-  for (const [nsKey] of nsToCmd) {
-    const [ns, method] = nsKey.split('.');
-    patterns.push(`${ns}\\s*\\.${method}\\b`);
-  }
-  const combined = patterns.length > 0 ? new RegExp(patterns.join('|'), 'g') : null;
+  const combined = buildIpcCallMatcher(nsToCmd);
 
   function walkDir(dir) {
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       if (entry.name.includes('.test.') || entry.name.includes('.spec.')) continue;
-      if (entry.name === 'node_modules' || entry.name === '__tests__') continue;
+      if (entry.name === 'node_modules' || entry.name === '__tests__' || entry.name === '__mocks__') continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         walkDir(full);
       } else if (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx')) {
-        const raw = readFileSync(full, 'utf-8');
-        // Strip comments so JSDoc mentions like `traceApi.append` in
-        // `* and the underlying trace record persisted via \`traceApi.append\``
-        // don't register as real calls.
-        const content = raw
-          .replace(/\/\*[\s\S]*?\*\//g, '')   // block comments
-          .replace(/\/\/[^\n]*/g, '');        // line comments
-        // No known namespaces (e.g. ipc.ts is a pure barrel): skip entirely.
-        // An empty regex would otherwise match the empty string forever.
-        if (!combined) continue;
-        let match;
-        while ((match = combined.exec(content)) !== null) {
-          // Normalize whitespace (incl. newlines) so `ns\n  .method` maps
-          // to the canonical `ns.method` key the map is built with.
-          const nsKey = match[0].replace(/\s+/g, '');
-          const cmds = nsToCmd.get(nsKey);
-          if (cmds) for (const cmd of cmds) used.add(cmd);
-          // Safe-guard: zero-length matches don't advance lastIndex on old
-          // V8; don't rely on it.
-          if (combined.lastIndex === match.index) combined.lastIndex++;
-        }
+        collectIpcCommands(readFileSync(full, 'utf-8'), combined, nsToCmd, used);
       }
     }
   }
@@ -460,11 +493,81 @@ function scanFeatureIpcUsage(featureDir, nsToCmd) {
 }
 
 /**
+ * Resolve the shared-layer modules (`@/lib/...`, `@/store/...`, `@/hooks/...`)
+ * that a feature's own source imports, to concrete file paths. Used to
+ * attribute IPC calls made inside shared infrastructure to the feature that
+ * consumes it — import-scoped, so a shared call can only count for a feature
+ * that actually imports the module making it.
+ *
+ * @param {string} featureDir - Path to the feature root directory.
+ * @returns {Set<string>} - Existing file paths imported via `@/` aliases into
+ *   the shared layers.
+ */
+function scanImportedSharedModules(featureDir) {
+  const specifiers = new Set();
+
+  function walkDir(dir) {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.name.includes('.test.') || entry.name.includes('.spec.')) continue;
+      if (entry.name === 'node_modules' || entry.name === '__tests__' || entry.name === '__mocks__') continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkDir(full);
+      } else if (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx')) {
+        const raw = readFileSync(full, 'utf-8');
+        let stripped = raw
+          .replace(/\/\*[\s\S]*?\*\//g, '')
+          .replace(/\/\/[^\n]*/g, '');
+        // Drop type-only import/export statements: they create no runtime
+        // dependency, so a module imported only for types must not have its
+        // IPC calls attributed to the importing feature.
+        stripped = stripped.replace(
+          /(?:import|export)\s+type\s+[^;]*?from\s*["'][^"']*["']/g,
+          ''
+        );
+        for (const m of stripped.matchAll(/(?:from|import|require)\s*["']@\/(lib|store|hooks)\/([^"']+)["']/g)) {
+          specifiers.add(`${m[1]}/${m[2]}`);
+        }
+      }
+    }
+  }
+  walkDir(featureDir);
+
+  const resolved = new Set();
+  for (const spec of specifiers) {
+    const base = join(SRC_DIR, spec);
+    for (const candidate of [`${base}.ts`, `${base}.tsx`, join(base, 'index.ts'), join(base, 'index.tsx')]) {
+      if (existsSync(candidate)) {
+        resolved.add(candidate);
+        break;
+      }
+    }
+  }
+  return resolved;
+}
+
+/**
  * Check IPC endpoint drift between a feature's manifest and its actual source.
  *
  * Reports two kinds of drift:
- *  1. Manifest declares an endpoint the feature source never calls.
- *  2. Feature source calls an endpoint not listed in the manifest.
+ *  1. Manifest declares an endpoint that is never used — neither by the
+ *     feature's own source nor by a shared-infrastructure module the feature
+ *     imports (`@/lib/*`, `@/store/*`, `@/hooks/*` — e.g. a persistence
+ *     wrapper shared with the stream coordinator). Attribution is
+ *     import-scoped: a call living in shared code counts only for features
+ *     that actually import that module, so it can never whitelist a stale
+ *     declaration elsewhere.
+ *  2. Feature source calls an endpoint not listed in the manifest. This
+ *     direction is checked against the feature's OWN source only — it is
+ *     NOT mechanically enforced for consumption routed exclusively through
+ *     a shared wrapper (forcing importers of e.g. the composition root's
+ *     shared shortcuts to declare the endpoints those wrappers call would
+ *     contradict the documented composition-root delegation). By convention
+ *     a feature consuming an endpoint through a wrapper declares it; the
+ *     wrapper's own call site is covered by the declaring feature's
+ *     direction-1 check.
  *
  * @param {string} feature - Feature name.
  * @param {string} manifestPath - Path to feature.manifest.ts.
@@ -474,16 +577,26 @@ function scanFeatureIpcUsage(featureDir, nsToCmd) {
  */
 function checkIpcEndpointDrift(feature, manifestPath, featureDir, nsToCmd) {
   const declared = new Set(extractIpcEndpoints(manifestPath));
-  const actual = scanFeatureIpcUsage(featureDir, nsToCmd);
+  const ownUsage = scanFeatureIpcUsage(featureDir, nsToCmd);
+
+  const effectiveUsage = new Set(ownUsage);
+  for (const sharedFile of scanImportedSharedModules(featureDir)) {
+    for (const cmd of scanFileIpcUsage(sharedFile, nsToCmd)) {
+      effectiveUsage.add(cmd);
+    }
+  }
+
   let drift = false;
   for (const cmd of declared) {
     if (SHARED_COMMANDS.has(cmd)) continue;
-    if (!actual.has(cmd)) {
-      console.error(`  ❌ IPC drift: manifest of ${feature} declares '${cmd}' but source never calls it.`);
+    if (!effectiveUsage.has(cmd)) {
+      console.error(
+        `  ❌ IPC drift: manifest of ${feature} declares '${cmd}' but neither its source nor the shared modules it imports call it.`
+      );
       drift = true;
     }
   }
-  for (const cmd of actual) {
+  for (const cmd of ownUsage) {
     if (SHARED_COMMANDS.has(cmd)) continue;
     if (!declared.has(cmd)) {
       console.error(`  ❌ IPC drift: feature ${feature} calls '${cmd}' but manifest does not declare it.`);

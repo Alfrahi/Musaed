@@ -209,7 +209,8 @@ export const mockUtils = {
     stopStream: vi.fn(),
     flushAndStop: vi.fn(),
   },
-  persistUserMessage: vi.fn().mockResolvedValue(true),
+  persistUserMessage: vi.fn().mockResolvedValue({ success: true, retries: 0 }),
+  persistMessage: vi.fn().mockResolvedValue({ success: true, retries: 0 }),
   logger: {
     error: vi.fn(),
   },
@@ -309,8 +310,9 @@ vi.mock('@/store/model-params-store', () => ({
   })),
 }));
 
-vi.mock('@/features/conversation/utils/message-persistence', () => ({
+vi.mock('@/lib/message-persistence', () => ({
   persistUserMessage: mockUtils.persistUserMessage,
+  persistMessage: mockUtils.persistMessage,
 }));
 
 vi.mock('@/lib/logger', () => ({ logger: mockUtils.logger }));

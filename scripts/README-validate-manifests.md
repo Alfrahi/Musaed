@@ -7,7 +7,9 @@ This script validates the consistency between feature manifests (`feature.manife
 1. **stateSchemas consistency**: Ensures the version declared in the manifest matches the actual store version (`version:` literal or `*_VERSION` constant).
 2. **publicApi consistency**: Ensures hooks, components, and utils declared in the manifest are actually exported in `index.ts`. Supports both named and `default as` re-export patterns from `./components/*`, `./hooks/*`, `./utils/*`, and `@/store/*`.
 3. **failureModes warning**: Warns (does not fail) when a feature declares IPC endpoints but no `failureModes` in its manifest (STANDARDS.md §13).
-4. **IPC endpoint drift check**: Verifies that IPC endpoints declared in a feature manifest are registered in the command registry (`checkIpcEndpointDrift`).
+4. **IPC endpoint drift check** (`checkIpcEndpointDrift`): Verifies in both directions that a feature's manifest and its source agree on IPC usage:
+   - every endpoint declared in the manifest must be used — either by the feature's own source, or by a shared-infrastructure module (`@/lib/*`, `@/store/*`, `@/hooks/*`) that the feature imports (e.g. the message persistence wrapper shared with the stream coordinator in `src/store`). Attribution is import-scoped: a call living in shared code counts only for features that actually import that module, so it can never mask a stale declaration in some other feature;
+   - every endpoint the feature's own source calls must be declared in its manifest. Direction 2 inspects the feature's own source only, so consumption routed exclusively through a shared wrapper is not mechanically enforced (enforcing it would, for example, force the composition root to declare the endpoints its shared shortcuts call, contradicting its documented delegation). By convention, a feature consuming an endpoint through a wrapper declares it; the wrapper's call site is covered by the declaring feature's direction-1 check.
 
 ## Findings addressed
 

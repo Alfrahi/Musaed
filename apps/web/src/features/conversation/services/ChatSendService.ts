@@ -22,7 +22,7 @@ import { useConversationStore } from '@/store/conversation-store';
 import { selectResolvedParams } from '@/store/model-params-store';
 import { stopStream } from '@/store/coordination';
 
-import { persistUserMessage } from '@/features/conversation/utils/message-persistence';
+import { persistUserMessage } from '@/lib/message-persistence';
 import type { FileAttachment } from '@/features/conversation/hooks/useAttachmentUtils';
 import type { ChatRagSource } from '@/features/conversation/hooks/useChatRag';
 

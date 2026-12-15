@@ -9,6 +9,11 @@ import { useModelParamsStore } from '@/store/model-params-store';
 import { useStreamingStore } from '@/store/streaming-store';
 import { useMessageStore } from '@/store/message-store';
 import { traceStoreMutation } from '@/lib/store-tracing';
+import { persistMessage } from '@/lib/message-persistence';
+import { translate } from '@/lib/i18n';
+import { logger } from '@/lib/logger';
+import toast from 'react-hot-toast';
+import type { Message } from '@musaed/contracts';
 // `ConversationMetadata` is defined in conversation-store.ts and re-exported from
 // the store barrel; coordination.ts historically also exported it. We re-export
 // (not redefine) to keep a single canonical declaration and avoid TS2308
@@ -21,9 +26,13 @@ import { drainPendingTokenBatch } from '@/lib/token-coalescer';
  * Coordinates streaming start/stop between the streaming store
  * and UI state (isStreaming flag).
  *
- * This replaces the previous coordination module that also handled
- * persistence batching. Now that persistence is handled by the Rust
- * backend, coordination only manages the streaming lifecycle.
+ * `stopStream` is the single owner of the stream teardown policy: it flushes
+ * buffered tokens into the message store, applies the terminal-state marker,
+ * and — for the abort/error terminal states — persists the final assistant
+ * message to the backend through the retrying append wrapper. (Conversation
+ * and message rows themselves are persisted by the Rust backend; this module
+ * only drives the assistant-reply write at stream resolution.) See the
+ * persistence policy documented on {@link stopStream}.
  */
 
 /** Reason a stream is being stopped. Determines flush/marker behavior. */
@@ -132,21 +141,120 @@ export function flushAndStop(conversationId: string, expectedRequestId?: string)
  *   `true`; `complete` explicitly resets to `false` so a previously-stopped
  *   message doesn't carry the flag forward; `error`/`batch-end` leave it
  *   as the caller set it.
+ * - `persist`: whether `stopStream` itself writes the final assistant message
+ *   to the backend through the retrying append wrapper. `abort` and `error`
+ *   persist here because no other code path runs for those terminal states —
+ *   skipping it would lose the partial reply on restart. `complete` does NOT
+ *   persist here: the done-event handler persists the same message right
+ *   after `stopStream` returns, and the append command upserts by message id,
+ *   so keeping a single writer per terminal state avoids a redundant IPC
+ *   round-trip without risking divergence. `batch-end` discards buffered
+ *   content (orphan cleanup) and has no meaningful content to persist.
  *
  * Centralizing these as data (instead of scattered `if reason === ...` blocks)
  * makes the invariant machine-readable: adding a new stop reason forces the
- * author to declare the two levers up front, and the behavior is auditable in
- * one place.
+ * author to declare the three levers up front, and the behavior is auditable
+ * in one place.
  */
 export const STOP_TRANSITIONS: Record<
   StopReason,
-  { flush: boolean; stoppedMarker: boolean | null }
+  { flush: boolean; stoppedMarker: boolean | null; persist: boolean }
 > = {
-  complete: { flush: true, stoppedMarker: false },
-  abort: { flush: true, stoppedMarker: true },
-  error: { flush: true, stoppedMarker: null },
-  'batch-end': { flush: false, stoppedMarker: null },
+  complete: { flush: true, stoppedMarker: false, persist: false },
+  abort: { flush: true, stoppedMarker: true, persist: true },
+  error: { flush: true, stoppedMarker: null, persist: true },
+  'batch-end': { flush: false, stoppedMarker: null, persist: false },
 };
+
+/**
+ * Returns the assistant message belonging to this stream's turn — the last
+ * message, matching the stream's requestId — or null when it does not exist
+ * yet or was removed.
+ *
+ * The match must be exact because the send pipeline registers the stream
+ * BEFORE adding the turn's assistant placeholder: during that pre-stream
+ * window the last message is the previous turn's reply (or nothing), and
+ * neither the `stopped` marker nor persistence may touch it.
+ */
+function findStreamAssistantMessage(conversationId: string, requestId: string): Message | null {
+  if (!requestId) return null;
+  const msgs = useMessageStore.getState().messages[conversationId];
+  const lastMsg = msgs?.[msgs.length - 1];
+  if (!lastMsg || lastMsg.role !== 'assistant' || lastMsg.requestId !== requestId) return null;
+  return lastMsg;
+}
+
+/**
+ * Persists the assistant message of the turn owned by `requestId` after the
+ * conversation's stream ended in a non-completion terminal state (user stop
+ * or backend error).
+ *
+ * Targets ONLY the assistant message carrying that requestId — never "the
+ * last message" — because the stream is registered before the turn's
+ * assistant placeholder is added to the message store. A stop during that
+ * pre-stream window would otherwise rewrite the previous turn's (already
+ * persisted) reply. When no matching placeholder exists yet, there is
+ * nothing to persist.
+ *
+ * Abort/error are terminal: the stream can never deliver more tokens, but
+ * `done` is only set by the flush path when it produced content. The
+ * in-memory message is therefore normalized to `done: true` so the live UI
+ * does not render the turn as permanently streaming. The `stopped` flag
+ * travels with the payload but is a session-only UI marker — the backend
+ * message schema does not store it, so after a restart the truncated reply
+ * shows as a completed message.
+ *
+ * A terminal turn with no content and no error metadata is normalized in the
+ * store but NOT persisted: there is nothing the user saw worth restoring, and
+ * a blank row would come back after a restart as an unexplained empty
+ * bubble.
+ *
+ * Fire-and-forget: callers cannot await durability (consistent with the
+ * completion path, which persists the same way after `stopStream` returns).
+ * The append command upserts by message id, so a later completion
+ * overwriting this partial is safe. Failures after the wrapper's retries
+ * surface as the same translated toast the completion path shows, with the
+ * same log fields.
+ */
+function persistResolvedAssistantMessage(conversationId: string, requestId: string): void {
+  const lastMsg = findStreamAssistantMessage(conversationId, requestId);
+  if (!lastMsg) return;
+
+  // Terminal normalization: keep the store and the payload identical so the
+  // message is not left looking in-flight anywhere it is rendered.
+  const finalMsg: Message = lastMsg.done ? lastMsg : { ...lastMsg, done: true };
+  if (!lastMsg.done) {
+    useMessageStore.getState().updateMessage(conversationId, lastMsg.id, { done: true });
+  }
+
+  // Nothing user-visible to restore from an empty, error-less turn.
+  if (finalMsg.content === '' && finalMsg.error == null) return;
+
+  persistMessage(conversationId, finalMsg)
+    .then((result) => {
+      if (!result.success) {
+        const lang = useSettingsStore.getState().globalSettings.language;
+        toast.error(translate('error.messageSaveFailed', lang));
+        logger.error('Message persistence failed after retries', {
+          conversationId,
+          messageId: finalMsg.id,
+          role: finalMsg.role,
+          retries: result.retries,
+          error: result.error,
+        });
+      }
+    })
+    .catch((err: unknown) => {
+      // The wrapper resolves retryable failures into its result; a rejection
+      // here means an unexpected crash (e.g. a transport bug). Swallow it so
+      // stream teardown never ends in an unhandled promise rejection.
+      logger.error('Message persistence failed unexpectedly', {
+        conversationId,
+        messageId: finalMsg.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+}
 
 /**
  * The single entry point for stopping a conversation's stream.
@@ -158,12 +266,35 @@ export const STOP_TRANSITIONS: Record<
  * Each {@link StopReason reason} pins down those three decisions so the
  * behavior is uniform and discoverable:
  *
- * | reason       | flushes | `stopped` on last msg | clears `isStreaming` |
- * | ------------ | :----: | :---------------------: | :------------------: |
- * | `'complete'` |   ✓    |       `false`           |         ✓            |
- * | `'abort'`    |   ✓    |       `true`            |         ✓            |
- * | `'error'`    |   ✓    |       (untouched)       |         ✓            |
- * | `'batch-end'`|   ✗    |       (untouched)       |         ✓            |
+ * | reason       | flushes | `stopped` on this turn's reply | clears `isStreaming` | persists reply |
+ * | ------------ | :----: | :----------------------------: | :------------------: | :------------: |
+ * | `'complete'` |   ✓    |       `false`           |         ✓            |  via caller    |
+ * | `'abort'`    |   ✓    |       `true`            |         ✓            |      ✓         |
+ * | `'error'`    |   ✓    |       (untouched)       |         ✓            |      ✓         |
+ * | `'batch-end'`|   ✗    |       (untouched)       |         ✓            |      ✗         |
+ *
+ * **Persistence policy**: every terminal stream state must leave the
+ * assistant content persisted to the backend, not just in the in-memory
+ * message store.
+ *
+ * - `'abort'` / `'error'`: `stopStream` itself persists this stream's
+ *   assistant message (see {@link persistResolvedAssistantMessage}) after the
+ *   flush and `stopped`-marker updates, normalizing it to `done: true`. These
+ *   terminal states have no other code path that would persist, so without
+ *   this the partial reply is lost on restart.
+ * - `'complete'`: the done-event handler persists the same message right
+ *   after `stopStream` returns. It is kept as the single writer for this
+ *   state; the append command upserts by message id, so persistence running
+ *   before or after teardown is safe either way.
+ * - `'batch-end'`: no flush and no persist — buffered content is deliberately
+ *   discarded (orphan cleanup).
+ *
+ * All persistence is fire-and-forget: `stopStream` returns without waiting
+ * for the backend write (retrying internally), so callers have no durability
+ * acknowledgment — the same contract as the completion path. If the backend
+ * write exhausts its retries on the abort/error paths, the user sees the
+ * same translated "message save failed" toast the completion path shows, and
+ * the failure is logged with the same fields.
  *
  * **Flush + race guard**: For `'complete'`, `'abort'`, and `'error'`, the
  * function first calls {@link flushAndStop} so buffered tokens are persisted
@@ -193,8 +324,10 @@ export const STOP_TRANSITIONS: Record<
  * This keeps the flag truthful when multiple conversations stream concurrently.
  *
  * **Backend abort**: Callers that need to abort the backend stream MUST call
- * `chatApi.abort(requestId)` BEFORE calling this function. The store layer
- * does not initiate IPC.
+ * `chatApi.abort(requestId)` BEFORE calling this function — teardown itself
+ * never cancels the backend request. (The one IPC the coordinator initiates
+ * itself is the terminal-state persistence write, via the shared retrying
+ * persistence wrapper.)
  *
  * Idempotent: safe to call multiple times for the same conversation —
  * duplicate calls after resolution are silently ignored (see resolution
@@ -230,6 +363,11 @@ export function stopStream(
   // after `complete` already ran).
   if (!(conversationId in useStreamingStore.getState().activeStreams)) return;
 
+  // Capture this stream's requestId before teardown removes the registry
+  // entry — terminal-state persistence targets the assistant message carrying
+  // exactly this id.
+  const activeRequestId = useStreamingStore.getState().activeStreams[conversationId];
+
   const transition = STOP_TRANSITIONS[reason];
 
   if (transition.flush) {
@@ -242,10 +380,27 @@ export function stopStream(
   // `stopped` marker from the transition table: `abort` (and no other reason)
   // marks user-initiated stop; `complete` clears it so a previously-stopped
   // message doesn't carry the flag forward. `null` leaves it untouched.
+  // Targeted at this stream's own assistant message (see
+  // {@link findStreamAssistantMessage}): a blind last-message write would
+  // stamp the previous turn's completed reply when the stop lands in the
+  // pre-stream window before this turn's placeholder exists.
   if (transition.stoppedMarker !== null) {
-    useMessageStore
-      .getState()
-      .updateLastMessage(conversationId, { stopped: transition.stoppedMarker });
+    const markerTarget = findStreamAssistantMessage(conversationId, activeRequestId);
+    if (markerTarget) {
+      useMessageStore.getState().updateMessage(conversationId, markerTarget.id, {
+        stopped: transition.stoppedMarker,
+      });
+    }
+  }
+
+  // Terminal-state persistence: on abort/error the turn's assistant message
+  // is now final (flushed content + marker applied), so write it to the
+  // backend. Runs after the marker update so the payload reflects the final
+  // in-memory state; what survives a restart is the content and the terminal
+  // `done` flag (the `stopped` marker is a session-only UI flag the backend
+  // schema does not store).
+  if (transition.persist) {
+    persistResolvedAssistantMessage(conversationId, activeRequestId);
   }
 
   // Only clear the global streaming flag when no streams remain active.

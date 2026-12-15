@@ -34,7 +34,7 @@ const mockPersistMessage = vi.hoisted(() =>
   vi.fn().mockResolvedValue({ success: true, retries: 0 })
 );
 
-vi.mock('@/features/conversation/utils/message-persistence', () => ({
+vi.mock('@/lib/message-persistence', () => ({
   persistMessage: (...args: unknown[]) => mockPersistMessage(...args),
 }));
 

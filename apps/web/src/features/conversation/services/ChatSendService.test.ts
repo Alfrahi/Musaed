@@ -107,7 +107,7 @@ vi.mock('@/lib/ipc', () => ({
   conversationApi: mockConversationApi,
 }));
 
-vi.mock('@/features/conversation/utils/message-persistence', () => ({
+vi.mock('@/lib/message-persistence', () => ({
   persistUserMessage: (...args: unknown[]) => mockPersistUserMessage(...args),
 }));
 
