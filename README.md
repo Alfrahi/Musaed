@@ -167,7 +167,7 @@ All scripts are executed via `pnpm` and `cargo`:
 | `pnpm build`                                                                                    | Compiles the Tauri production binary                                                    |
 | `pnpm prod:build`                                                                               | Full production build: executes validation, i18n check, static export, and Tauri build  |
 | `pnpm test`                                                                                     | Runs frontend unit tests via Vitest                                                     |
-| `pnpm --filter web test:integration`                                                            | Runs frontend integration tests via Vitest                                              |
+| `pnpm --filter web test:integration`                                                            | Runs the frontend integration suite via Vitest (no test files yet)                      |
 | `pnpm lint`                                                                                     | Runs ESLint across `apps/web/src`                                                       |
 | `pnpm type-check`                                                                               | Runs TypeScript compiler checks across all workspace projects                           |
 | `pnpm arch-check`                                                                               | Validates architectural boundaries and feature imports with dependency-cruiser          |
@@ -255,12 +255,12 @@ Musaed maintains automated test suites across all layers:
 pnpm gate
 ```
 
-### 1. Frontend Unit & Integration Testing
+### 1. Frontend Unit Testing
 
 Powered by **Vitest** and **React Testing Library**:
 
 - Unit tests co-located with feature components and hooks.
-- Integration tests simulating IPC bridge responses, Zustand store updates, and streaming lifecycle.
+- A dedicated integration suite (`vitest.integration.config.ts`) is being introduced; it currently matches no test files, so `pnpm --filter web test:integration` passes without executing any tests until the suite is populated.
 
 ### 2. Visual Regression Testing (RTL / LTR)
 
@@ -281,7 +281,7 @@ Powered by **Cargo Test**:
 Every commit and pull request is verified by a 5-stage GitHub Actions pipeline (`.github/workflows/ci.yml`):
 
 1. **Validate**: ESLint, TypeScript `type-check`, boundary analysis (`arch-check`), i18n parity, contract alignment (`validate:contracts --strict`), IPC ACL mapping, and no-TODO checks.
-2. **Test**: Frontend unit & integration tests, plus `pnpm audit` (fails on moderate+ advisories).
+2. **Test**: Frontend unit tests, plus `pnpm audit` (fails on moderate+ advisories). The integration step runs the dedicated integration config, which does not yet contain any test files (the suite is being introduced).
 3. **Rust**: `cargo fmt`, `cargo clippy` (-D warnings), `cargo test`, and `cargo audit` (RustSec advisory database).
 4. **Visual Tests**: Playwright visual regression tests covering Arabic RTL and English LTR views.
 5. **Build**: Static export validation and full native Tauri build compilation.

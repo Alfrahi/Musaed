@@ -112,7 +112,9 @@ jobs:
       - name: Run unit tests
         run: pnpm test
 
-      - name: Run integration tests
+      # Runs the dedicated vitest integration config. Until *.integration.test.ts
+      # files exist, passWithNoTests: true keeps this step green without running tests.
+      - name: Run integration suite
         run: pnpm --filter web test:integration
 
   # ── Job 3: Rust checks ─────────────────────────────────
