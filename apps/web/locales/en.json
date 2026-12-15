@@ -98,6 +98,7 @@
     "shortcutStop": "ESC to Stop",
     "stop": "Stop",
     "stopStreaming": "Stop streaming",
+    "alreadyStreaming": "This conversation is already streaming. Please stop the current response first.",
     "stoppedByUser": "Stopped by user",
     "regenerate": "Regenerate",
     "continue": "Continue",

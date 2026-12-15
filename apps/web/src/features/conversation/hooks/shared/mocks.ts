@@ -28,19 +28,6 @@ const mockTranslation = {
   }),
 };
 
-// Mock to handle the incorrect usage in production code
-const mockSettingsState = {
-  globalSettings: {
-    language: 'en',
-    ollamaUrl: 'http://localhost:11434',
-    numCtx: 4096,
-    enterToSend: true,
-  },
-  getState: () => mockSettingsState,
-};
-
-const mockUseSettingsStore = selectorAware(mockSettingsState);
-
 // Mock IPC module
 export const mockIpc = {
   checkIsTauri: vi.fn(() => true),
@@ -134,27 +121,15 @@ export const mockStores = {
     conversationIds: ['conv1'],
     updateConversation: vi.fn(),
     batchUpdate: vi.fn(),
-    getState: vi.fn().mockImplementation(() => ({
-      conversations: {
-        conv1: {
-          id: 'conv1',
-          title: 'Test Conversation',
-          model: 'llama3',
-          settings: { language: 'en' },
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        },
-      },
-      currentConversationId: 'conv1',
-      conversationIds: ['conv1'],
-      updateConversation: vi.fn(),
-      batchUpdate: vi.fn(),
-    })),
+    // Returns the live store object (like the settings/streaming mocks) so
+    // imperative reads see test mutations instead of a frozen snapshot.
+    getState: vi.fn(() => mockStores.conversationStore),
   },
   settingsStore: {
     globalSettings: {
       language: 'en',
       ollamaUrl: 'http://localhost:11434',
+      numCtx: 4096,
       enterToSend: true,
     },
     getState: vi.fn().mockImplementation(() => mockStores.settingsStore),
@@ -170,6 +145,12 @@ export const mockStores = {
 };
 
 // Mock store hooks
+
+// Selector reads and imperative `getState()` reads resolve against the SAME
+// object, so tests mutating `mockStores.settingsStore` are seen through both
+// access paths (the hooks read settings imperatively inside callbacks too).
+const mockUseSettingsStore = selectorAware(mockStores.settingsStore);
+
 const mockStoreHooks = {
   useMessageStore: selectorAware({
     ...mockStores.messageStore,
@@ -183,8 +164,18 @@ const mockStoreHooks = {
     ...mockStores.modelStore,
     selectedModel: mockStores.modelStore.selectedModel,
   })),
-  useConversationStore: selectorAware(mockStores.conversationStore),
-  useSettingsStore: mockUseSettingsStore,
+  // `getState` is attached so hooks that read the current conversation
+  // imperatively inside callbacks (e.g. useChatInput's send handler) resolve
+  // against the same mutable state the tests manipulate.
+  useConversationStore: Object.assign(selectorAware(mockStores.conversationStore), {
+    getState: () => mockStores.conversationStore,
+  }),
+  // `getState` is attached so hooks that read settings imperatively inside
+  // callbacks (e.g. the Enter-to-send check in useChatInput) resolve against
+  // the same mutable state the tests manipulate.
+  useSettingsStore: Object.assign(mockUseSettingsStore, {
+    getState: () => mockStores.settingsStore,
+  }),
   useRagStore: vi.fn(() => ({
     ...mockStores.ragStore,
     activeProjectId: mockStores.ragStore.activeProjectId,
@@ -286,8 +277,11 @@ vi.mock('@/store/settings-store', () => ({
   useLanguage: vi.fn(() => 'en'),
   useOllamaUrl: vi.fn(() => 'http://localhost:11434'),
   useEnterToSend: () => mockStores.settingsStore.globalSettings.enterToSend,
-  // Direct store access
-  globalSettings: { ...mockStores.settingsStore.globalSettings, numCtx: 4096 },
+  // Direct store access — a getter so it always reflects the current
+  // mockStores.settingsStore.globalSettings instead of a factory-time copy.
+  get globalSettings() {
+    return mockStores.settingsStore.globalSettings;
+  },
 }));
 
 vi.mock('@/store/rag-store', () => ({

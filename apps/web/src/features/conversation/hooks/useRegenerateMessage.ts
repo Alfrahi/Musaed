@@ -12,7 +12,7 @@ import type { Message } from '@musaed/contracts';
 export function useRegenerateMessage(
   currentConversationId: string | null,
   messages: Message[],
-  sendMessage: (input: string, images?: string[]) => void
+  sendMessage: (input: string, images?: string[]) => Promise<boolean>
 ) {
   const regenerateMessage = useCallback(
     (assistantMsgId: string) => {

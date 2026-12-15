@@ -62,6 +62,7 @@ const mockConversationApi = vi.hoisted(() => ({
 
 const mockPersistUserMessage = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const mockStopStream = vi.hoisted(() => vi.fn());
+const mockToastError = vi.hoisted(() => vi.fn());
 const mockLogger = vi.hoisted(() => ({ error: vi.fn() }));
 const mockSelectResolvedParams = vi.hoisted(() =>
   vi.fn((_model: string, _ctx: number | null, _dp: unknown): ModelParams => DEFAULT_MODEL_PARAMS)
@@ -115,8 +116,11 @@ vi.mock('@/lib/logger', () => ({
   logger: mockLogger,
 }));
 
+vi.mock('react-hot-toast', () => ({ default: { error: mockToastError } }));
+
 // Import after mocks are in place.
 import { ChatSendService } from './ChatSendService';
+import { ALREADY_STREAMING_TOAST_ID } from './streaming-guard';
 // Real streaming store (not mocked): the send-during-stream guard test seeds
 // an active stream through the production store implementation.
 import { useStreamingStore } from '@/store/streaming-store';
@@ -595,11 +599,14 @@ describe('ChatSendService.sendMessage', () => {
     expect(mockHandleStreamError.mock.calls[0][1]).toBe('conv1');
   });
 
-  it('throws when chatApi.chat returns non-true (connection failure)', async () => {
+  it('reports the send as started when chatApi.chat returns non-true (connection failure)', async () => {
     mockChatApi.chat.mockResolvedValue(false);
     const service = createService();
 
-    await service.sendMessage({ input: 'hello' });
+    // The turn (user + assistant messages) was already created when the chat
+    // call went out, so the attempt counts as started even though the call
+    // itself failed and the stream-error handler takes over.
+    await expect(service.sendMessage({ input: 'hello' })).resolves.toBe(true);
 
     expect(mockHandleStreamError).toHaveBeenCalledTimes(1);
     expect(mockHandleStreamError.mock.calls[0][0]).toBeInstanceOf(Error);
@@ -677,28 +684,17 @@ describe('ChatSendService.sendMessage', () => {
     );
   });
 
-  // Non-inverted companion to the expected-fail test below: a send attempted
-  // while the conversation is already streaming must complete without
-  // throwing, both before and after the re-entry guard lands. Keeps crashes
-  // and mock drift loud — `.fails` would otherwise swallow them.
-  it('does not throw when a send is attempted while the conversation is already streaming', async () => {
-    useStreamingStore.setState({
-      activeStreams: { conv1: 'req-active' },
-      liveContent: { conv1: { content: 'streaming' } },
-      pendingMetrics: {},
-      flushedStreams: new Set(),
-    });
-
+  it('reports the send as started when the pipeline reaches the chat call', async () => {
     const service = createService();
-    await expect(service.sendMessage({ input: 'hello' })).resolves.toBeUndefined();
+
+    await expect(service.sendMessage({ input: 'hello' })).resolves.toBe(true);
   });
 
-  // Expected fail until the send pipeline guards re-entry: while the target
-  // conversation already holds an active stream, sendMessage must show the
-  // "already streaming" feedback and return without registering a second
-  // stream or issuing a second chat call, leaving the in-flight generation
-  // untouched. Remove the `.fails` marker when the guard lands.
-  it.fails('rejects a second send while the conversation is already streaming', async () => {
+  // While the target conversation already holds an active stream, sendMessage
+  // must show the "already streaming" feedback and return without registering
+  // a second stream or issuing a second chat call, leaving the in-flight
+  // generation untouched.
+  it('rejects a second send while the conversation is already streaming', async () => {
     useStreamingStore.setState({
       activeStreams: { conv1: 'req-active' },
       liveContent: { conv1: { content: 'streaming' } },
@@ -707,14 +703,22 @@ describe('ChatSendService.sendMessage', () => {
     });
 
     const service = createService();
-    await service.sendMessage({ input: 'hello' });
+    await expect(service.sendMessage({ input: 'hello' })).resolves.toBe(false);
 
     // No second stream registration and no second chat call.
     expect(mockInitiateStreaming).not.toHaveBeenCalled();
     expect(mockChatApi.chat).not.toHaveBeenCalled();
 
-    // The pre-existing stream registration is left intact.
+    // The user is told why nothing was sent, via the shared deduped toast id
+    // so rejections from any entry point update one toast.
+    expect(mockToastError).toHaveBeenCalledWith('chat.alreadyStreaming', {
+      id: ALREADY_STREAMING_TOAST_ID,
+    });
+
+    // The pre-existing stream registration is left intact and no teardown
+    // runs against the in-flight generation.
     expect(useStreamingStore.getState().activeStreams).toEqual({ conv1: 'req-active' });
+    expect(mockStopStream).not.toHaveBeenCalled();
   });
 });
 
@@ -763,6 +767,34 @@ describe('ChatSendService.editAndResend', () => {
     expect(mockChatApi.chat).toHaveBeenCalled();
   });
 
+  // The edit pipeline registers its own stream and deletes the old assistant
+  // reply — re-entry while the conversation is streaming would overwrite the
+  // live registration and destroy the reply the in-flight stream is writing
+  // to. It must reject before mutating anything.
+  it('rejects an edit-and-resend while the conversation is already streaming', async () => {
+    useStreamingStore.setState({
+      activeStreams: { conv1: 'req-active' },
+      liveContent: { conv1: { content: 'streaming' } },
+      pendingMetrics: {},
+      flushedStreams: new Set(),
+    });
+
+    const service = createService();
+    await service.editAndResend({ editedMessageId: 'msg-user-1', newContent: 'edited' });
+
+    expect(mockInitiateStreaming).not.toHaveBeenCalled();
+    expect(mockChatApi.chat).not.toHaveBeenCalled();
+    expect(mockToastError).toHaveBeenCalledWith('chat.alreadyStreaming', {
+      id: ALREADY_STREAMING_TOAST_ID,
+    });
+
+    // No message mutation or backend deletion runs against the in-flight turn.
+    expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
+    expect(messageStoreActions.removeMessage).not.toHaveBeenCalled();
+    expect(mockConversationApi.deleteMessage).not.toHaveBeenCalled();
+    expect(useStreamingStore.getState().activeStreams).toEqual({ conv1: 'req-active' });
+  });
+
   it('skips when no conversation is selected', async () => {
     conversationStoreState.currentConversationId = null;
     const service = createService();
@@ -778,16 +810,62 @@ describe('ChatSendService.editAndResend', () => {
 
     await service.editAndResend({ editedMessageId: 'nonexistent', newContent: 'x' });
 
+    // Validation runs before the stream is registered: an invalid edit must
+    // never leave an orphaned registration behind.
+    expect(mockInitiateStreaming).not.toHaveBeenCalled();
     expect(mockChatApi.chat).not.toHaveBeenCalled();
   });
 
   it('cleans up orphaned stream when RAG assembly throws after initiateStreaming', async () => {
+    // A valid edited message so the failure happens after registration.
+    messageStoreState.messages = {
+      conv1: [
+        { id: 'msg-1', role: 'user', content: 'original', timestamp: 1, requestId: 'req-old' },
+      ],
+    };
     mockAssembleChatRag.mockRejectedValue(new Error('RAG failed'));
     const service = createService();
 
     await service.editAndResend({ editedMessageId: 'msg-1', newContent: 'x' });
 
+    expect(mockInitiateStreaming).toHaveBeenCalledWith('conv1', expect.any(String));
     expect(mockStopStream).toHaveBeenCalledWith('conv1', 'batch-end', expect.any(String));
+    expect(mockChatApi.chat).not.toHaveBeenCalled();
+  });
+
+  it('bails out without mutating or persisting when the edit target is deleted during RAG assembly', async () => {
+    const userMsg: Message = {
+      id: 'msg-user-1',
+      role: 'user',
+      content: 'original',
+      timestamp: 1,
+      requestId: 'req-old',
+    };
+    messageStoreState.messages = { conv1: [userMsg] };
+    let resolveRag: () => void = () => {};
+    mockAssembleChatRag.mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolveRag = resolve;
+      })
+    );
+
+    const service = createService();
+    const pending = service.editAndResend({
+      editedMessageId: 'msg-user-1',
+      newContent: 'edited',
+    });
+
+    // The message disappears while RAG context is being assembled.
+    messageStoreState.messages = { conv1: [] };
+    resolveRag();
+    await pending;
+
+    // The registration is torn down and no stale write happens.
+    expect(mockStopStream).toHaveBeenCalledWith('conv1', 'batch-end', expect.any(String));
+    expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
+    expect(messageStoreActions.removeMessage).not.toHaveBeenCalled();
+    expect(messageStoreActions.addMessage).not.toHaveBeenCalled();
+    expect(mockPersistUserMessage).not.toHaveBeenCalled();
     expect(mockChatApi.chat).not.toHaveBeenCalled();
   });
 });

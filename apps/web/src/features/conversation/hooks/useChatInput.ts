@@ -8,6 +8,7 @@ import { useStreamingStore, selectIsLiveStreaming } from '@/store/streaming-stor
 import { useChatSend } from './useChatSend';
 import { useAttachmentManager } from './useAttachmentManager';
 import { useTranslation } from '@/lib/i18n';
+import { isConversationStreaming, notifyAlreadyStreaming } from '../services/streaming-guard';
 
 export const useChatInput = () => {
   const [input, setInput] = useState('');
@@ -32,16 +33,38 @@ export const useChatInput = () => {
     setInput('');
   }, [clearAttachments]);
 
-  const onSend = useCallback(async () => {
-    if (!input.trim() && images.length === 0 && files.length === 0) return;
-    const currentConversationId = useConversationStore.getState().currentConversationId;
-    if (!currentConversationId) return;
+  // Resolved per render so a language switch updates the toast text; string
+  // equality keeps the onSend callback identity stable between renders.
+  const alreadyStreamingMessage = t('chat.alreadyStreaming');
 
-    await sendMessage(input, images, files);
-    setInput('');
-    clearAttachments();
-    textareaRef.current?.focus();
-  }, [input, images, files, sendMessage, clearAttachments]);
+  const onSend = useCallback(async () => {
+    if (!input.trim() && images.length === 0 && files.length === 0) return false;
+    const currentConversationId = useConversationStore.getState().currentConversationId;
+    if (!currentConversationId) return false;
+    // Fast path for the Enter/Cmd+Enter keyboard routes (the send button is
+    // replaced by a stop control while streaming): while this conversation is
+    // already generating, skip the send pipeline and keep the typed input,
+    // surfacing the same deduped toast the send service shows its direct
+    // callers (retry, continue, edit-resend) — one feedback policy for every
+    // entry point. The check and toast live in the shared streaming guard.
+    if (isConversationStreaming(currentConversationId)) {
+      notifyAlreadyStreaming(alreadyStreamingMessage);
+      return false;
+    }
+
+    // Only consume the typed input and attachments when the send attempt
+    // actually started; sends rejected before the attempt begins (no model,
+    // over-long message, re-entry) keep everything so the user can retry
+    // without retyping. Once the attempt starts the turn exists, so the
+    // input is consumed even if the chat call itself later fails.
+    const started = await sendMessage(input, images, files);
+    if (started) {
+      setInput('');
+      clearAttachments();
+      textareaRef.current?.focus();
+    }
+    return started;
+  }, [input, images, files, sendMessage, clearAttachments, alreadyStreamingMessage]);
 
   // Escape is intentionally NOT handled here. The Escape-to-stop contract is
   // owned exclusively by useGlobalShortcuts so the global handler

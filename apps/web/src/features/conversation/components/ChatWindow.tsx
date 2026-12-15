@@ -56,7 +56,7 @@ const ScrollButton = ({
   label: string;
   unreadCount?: number;
 }) => (
-  <div className="inset-be-6 pointer-events-none absolute start-1/2 z-20 flex -translate-x-1/2 justify-center">
+  <div className="pointer-events-none absolute start-1/2 inset-be-6 z-20 flex -translate-x-1/2 justify-center">
     <Button
       variant="outline"
       size="icon"
@@ -81,9 +81,13 @@ const ScrollButton = ({
 function useMessageBubbleActions(
   currentConversationId: string | null,
   messages: Message[],
-  sendMessage: (input: string, images?: string[]) => void,
+  sendMessage: (input: string, images?: string[]) => Promise<boolean>,
   editAndResend: (editedMessageId: string, newContent: string, images?: string[]) => Promise<void>
 ) {
+  // Retry/continue fire and forget: a send rejected by the pipeline (e.g.
+  // while the conversation is already streaming) is surfaced to the user by
+  // the pipeline's shared deduped toast, so the boolean result needs no
+  // handling here.
   const handleRetry = useCallback(() => {
     if (!currentConversationId) return;
     const lastUser = messages.findLast((m) => m.role === 'user');
@@ -386,7 +390,7 @@ const ChatWindow = ({
         <ScrollButton onClick={scrollToBottom} label={t('common.done')} unreadCount={unreadCount} />
       )}
       {hasError && (
-        <div className="border-bs absolute inset-x-0 bottom-0 border-zinc-200 bg-white/95 backdrop-blur-sm dark:border-zinc-800 dark:bg-zinc-950/95">
+        <div className="absolute inset-x-0 bottom-0 border-bs border-zinc-200 bg-white/95 backdrop-blur-sm dark:border-zinc-800 dark:bg-zinc-950/95">
           <ErrorFallback
             type="ollama"
             compact

@@ -15,12 +15,13 @@ import {
   calculateTokenBudget,
 } from '@/lib/token-budget';
 import toast from 'react-hot-toast';
-import { useMessageStore } from '@/store/message-store';
+import { useMessageStore, type MessageState } from '@/store/message-store';
 import { useSettingsStore } from '@/store/settings-store';
 import { useModelStore } from '@/store/model-store';
 import { useConversationStore } from '@/store/conversation-store';
 import { selectResolvedParams } from '@/store/model-params-store';
 import { stopStream } from '@/store/coordination';
+import { isConversationStreaming, notifyAlreadyStreaming } from './streaming-guard';
 
 import { persistUserMessage } from '@/lib/message-persistence';
 import type { FileAttachment } from '@/features/conversation/hooks/useAttachmentUtils';
@@ -187,14 +188,64 @@ export class ChatSendService {
   constructor(private readonly deps: ChatSendServiceDeps) {}
 
   /**
+   * Reject an attempt to start a second generation in a conversation that
+   * already has one. The check and feedback policy live in the shared
+   * streaming guard; this helper only binds them to the service's injected
+   * translation.
+   *
+   * Callers run input validation BEFORE this guard by design: an empty
+   * message is a no-op regardless of streaming state, so it must not
+   * surface streaming feedback — the guard only rejects real send attempts.
+   *
+   * Returns true when the conversation is busy (caller must not proceed).
+   */
+  private rejectIfAlreadyStreaming(conversationId: string): boolean {
+    if (!isConversationStreaming(conversationId)) {
+      return false;
+    }
+    notifyAlreadyStreaming(this.deps.t('chat.alreadyStreaming'));
+    return true;
+  }
+
+  /**
+   * Delete the assistant reply that followed the edited message, from the
+   * message store and the backend. Backend errors are logged but non-fatal:
+   * the reply is immediately replaced by the fresh streaming placeholder.
+   */
+  private deleteFollowingAssistantMessage(
+    conversationId: string,
+    editedMessageId: string,
+    messageStore: MessageState
+  ) {
+    const msgs = messageStore.messages[conversationId] ?? [];
+    const editedIdx = msgs.findIndex((m) => m.id === editedMessageId);
+    if (editedIdx === -1) return;
+    const nextAssistant = msgs.slice(editedIdx + 1).find((m) => m.role === 'assistant');
+    if (!nextAssistant) return;
+    messageStore.removeMessage(conversationId, nextAssistant.id);
+    conversationApi.deleteMessage(conversationId, nextAssistant.id).catch((err) => {
+      logger.error('Failed to delete old assistant message from backend', {
+        error: err instanceof Error ? err.message : String(err),
+        conversationId,
+        messageId: nextAssistant.id,
+      });
+    });
+  }
+
+  /**
    * Send a new chat message.
    *
-   * Validates preconditions, assembles RAG context, creates user + assistant
+   * Validates preconditions (rejecting re-entry while the conversation is
+   * already streaming), assembles RAG context, creates user + assistant
    * message objects, persists the user message, then calls `chatApi.chat`
    * to start the stream. On pre-stream failure, cleans up the orphaned
    * stream entry via `stopStream('batch-end')`.
+   *
+   * Resolves to true when the send attempt started (messages were created
+   * and the chat call was initiated) and false otherwise, so callers can
+   * decide whether their local input was consumed.
    */
-  async sendMessage(params: SendMessageParams): Promise<void> {
+  async sendMessage(params: SendMessageParams): Promise<boolean> {
     const { t, assembleChatRag, handleStreamError, initiateStreaming } = this.deps;
     const { input, images = [], files = [] } = params;
 
@@ -212,10 +263,11 @@ export class ChatSendService {
 
     if (!currentConversationId || !selectedModel) {
       if (!selectedModel) toast.error(t('chat.noModelSelected'));
-      return;
+      return false;
     }
-    if (!trimmedInput && !hasAttachments) return;
-    if (!conversations[currentConversationId]) return;
+    if (!trimmedInput && !hasAttachments) return false;
+    if (!conversations[currentConversationId]) return false;
+    if (this.rejectIfAlreadyStreaming(currentConversationId)) return false;
 
     const ollamaUrl = resolveOllamaUrl(settingsState.globalSettings);
     const fullPrompt = buildPromptWithContext(trimmedInput, files, t);
@@ -226,7 +278,7 @@ export class ChatSendService {
           limit: Math.round(VALIDATION_LIMITS.MAX_MESSAGE_CONTENT_LEN / 1024),
         })
       );
-      return;
+      return false;
     }
 
     const requestId = crypto.randomUUID();
@@ -281,6 +333,7 @@ export class ChatSendService {
         t,
         handleStreamError,
       });
+      return true;
     } catch (err) {
       stopStream(currentConversationId, 'batch-end', requestId);
       logger.error('Chat send failed before stream start', {
@@ -288,6 +341,7 @@ export class ChatSendService {
         conversationId: currentConversationId,
         requestId,
       });
+      return false;
     }
   }
 
@@ -295,6 +349,10 @@ export class ChatSendService {
    * Inline-edit a user message and re-stream: update the user message
    * in-place, delete the old assistant response from UI and backend,
    * append a fresh assistant placeholder, then call `chatApi.chat`.
+   *
+   * Rejected while the conversation is already streaming — saving an edit
+   * mid-stream would overwrite the live registration and delete the reply
+   * the in-flight stream is still writing to.
    */
   async editAndResend(params: EditAndResendParams): Promise<void> {
     const { t, assembleChatRag, handleStreamError, initiateStreaming } = this.deps;
@@ -312,6 +370,15 @@ export class ChatSendService {
 
     const trimmedInput = newContent.trim();
     if (!trimmedInput && images.length === 0) return;
+    if (this.rejectIfAlreadyStreaming(currentConversationId)) return;
+
+    // Locate the edited message BEFORE registering the stream: an invalid
+    // edit id must bail out here, never leave an orphaned registration
+    // behind that the re-entry guard would then hold in place.
+    const editedMsg = (messageStore.messages[currentConversationId] ?? []).find(
+      (m) => m.id === editedMessageId
+    );
+    if (!editedMsg || editedMsg.role !== 'user') return;
 
     const ollamaUrl = resolveOllamaUrl(settingsState.globalSettings);
     const fullPrompt = buildPromptWithContext(trimmedInput, [], t);
@@ -344,10 +411,17 @@ export class ChatSendService {
         ragMaxChars
       );
 
-      const editedMsg = (messageStore.messages[currentConversationId] ?? []).find(
-        (m) => m.id === editedMessageId
-      );
-      if (!editedMsg || editedMsg.role !== 'user') return;
+      // The edit target may have been deleted while RAG context was being
+      // assembled. Bail out and tear down the registration rather than
+      // updating or re-persisting a message that no longer exists.
+      if (
+        !useMessageStore
+          .getState()
+          .messages[currentConversationId]?.some((m) => m.id === editedMessageId)
+      ) {
+        stopStream(currentConversationId, 'batch-end', requestId);
+        return;
+      }
 
       messageStore.updateMessage(currentConversationId, editedMessageId, {
         content: trimmedInput,
@@ -359,21 +433,7 @@ export class ChatSendService {
         images: images.length > 0 ? images : undefined,
       });
 
-      const msgs = messageStore.messages[currentConversationId] ?? [];
-      const editedIdx = msgs.findIndex((m) => m.id === editedMessageId);
-      if (editedIdx !== -1) {
-        const nextAssistant = msgs.slice(editedIdx + 1).find((m) => m.role === 'assistant');
-        if (nextAssistant) {
-          messageStore.removeMessage(currentConversationId, nextAssistant.id);
-          conversationApi.deleteMessage(currentConversationId, nextAssistant.id).catch((err) => {
-            logger.error('Failed to delete old assistant message from backend', {
-              error: err instanceof Error ? err.message : String(err),
-              conversationId: currentConversationId,
-              messageId: nextAssistant.id,
-            });
-          });
-        }
-      }
+      this.deleteFollowingAssistantMessage(currentConversationId, editedMessageId, messageStore);
 
       const assistantMsg: Message = {
         id: crypto.randomUUID(),

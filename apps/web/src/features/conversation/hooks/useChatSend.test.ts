@@ -19,7 +19,7 @@ const chatStreamMock = vi.hoisted(() => ({
 // Mock ChatSendService to intercept the delegation. The mock must be a
 // constructor (callable with `new`) that returns the service mock object.
 const serviceMock = vi.hoisted(() => ({
-  sendMessage: vi.fn().mockResolvedValue(undefined),
+  sendMessage: vi.fn().mockResolvedValue(true),
   editAndResend: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -38,7 +38,7 @@ beforeEach(() => {
   mockAllDependencies();
   vi.clearAllMocks();
   chatRagMock.assembleChatRag.mockResolvedValue({ ragSources: undefined });
-  serviceMock.sendMessage.mockResolvedValue(undefined);
+  serviceMock.sendMessage.mockResolvedValue(true);
   serviceMock.editAndResend.mockResolvedValue(undefined);
 });
 

@@ -6,27 +6,44 @@
 // This test exercises the REAL useChatInput hook (not an auto-mock) so the
 // reactive store subscriptions are genuinely verified.
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import type { KeyboardEvent } from 'react';
 import { renderHook, act } from './shared/setup';
 import { mockAllDependencies } from './shared/mocks';
 import { mockStores } from './shared/mocks';
 
+// Stable send-pipeline double so tests can assert whether a send was
+// attempted through the hook's keyboard/button routes. Resolves true by
+// default (send started → the hook consumes the typed input), matching the
+// ChatSendService boolean contract.
+const chatSendMock = vi.hoisted(() => ({
+  sendMessage: vi.fn().mockResolvedValue(true),
+  editAndResend: vi.fn(),
+}));
+
+const mockToastError = vi.hoisted(() => vi.fn());
+
+// Stable attachment-manager double: useChatInput's reset effect depends on
+// `clearAttachments`, so per-render fn identities would clear the input on
+// every rerender — unlike the production hook, whose callbacks are stable.
+const attachmentManagerMock = vi.hoisted(() => ({
+  images: [] as string[],
+  files: [] as unknown[],
+  handleTauriImageUpload: vi.fn(),
+  handleTauriFileUpload: vi.fn(),
+  handleDroppedFiles: vi.fn(),
+  removeImage: vi.fn(),
+  removeFile: vi.fn(),
+  clearAttachments: vi.fn(),
+}));
+
 // useAttachmentManager and useChatSend are sibling hooks. Mock them so the
 // hook under test is isolated to its OWN reactive-store wiring.
 vi.mock('./useAttachmentManager', () => ({
-  useAttachmentManager: () => ({
-    images: [],
-    files: [],
-    handleTauriImageUpload: vi.fn(),
-    handleTauriFileUpload: vi.fn(),
-    handleDroppedFiles: vi.fn(),
-    removeImage: vi.fn(),
-    removeFile: vi.fn(),
-    clearAttachments: vi.fn(),
-  }),
+  useAttachmentManager: () => attachmentManagerMock,
 }));
 
 vi.mock('./useChatSend', () => ({
-  useChatSend: () => ({ sendMessage: vi.fn(), editAndResend: vi.fn() }),
+  useChatSend: () => chatSendMock,
 }));
 
 vi.mock('@/lib/i18n', () => ({
@@ -39,7 +56,10 @@ vi.mock('@/lib/i18n', () => ({
   }),
 }));
 
+vi.mock('react-hot-toast', () => ({ default: { error: mockToastError } }));
+
 import { useChatInput } from './useChatInput';
+import { ALREADY_STREAMING_TOAST_ID } from '../services/streaming-guard';
 
 beforeEach(() => {
   mockAllDependencies();
@@ -136,5 +156,138 @@ describe('useChatInput (reactivity)', () => {
     });
     rerender();
     expect(result.current.isStreaming).toBe(true);
+  });
+});
+
+describe('useChatInput send gating while streaming', () => {
+  function enterEvent(
+    overrides?: Partial<{ shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }>
+  ) {
+    return {
+      key: 'Enter',
+      shiftKey: false,
+      metaKey: false,
+      ctrlKey: false,
+      preventDefault: vi.fn(),
+      ...overrides,
+    } as unknown as KeyboardEvent;
+  }
+
+  it('does not send via plain Enter while the conversation is already streaming', async () => {
+    mockStores.streamingStore.activeStreams = { conv1: 'req-active' };
+    const { result } = renderHook(() => useChatInput());
+
+    act(() => {
+      result.current.setInput('hello');
+    });
+
+    const event = enterEvent();
+    await act(async () => {
+      result.current.handleKeyDown(event);
+    });
+
+    // Enter is still consumed (no newline inserted), but no second send
+    // starts and the typed input is preserved for after the stream ends.
+    expect(event.preventDefault).toHaveBeenCalled();
+    expect(chatSendMock.sendMessage).not.toHaveBeenCalled();
+    expect(result.current.input).toBe('hello');
+
+    // The same deduped feedback the send service shows its direct callers.
+    expect(mockToastError).toHaveBeenCalledWith('chat.alreadyStreaming', {
+      id: ALREADY_STREAMING_TOAST_ID,
+    });
+  });
+
+  it('does not send via Cmd+Enter while the conversation is already streaming', async () => {
+    mockStores.settingsStore.globalSettings.enterToSend = false;
+    mockStores.streamingStore.activeStreams = { conv1: 'req-active' };
+    const { result } = renderHook(() => useChatInput());
+
+    act(() => {
+      result.current.setInput('hello');
+    });
+
+    const event = enterEvent({ metaKey: true });
+    await act(async () => {
+      result.current.handleKeyDown(event);
+    });
+
+    expect(event.preventDefault).toHaveBeenCalled();
+    expect(chatSendMock.sendMessage).not.toHaveBeenCalled();
+    expect(result.current.input).toBe('hello');
+    expect(mockToastError).toHaveBeenCalledWith('chat.alreadyStreaming', {
+      id: ALREADY_STREAMING_TOAST_ID,
+    });
+  });
+
+  it('sends via the onSend route while a DIFFERENT conversation is streaming', async () => {
+    // The guard is per conversation: a stream on convB must not block conv1.
+    mockStores.streamingStore.activeStreams = { convB: 'req-other' };
+    const { result } = renderHook(() => useChatInput());
+
+    act(() => {
+      result.current.setInput('hello');
+    });
+
+    await act(async () => {
+      result.current.handleKeyDown(enterEvent());
+    });
+
+    expect(chatSendMock.sendMessage).toHaveBeenCalledWith('hello', [], []);
+    expect(mockToastError).not.toHaveBeenCalled();
+  });
+
+  it('does not send via the onSend route while the conversation is already streaming', async () => {
+    mockStores.streamingStore.activeStreams = { conv1: 'req-active' };
+    const { result } = renderHook(() => useChatInput());
+
+    act(() => {
+      result.current.setInput('hello');
+    });
+
+    await act(async () => {
+      await result.current.onSend();
+    });
+
+    // The form-submit route shares the same fast path and feedback.
+    expect(chatSendMock.sendMessage).not.toHaveBeenCalled();
+    expect(mockToastError).toHaveBeenCalledWith('chat.alreadyStreaming', {
+      id: ALREADY_STREAMING_TOAST_ID,
+    });
+    expect(result.current.input).toBe('hello');
+  });
+
+  it('still sends via plain Enter when no stream is active for the conversation', async () => {
+    mockStores.streamingStore.activeStreams = {};
+    const { result } = renderHook(() => useChatInput());
+
+    act(() => {
+      result.current.setInput('hello');
+    });
+
+    await act(async () => {
+      result.current.handleKeyDown(enterEvent());
+    });
+
+    expect(chatSendMock.sendMessage).toHaveBeenCalledWith('hello', [], []);
+    // The send started, so the typed input is consumed.
+    expect(result.current.input).toBe('');
+  });
+
+  it('ignores Shift+Enter for sending (multi-line input)', async () => {
+    mockStores.streamingStore.activeStreams = {};
+    const { result } = renderHook(() => useChatInput());
+
+    act(() => {
+      result.current.setInput('hello');
+    });
+
+    const event = enterEvent({ shiftKey: true });
+    await act(async () => {
+      result.current.handleKeyDown(event);
+    });
+
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(chatSendMock.sendMessage).not.toHaveBeenCalled();
   });
 });

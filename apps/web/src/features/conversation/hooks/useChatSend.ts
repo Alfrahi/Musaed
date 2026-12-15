@@ -31,7 +31,8 @@ export type { ChatRagSource };
  * React.
  */
 export function useChatSend(): {
-  sendMessage: (input: string, images?: string[], files?: FileAttachment[]) => Promise<void>;
+  /** Resolves to true when the send attempt started (input was consumed). */
+  sendMessage: (input: string, images?: string[], files?: FileAttachment[]) => Promise<boolean>;
   editAndResend: (editedMessageId: string, newContent: string, images?: string[]) => Promise<void>;
 } {
   const language = useSettingsStore((s) => s.globalSettings.language);
