@@ -1,0 +1,31 @@
+{
+  "completionTokens": 128,
+  "content": "The reply includes metrics, sources, and an error banner.",
+  "done": true,
+  "error": {
+    "code": "OLLAMA_ERROR",
+    "message": "generation interrupted"
+  },
+  "evalCount": 128,
+  "evalDuration": 1200000000,
+  "id": "msg-full-0001",
+  "images": [
+    "iVBORw0KGgoAAAANSUhEUg=="
+  ],
+  "model": "llama3:latest",
+  "promptEvalCount": 16,
+  "promptTokens": 16,
+  "ragSources": [
+    {
+      "endLine": 48,
+      "filePath": "src/lib/stream.rs",
+      "language": "rust",
+      "startLine": 10
+    }
+  ],
+  "requestId": "req-full-0001",
+  "role": "assistant",
+  "timestamp": 1700000000000,
+  "totalDuration": 1500000000,
+  "totalTokens": 144
+}

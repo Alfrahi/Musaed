@@ -1,0 +1,71 @@
+{
+  "createdAt": 1700000000000,
+  "id": "conv-full-0001",
+  "messages": [
+    {
+      "completionTokens": 128,
+      "content": "The reply includes metrics, sources, and an error banner.",
+      "done": true,
+      "error": {
+        "code": "OLLAMA_ERROR",
+        "message": "generation interrupted"
+      },
+      "evalCount": 128,
+      "evalDuration": 1200000000,
+      "id": "msg-full-0001",
+      "images": [
+        "iVBORw0KGgoAAAANSUhEUg=="
+      ],
+      "model": "llama3:latest",
+      "promptEvalCount": 16,
+      "promptTokens": 16,
+      "ragSources": [
+        {
+          "endLine": 48,
+          "filePath": "src/lib/stream.rs",
+          "language": "rust",
+          "startLine": 10
+        }
+      ],
+      "requestId": "req-full-0001",
+      "role": "assistant",
+      "timestamp": 1700000000000,
+      "totalDuration": 1500000000,
+      "totalTokens": 144
+    },
+    {
+      "content": "What changed in this file?",
+      "id": "msg-min-0001",
+      "role": "user",
+      "timestamp": 1700000000500
+    }
+  ],
+  "model": "llama3:latest",
+  "settings": {
+    "chatRetentionDays": 30,
+    "closeToTray": false,
+    "density": 1.25,
+    "enableLatex": true,
+    "enableMermaid": false,
+    "enterToSend": false,
+    "hasDetectedLanguage": true,
+    "language": "ar",
+    "numCtx": 8192,
+    "numPredict": 1024,
+    "ollamaUrl": "http://127.0.0.1:11434",
+    "showTokenIndicator": false,
+    "sidebarCollapsed": true,
+    "sidebarWidth": 320,
+    "stop": [
+      "</s>",
+      "<|end|>"
+    ],
+    "systemPrompt": "You are a concise assistant.",
+    "temperature": 0.35,
+    "theme": "dark",
+    "topK": 80,
+    "topP": 0.95
+  },
+  "title": "Design review",
+  "updatedAt": 1700000060000
+}

@@ -1,0 +1,30 @@
+{
+  "createdAt": 1700000000000,
+  "id": "conv-min-0001",
+  "messages": [],
+  "model": "llama3:latest",
+  "settings": {
+    "chatRetentionDays": 0,
+    "closeToTray": true,
+    "density": 1.0,
+    "enableLatex": false,
+    "enableMermaid": true,
+    "enterToSend": true,
+    "hasDetectedLanguage": false,
+    "language": "en",
+    "numCtx": 4096,
+    "numPredict": 2048,
+    "ollamaUrl": "http://localhost:11434",
+    "showTokenIndicator": true,
+    "sidebarCollapsed": false,
+    "sidebarWidth": 260,
+    "stop": [],
+    "systemPrompt": "",
+    "temperature": 0.7,
+    "theme": "system",
+    "topK": 40,
+    "topP": 0.9
+  },
+  "title": "New chat",
+  "updatedAt": 1700000000000
+}
