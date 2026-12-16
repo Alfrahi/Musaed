@@ -489,6 +489,205 @@ mod tests {
             .unwrap();
         assert_eq!(fts_hits, 1);
     }
+    /// Databases created on Windows stored file paths with the OS separator.
+    /// The v6 data migration must rewrite them to the canonical
+    /// '/'-separated form so exact-match chunk lookups (which rebuild paths
+    /// with '/') resolve, while names that merely contain dots are preserved
+    /// byte-for-byte.
+    #[test]
+    fn migration_v5_to_v6_normalizes_stored_path_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rag.db");
+
+        // Hand-build a v5 database (current schema, pre-normalization data):
+        // a Windows-style nested path plus a name that contains consecutive
+        // dots but no separator.
+        {
+            load_vec_extension().unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(PRAGMAS_SQL).unwrap();
+            conn.execute_batch(SCHEMA_SQL).unwrap();
+            conn.execute_batch("PRAGMA user_version = 5").unwrap();
+
+            conn.execute(
+                "INSERT INTO projects (id, name, path, embedding_model, created_at, updated_at)
+                 VALUES ('p', 'P', 'C:\\proj', 'm', 't', 't')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (project_id, relative_path, file_hash, file_size, modified_at)
+                 VALUES ('p', 'src\\deep\\lib.rs', 'h1', 1, 't')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (project_id, relative_path, file_hash, file_size, modified_at)
+                 VALUES ('p', 'a..b.rs', 'h2', 1, 't')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = open_connection(&db_path).unwrap();
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, rag_migrations::LATEST_VERSION);
+
+        let paths: Vec<String> = conn
+            .prepare("SELECT relative_path FROM files ORDER BY relative_path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            paths,
+            vec!["a..b.rs".to_string(), "src/deep/lib.rs".to_string()]
+        );
+
+        // Re-run the v6 step itself (not just the framework's early-exit
+        // path): reset the version tracker to 5 and migrate again — the
+        // already-normalized rows must be unchanged.
+        let mut conn = conn;
+        conn.execute("DELETE FROM _rag_migrations", []).unwrap();
+        conn.execute_batch("PRAGMA user_version = 5").unwrap();
+        crate::migrations::migrate_rag_db(&mut conn).unwrap();
+        let paths_after: Vec<String> = conn
+            .prepare("SELECT relative_path FROM files ORDER BY relative_path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(paths_after, paths);
+    }
+
+    /// The rewrite is gated on an unambiguous Windows root shape
+    /// (drive-letter or UNC prefix). POSIX-authored databases are left
+    /// byte-for-byte untouched — even when the root's own name contains
+    /// backslashes — so a file whose name genuinely contains a backslash is
+    /// never corrupted.
+    #[test]
+    fn migration_v6_leaves_posix_origin_databases_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rag.db");
+
+        {
+            load_vec_extension().unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(PRAGMAS_SQL).unwrap();
+            conn.execute_batch(SCHEMA_SQL).unwrap();
+            conn.execute_batch("PRAGMA user_version = 5").unwrap();
+
+            // Root whose name itself contains backslashes: a naive
+            // "path contains '\'" heuristic would misclassify this database
+            // as Windows-authored.
+            conn.execute(
+                "INSERT INTO projects (id, name, path, embedding_model, created_at, updated_at)
+                 VALUES ('p', 'P', '/home/user/back\\slash project', 'm', 't', 't')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (project_id, relative_path, file_hash, file_size, modified_at)
+                 VALUES ('p', 'a\\b.rs', 'h1', 1, 't')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = open_connection(&db_path).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT relative_path FROM files WHERE project_id = 'p'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "a\\b.rs", "POSIX backslash filename must survive");
+    }
+
+    /// Collision policy of the v6 migration: a backslash row whose
+    /// normalized value already exists in '/'-form is left untouched, and
+    /// two backslash rows that would normalize to the SAME value resolve to
+    /// exactly one rewrite (lowest rowid) instead of aborting the step on
+    /// the UNIQUE constraint — an abort here would roll the database back
+    /// to v5 and re-fail on every startup.
+    #[test]
+    fn migration_v6_collision_policy_leaves_one_row_per_normalized_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rag.db");
+
+        {
+            load_vec_extension().unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(PRAGMAS_SQL).unwrap();
+            conn.execute_batch(SCHEMA_SQL).unwrap();
+            conn.execute_batch("PRAGMA user_version = 5").unwrap();
+
+            conn.execute(
+                "INSERT INTO projects (id, name, path, embedding_model, created_at, updated_at)
+                 VALUES ('p', 'P', 'C:\\proj', 'm', 't', 't')",
+                [],
+            )
+            .unwrap();
+            // Already-canonical row plus a Windows-form duplicate of it.
+            conn.execute(
+                "INSERT INTO files (project_id, relative_path, file_hash, file_size, modified_at)
+                 VALUES ('p', 'src/deep/lib.rs', 'h1', 1, 't')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (project_id, relative_path, file_hash, file_size, modified_at)
+                 VALUES ('p', 'src\\deep\\lib.rs', 'h1', 1, 't')",
+                [],
+            )
+            .unwrap();
+            // Two distinct stored strings that both normalize to 'c/d/e'
+            // (the second row's separator is a mix) with no canonical row.
+            conn.execute(
+                "INSERT INTO files (project_id, relative_path, file_hash, file_size, modified_at)
+                 VALUES ('p', 'c\\d\\e', 'h2', 1, 't')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (project_id, relative_path, file_hash, file_size, modified_at)
+                 VALUES ('p', 'c/d\\e', 'h2', 1, 't')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // The migration itself must succeed: no UNIQUE violation may abort
+        // the step.
+        let conn = open_connection(&db_path).unwrap();
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, rag_migrations::LATEST_VERSION);
+
+        let paths: Vec<String> = conn
+            .prepare("SELECT relative_path FROM files WHERE project_id = 'p' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                "src/deep/lib.rs".to_string(),   // canonical row untouched
+                "src\\deep\\lib.rs".to_string(), // duplicate of row 1: skipped
+                "c/d/e".to_string(),             // lowest-rowid converging row: rewritten
+                "c/d\\e".to_string(),            // its sibling: skipped
+            ]
+        );
+    }
+
     /// Fresh-vs-upgraded schema parity for the RAG database: comparing
     /// PRAGMA table_info between a fresh SCHEMA_SQL database and a legacy v0
     /// database migrated up catches schema/migration drift (Rust #13).

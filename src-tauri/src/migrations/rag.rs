@@ -17,7 +17,7 @@
 use crate::migrations::MigrationStep;
 
 /// Latest migration version for the RAG database
-pub const LATEST_VERSION: u32 = 5;
+pub const LATEST_VERSION: u32 = 6;
 
 /// Gets the migration step for a specific version
 pub fn get_migration(version: u32) -> Option<MigrationStep> {
@@ -128,6 +128,75 @@ fn rag_step(version: u32) -> Option<MigrationStep> {
                     len        INTEGER NOT NULL,
                     PRIMARY KEY (project_id, chunk_id)
                 )",
+            ],
+        )),
+        // v6: normalize stored file paths to '/'-separated form. Databases
+        // created on Windows hold `files.relative_path` values with the OS
+        // separator ('\'), while the frontend file browser rebuilds paths
+        // with '/' before requesting a file's chunks — so chunk lookups
+        // (match on relative_path) could not find them. Rewriting to the
+        // canonical form the walker now emits makes stored and requested
+        // paths identical.
+        //
+        // The rewrite is gated per project on the recorded project root
+        // having an unambiguous Windows shape — a UNC/verbatim prefix
+        // ('\\…', which covers '\\?\C:\…') or a drive-letter root ('C:\…').
+        // Every Windows-native dialog path matches one of these; a POSIX
+        // path never does (absolute POSIX paths start with '/'), even when
+        // a directory name itself contains backslashes. This matters
+        // because '\' is a legal filename character on POSIX: rewriting a
+        // POSIX-authored row could corrupt a genuinely backslash-named
+        // file's path. Residual Windows-form rows in databases opened on
+        // another OS are still resolvable — `get_file_by_path` falls back
+        // to separator-normalized comparison.
+        //
+        // Collision policy — the rewrite must never abort the step on the
+        // UNIQUE(project_id, relative_path) constraint (a failed step rolls
+        // back the whole migration and would re-fail on every startup):
+        // - skip a row when its normalized value already exists in
+        //   '/'-form for the project;
+        // - when several backslash rows would normalize to the SAME value
+        //   (e.g. "c\d\e" and "c/d\e"), rewrite only the lowest-rowid one —
+        //   the guard compares against the pre-update table state, so
+        //   rowid order is the only stable tie-breaker. The skipped rows
+        //   are superseded by the next indexing pass (stale-file cleanup
+        //   removes them and the file is re-indexed under its on-disk
+        //   name).
+        //
+        // Idempotent: rows without '\' fail the instr() guard and re-running
+        // changes nothing.
+        6 => Some(MigrationStep::irreversible(
+            6,
+            "Normalize file path separators to '/'",
+            &[
+                "UPDATE files SET relative_path = replace(relative_path, '\\', '/')
+                 WHERE instr(relative_path, '\\') > 0
+                   AND EXISTS (
+                       SELECT 1 FROM projects
+                       WHERE projects.id = files.project_id
+                         AND (
+                             substr(projects.path, 1, 2) = '\\\\'
+                             OR (
+                                 substr(projects.path, 2, 1) = ':'
+                                 AND substr(projects.path, 1, 1) GLOB '[A-Za-z]'
+                                 AND instr('/\\', substr(projects.path, 3, 1)) > 0
+                             )
+                         )
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM files AS canonical
+                       WHERE canonical.project_id = files.project_id
+                         AND canonical.relative_path = replace(files.relative_path, '\\', '/')
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM files AS converging
+                       WHERE converging.project_id = files.project_id
+                         AND converging.relative_path <> files.relative_path
+                         AND instr(converging.relative_path, '\\') > 0
+                         AND replace(converging.relative_path, '\\', '/')
+                               = replace(files.relative_path, '\\', '/')
+                         AND converging.rowid < files.rowid
+                   )",
             ],
         )),
         _ => None,

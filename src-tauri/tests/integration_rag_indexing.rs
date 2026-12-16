@@ -968,3 +968,63 @@ async fn test_embed_server_http_500_marks_project_error() {
     assert!(result.is_err(), "embed 500 must fail indexing");
     assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Error);
 }
+
+// ==================== 15. PATH CANONICALIZATION ====================
+
+/// End-to-end path contract: the walker stores '/'-separated relative paths
+/// and a chunk lookup that rebuilds the path with '/' (the way the frontend
+/// file browser does) must resolve the file and return its chunks.
+#[tokio::test]
+async fn test_file_chunk_lookup_round_trips_forward_slash_paths() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "paths", &path_str, "test-model", &[]).await;
+
+    std::fs::create_dir_all(tmp.path().join("src/deep")).unwrap();
+    std::fs::write(
+        tmp.path().join("src/deep/lib.rs"),
+        "pub fn deep() {\n    let value = 1;\n    let _ = value;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("README.md"), "# Title\n\nSome prose.\n").unwrap();
+
+    let (server, _mock) = mock_embed_server(768).await;
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+    assert!(result.is_ok(), "indexing failed: {:?}", result.err());
+
+    let s = store.read().await;
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    let stored_paths: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
+    assert!(
+        stored_paths.contains(&"src/deep/lib.rs") && stored_paths.contains(&"README.md"),
+        "stored paths must be '/'-separated and complete: {stored_paths:?}"
+    );
+    assert!(
+        files.iter().all(|f| !f.relative_path.contains('\\')),
+        "backslash must not leak into stored paths: {stored_paths:?}"
+    );
+
+    // Rebuild the lookup path the way the frontend does (components joined
+    // with '/') and fetch the file's chunks through the store API.
+    let file = s
+        .get_file_by_path(&proj_id, "src/deep/lib.rs")
+        .await
+        .unwrap()
+        .expect("forward-slash lookup must find the indexed file");
+    let chunks = s.get_file_chunks(file.id.unwrap()).await.unwrap();
+    assert!(
+        !chunks.is_empty(),
+        "lookup by rebuilt path must return the file's chunks"
+    );
+}

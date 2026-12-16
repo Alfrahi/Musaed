@@ -56,7 +56,7 @@ A privacy-first, fully offline native desktop AI assistant built on **Tauri 2**,
   - Domain-Driven Design (DDD) frontend modules gated by machine-validated manifests (`feature.manifest.ts`).
   - Centralized IPC bridge (`apps/web/src/lib/ipc.ts`) preventing unauthorized Tauri calls or internal leaks.
   - Strict compile-time and CI contract alignment (`pnpm validate:contracts --strict`) between Rust commands and TypeScript interfaces.
-  - Transactional, code-based SQLite migration framework with automated version tracking (Conversation DB v7, RAG DB v5) and rollback support for reversible conversation migrations.
+  - Transactional, code-based SQLite migration framework with automated version tracking (Conversation DB v7, RAG DB v6) and rollback support for reversible conversation migrations. RAG DB v6 is a data migration that rewrites indexed file paths stored with Windows separators (`\`) to the canonical `/`-separated form, so Windows-authored indexes resolve like natively indexed ones.
   - Structured logging with trace IDs, IPC latency statistics, error redaction, and log sanitization.
 
 ---

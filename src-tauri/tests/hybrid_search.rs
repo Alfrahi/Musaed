@@ -153,6 +153,137 @@ async fn test_upsert_file() {
     assert_eq!(fetched.file_size, 2048);
 }
 
+/// Store-layer lookup contract: a request must resolve regardless of which
+/// separator was used when the row was stored (rows written by older
+/// Windows versions, rows the separator migration deliberately skipped, and
+/// POSIX filenames that legitimately contain a backslash), while verbatim
+/// requests for a row that exists exactly always win over normalized
+/// fallback. Service-layer disk-existence validation upstream decides which
+/// requests reach this lookup; these tests exercise the store in isolation.
+#[tokio::test]
+async fn test_get_file_by_path_normalizes_separators() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("p1", "A", "/a"))
+        .await
+        .unwrap();
+
+    let record = |relative_path: &str, hash: &str| FileRecord {
+        id: None,
+        project_id: "p1".to_string(),
+        relative_path: relative_path.to_string(),
+        file_hash: hash.to_string(),
+        file_size: 1024,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 1,
+    };
+
+    // Row stored in Windows form (as pre-migration databases hold).
+    store
+        .upsert_file(&record("src\\deep\\lib.rs", "win-hash"))
+        .await
+        .unwrap();
+    // Row whose name legitimately contains a backslash on POSIX.
+    store
+        .upsert_file(&record("a\\b.rs", "posix-hash"))
+        .await
+        .unwrap();
+
+    // '/'-joined request (what the file browser sends) matches the
+    // Windows-form row via normalized fallback.
+    let fetched = store
+        .get_file_by_path("p1", "src/deep/lib.rs")
+        .await
+        .unwrap()
+        .expect("forward-slash request must match backslash-stored row");
+    assert_eq!(fetched.file_hash, "win-hash");
+
+    // The verbatim stored form resolves through the exact step.
+    let fetched = store
+        .get_file_by_path("p1", "src\\deep\\lib.rs")
+        .await
+        .unwrap()
+        .expect("verbatim request must match its own stored row");
+    assert_eq!(fetched.file_hash, "win-hash");
+
+    // A POSIX file whose name contains a backslash is found when the
+    // browser flattens the name to slash form.
+    let fetched = store
+        .get_file_by_path("p1", "a/b.rs")
+        .await
+        .unwrap()
+        .expect("flattened request must match a backslash filename");
+    assert_eq!(fetched.file_hash, "posix-hash");
+
+    // Verbatim requests win over normalized fallback when both a
+    // backslash-named file and its slash-form sibling exist: each stored
+    // string resolves to its own row, never the other's.
+    store
+        .upsert_file(&record("a/b.rs", "slash-hash"))
+        .await
+        .unwrap();
+    let fetched = store
+        .get_file_by_path("p1", "a/b.rs")
+        .await
+        .unwrap()
+        .expect("exact stored form must win over normalized fallback");
+    assert_eq!(fetched.file_hash, "slash-hash");
+    let fetched = store
+        .get_file_by_path("p1", "a\\b.rs")
+        .await
+        .unwrap()
+        .expect("backslash-stored row must resolve to itself");
+    assert_eq!(fetched.file_hash, "posix-hash");
+
+    // Unrelated paths still miss.
+    let missing = store
+        .get_file_by_path("p1", "src/deep/other.rs")
+        .await
+        .unwrap();
+    assert!(missing.is_none());
+}
+
+/// When several distinct stored paths normalize to the requested one, the
+/// request is ambiguous and the lookup must report not-found instead of
+/// silently picking a row (which could serve a different file's chunks).
+#[tokio::test]
+async fn test_get_file_by_path_rejects_ambiguous_normalized_matches() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("p1", "A", "/a"))
+        .await
+        .unwrap();
+
+    let record = |relative_path: &str, hash: &str| FileRecord {
+        id: None,
+        project_id: "p1".to_string(),
+        relative_path: relative_path.to_string(),
+        file_hash: hash.to_string(),
+        file_size: 1024,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 1,
+    };
+
+    // Two distinct stored strings that both normalize to 'a/b/c', with no
+    // row stored in that exact form.
+    store.upsert_file(&record("a\\b\\c", "one")).await.unwrap();
+    store.upsert_file(&record("a/b\\c", "two")).await.unwrap();
+
+    let ambiguous = store.get_file_by_path("p1", "a/b/c").await.unwrap();
+    assert!(
+        ambiguous.is_none(),
+        "multi-row normalized match must not silently resolve"
+    );
+
+    // Verbatim requests still resolve to their own rows via the exact step.
+    let exact = store
+        .get_file_by_path("p1", "a\\b\\c")
+        .await
+        .unwrap()
+        .expect("exact row must resolve");
+    assert_eq!(exact.file_hash, "one");
+}
+
 #[tokio::test]
 async fn test_insert_and_search_chunks() {
     let store = test_store();

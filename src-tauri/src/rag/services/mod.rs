@@ -46,7 +46,19 @@ pub(crate) fn validate_and_canonicalize_file_path(
     project_root: &Path,
     relative_path: &str,
 ) -> Result<PathBuf, RagError> {
-    if relative_path.contains("..") {
+    // Component-wise pre-check: segments equal to "." or ".." are rejected
+    // so lookups operate on canonical relative paths only — the same form
+    // the walker stores and the frontend rebuilds. Names that merely
+    // contain dots (e.g. "a..b.rs") stay valid. Splitting on both separator
+    // kinds keeps the check effective for Windows-style input on any host
+    // OS. This is not the traversal defense itself: containment is
+    // authoritatively enforced by the canonical resolution below
+    // (symlinks included); the pre-check exists to fail fast with a precise
+    // reason before touching the filesystem.
+    if relative_path
+        .split(['/', '\\'])
+        .any(|component| component == "." || component == "..")
+    {
         return Err(RagError::Config("Path traversal not allowed".to_string()));
     }
     if relative_path.starts_with('/') || relative_path.starts_with('\\') {
@@ -449,6 +461,12 @@ pub async fn get_file_chunks<'a>(req: GetFileChunksRequest<'a>) -> ApiResponse<V
     {
         return rag_validation_error(format!("Invalid file path: {}", e));
     }
+    // The store resolves the request by exact stored path first, then by
+    // separator-normalized comparison. A normalized fallback match is by
+    // construction the single row whose normalized path equals the request —
+    // i.e. the row that produced this entry in the frontend file tree — so
+    // serving its chunks is self-consistent even when the on-disk spelling
+    // differs (flattened POSIX backslash names).
     match s.get_file_by_path(&req.project_id, &req.file_path).await {
         Ok(Some(file)) => {
             if let Some(file_id) = file.id {

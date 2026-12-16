@@ -189,7 +189,19 @@ pub fn discover_files(
                 // Skip the file with a diagnostic instead of recording silent
                 // garbage.
                 let relative = match path.strip_prefix(project_path) {
-                    Ok(p) => p.to_string_lossy().to_string(),
+                    Ok(p) => {
+                        // Canonical stored form: components joined with '/',
+                        // independent of the OS separator. The frontend file
+                        // browser and chunk lookups rebuild paths with '/', so
+                        // the stored value must use the same shape on Windows
+                        // (where to_string_lossy would emit '\') for exact
+                        // `files.relative_path` matches. Repeated separators
+                        // are collapsed as a side effect of component iteration.
+                        p.components()
+                            .map(|c| c.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    }
                     Err(e) => {
                         tracing::warn!(
                             "Skipping file {:?}: path is not within project root {:?}: {}",
@@ -332,6 +344,52 @@ mod tests {
         assert!(!paths.iter().any(|p| p.ends_with(".rs")));
 
         // Cleanup
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_relative_paths_are_forward_slash_separated() {
+        let dir = setup_test_dir();
+        fs::create_dir_all(dir.join("src/deep")).unwrap();
+        fs::write(dir.join("src/deep/module.rs"), "pub fn deep() {}").unwrap();
+
+        let files = discover_files(&dir, &[]).unwrap();
+
+        let nested = files
+            .iter()
+            .find(|f| f.relative_path.ends_with("module.rs"))
+            .expect("nested file must be discovered");
+        assert_eq!(nested.relative_path, "src/deep/module.rs");
+        // For names without backslashes, the stored form must never carry
+        // the Windows separator: it has to match the '/'-joined paths the
+        // frontend rebuilds for lookups. (Names that CONTAIN a backslash are
+        // legitimate on POSIX and covered by the dedicated test below.)
+        assert!(
+            files.iter().all(|f| !f.relative_path.contains('\\')),
+            "backslash found in {:?}",
+            files.iter().map(|f| &f.relative_path).collect::<Vec<_>>()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// On POSIX, backslash is a legal filename character: the walker must
+    /// preserve it inside the single component rather than treat it as a
+    /// separator (which is undefined behavior only Windows paths have).
+    #[cfg(unix)]
+    #[test]
+    fn test_posix_filename_containing_backslash_stays_one_component() {
+        let dir = setup_test_dir();
+        fs::write(dir.join("a\\b.rs"), "fn main() {}").unwrap();
+
+        let files = discover_files(&dir, &[]).unwrap();
+
+        let named = files
+            .iter()
+            .find(|f| f.relative_path == "a\\b.rs")
+            .expect("backslash-named file must be discovered");
+        assert_eq!(named.relative_path, "a\\b.rs");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

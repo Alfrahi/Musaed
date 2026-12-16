@@ -90,7 +90,7 @@ src-tauri/
     │   ├── version_tracker.rs
     │   ├── service.rs
     │   ├── commands.rs   # Tauri commands (run, rollback, status, list)
-    │   ├── rag.rs        # RAG DB migrations (v1–v5)
+    │   ├── rag.rs        # RAG DB migrations (v1–v6)
     │   └── conversations/ # Conversation DB migrations (v1–v7)
     └── logging/         # Structured logging & tracing
         ├── mod.rs
@@ -108,7 +108,7 @@ Each domain follows the same pattern: commands are thin adapters, business logic
 | Domain          | Modules                          | Store type               | Schema versions |
 | --------------- | -------------------------------- | ------------------------ | --------------- |
 | `ollama/`       | chat, streaming, models, health  | Stateless (HTTP client)  | —               |
-| `rag/`          | indexing, search, embedder        | `RagStore` (SQLite)      | v1–v5           |
+| `rag/`          | indexing, search, embedder        | `RagStore` (SQLite)      | v1–v6           |
 | `conversation/` | CRUD, search                      | `ConversationStore` (SQLite) | v1–v7      |
 | `migrations/`    | run, rollback, version tracking   | — (operates on DBs)      | —               |
 | `logging/`      | trace, file logger, sanitizer     | — (in-memory + file)      | —               |
@@ -137,7 +137,7 @@ Command names follow the `cmd_<domain>_<action>` convention and are mirrored in 
 
 Musaed uses a code-based (not SQL file) migration framework. Migrations are Rust functions that execute SQL within transactions, with version tracking stored in SQLite metadata tables (`_conversations_migrations`).
 
-The conversation database is at schema version **7** (`migrations/conversations/mod.rs`). The RAG database is at schema version **5** (`migrations/rag.rs`). Both run through the migration framework — RAG versioning is unified through `_rag_migrations`.
+The conversation database is at schema version **7** (`migrations/conversations/mod.rs`). The RAG database is at schema version **6** (`migrations/rag.rs`; v6 rewrites indexed file paths stored with Windows separators to the canonical `/` form). Both run through the migration framework — RAG versioning is unified through `_rag_migrations`.
 
 - Migrations run automatically on app startup
 - Rollback support for rollbackable migrations

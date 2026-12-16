@@ -343,6 +343,46 @@ mod path_security_tests {
     }
 
     #[test]
+    fn test_validate_and_canonicalize_file_path_embedded_parent_component_blocked() {
+        let dir = tempdir().unwrap();
+        let project_root = dir.path();
+        // A ".." segment in the middle of the path must still be rejected,
+        // even though the name overall does not start with it.
+        let result = validate_and_canonicalize_file_path(project_root, "src/../secret.txt");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("traversal"));
+    }
+
+    #[test]
+    fn test_validate_and_canonicalize_file_path_rejects_dot_segments() {
+        let dir = tempdir().unwrap();
+        let project_root = dir.path();
+        fs::create_dir_all(project_root.join("src")).unwrap();
+        fs::write(project_root.join("src/lib.rs"), "fn main() {}").unwrap();
+
+        // Lookups operate on canonical relative paths only: "." segments
+        // (harmless for resolution, but non-canonical) are rejected upfront.
+        for path in ["./src/lib.rs", "src/./lib.rs"] {
+            let result = validate_and_canonicalize_file_path(project_root, path);
+            assert!(result.is_err(), "{path} must be rejected as non-canonical");
+            assert!(result.unwrap_err().to_string().contains("traversal"));
+        }
+    }
+
+    #[test]
+    fn test_validate_and_canonicalize_file_path_accepts_name_containing_dots() {
+        let dir = tempdir().unwrap();
+        let project_root = dir.path();
+        // A file name that merely contains consecutive dots is legitimate and
+        // must not trip the traversal check (which is component-based, not
+        // substring-based).
+        fs::write(project_root.join("a..b.rs"), "fn main() {}").unwrap();
+
+        let result = validate_and_canonicalize_file_path(project_root, "a..b.rs");
+        assert!(result.is_ok(), "dotted name rejected: {:?}", result.err());
+    }
+
+    #[test]
     fn test_validate_and_canonicalize_file_path_absolute_blocked() {
         let dir = tempdir().unwrap();
         let project_root = dir.path();

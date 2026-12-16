@@ -113,13 +113,14 @@ fn legacy_probe_era_tracker_table_is_replaced_and_migrated() {
         "tracker cols: {tracker_cols:?}"
     );
 
+    let latest = migrations::get_latest_version(MigrationTarget::Rag);
     let version = migrations::get_current_version(&conn, MigrationTarget::Rag).unwrap();
-    assert_eq!(version, 5, "tracker should reach latest");
+    assert_eq!(version, latest, "tracker should reach latest");
 
     let user_version: u32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(user_version, 5);
+    assert_eq!(user_version, latest);
 
     // bm25 tables at the v5 per-project shape.
     for table in ["bm25_doc_freq", "bm25_doc_len"] {
