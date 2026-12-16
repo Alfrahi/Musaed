@@ -8,17 +8,18 @@ use tree_sitter::{Node, Parser, Tree};
 
 // ====================== CONSTANTS ======================
 
-/// Maximum characters per chunk (≈ 500 tokens for English).
-const MAX_CHUNK_CHARS: usize = 2000;
+/// Maximum bytes per chunk (≈ 500 tokens for English text).
+const MAX_CHUNK_BYTES: usize = 2000;
 
-/// Overlap in characters between adjacent chunks.
-const OVERLAP_CHARS: usize = 200;
+/// Trailing bytes excluded from the split-search window so a chunk break
+/// leaves context behind for the next chunk.
+const OVERLAP_BYTES: usize = 200;
 
-/// Minimum characters for a chunk (below this, merge with adjacent).
-const MIN_CHUNK_CHARS: usize = 100;
+/// Minimum bytes for a chunk (below this, merge with adjacent).
+const MIN_CHUNK_BYTES: usize = 100;
 
-/// Hard upper limit — force a split beyond this size.
-const ABSOLUTE_MAX_CHUNK_CHARS: usize = 4000;
+/// Hard upper limit on chunk bytes — force a split beyond this size.
+const ABSOLUTE_MAX_CHUNK_BYTES: usize = 4000;
 
 // ====================== EXTENSION MAPS ======================
 
@@ -168,7 +169,7 @@ fn chunk_ast(tree: &Tree, source: &str, language: &str) -> Vec<RawChunk> {
                     enclosing_entity = Some(name);
                 }
 
-                if text.len() <= ABSOLUTE_MAX_CHUNK_CHARS {
+                if text.len() <= ABSOLUTE_MAX_CHUNK_BYTES {
                     let start = child.start_position().row + 1; // 1-based
                     let end = child.end_position().row + 1;
 
@@ -213,6 +214,10 @@ fn chunk_ast(tree: &Tree, source: &str, language: &str) -> Vec<RawChunk> {
         i += 1;
     }
 
+    // Top-level nodes outside the matched kinds (and single statements
+    // larger than the hard limit) can exceed it; re-split on boundaries.
+    let chunks = chunks.into_iter().flat_map(split_oversized_chunk).collect();
+
     // Merge small adjacent chunks
     merge_small_chunks(chunks)
 }
@@ -241,7 +246,7 @@ fn split_oversized_node(
         let child = node.child(i).unwrap();
         let child_text = node_text(child, source);
 
-        if current_text.len() + child_text.len() > MAX_CHUNK_CHARS && !current_text.is_empty() {
+        if current_text.len() + child_text.len() > MAX_CHUNK_BYTES && !current_text.is_empty() {
             let end = child.start_position().row; // End before this child
             chunks.push(RawChunk {
                 content: std::mem::take(&mut current_text),
@@ -291,7 +296,7 @@ impl Chunker for MarkdownChunker {
             // Detect h2+ headings
             if trimmed.starts_with("## ") {
                 // Save previous section
-                if !current_section.is_empty() && current_section.len() >= MIN_CHUNK_CHARS {
+                if !current_section.is_empty() && current_section.len() >= MIN_CHUNK_BYTES {
                     chunks.push(RawChunk {
                         content: std::mem::take(&mut current_section),
                         chunk_type: ChunkType::Markdown,
@@ -350,6 +355,10 @@ impl Chunker for MarkdownChunker {
             });
         }
 
+        // Sections without heading boundaries (or a heading-less document)
+        // can exceed the hard limit; re-split them on boundaries.
+        let chunks = chunks.into_iter().flat_map(split_oversized_chunk).collect();
+
         merge_small_chunks(chunks)
     }
 }
@@ -363,7 +372,7 @@ impl Chunker for ConfigChunker {
         let lines: Vec<&str> = content.lines().collect();
 
         // Small files: keep whole
-        if content.len() <= MAX_CHUNK_CHARS {
+        if content.len() <= MAX_CHUNK_BYTES {
             return vec![RawChunk {
                 content: content.to_string(),
                 chunk_type: ChunkType::Config,
@@ -376,11 +385,15 @@ impl Chunker for ConfigChunker {
 
         // Large config: split at top-level key boundaries
         let ext = file_path.rsplit('.').next().unwrap_or("").to_lowercase();
-        match ext.as_str() {
+        let chunks = match ext.as_str() {
             "yaml" | "yml" => split_yaml(content, &lines),
             "json" => split_json(content, &lines),
             _ => TextChunker.chunk(content, file_path),
-        }
+        };
+
+        // A single top-level key can carry a value of any size; re-split any
+        // chunk that exceeds the hard limit on character boundaries.
+        chunks.into_iter().flat_map(split_oversized_chunk).collect()
     }
 }
 
@@ -399,7 +412,7 @@ fn split_yaml(content: &str, lines: &[&str]) -> Vec<RawChunk> {
             && trimmed.contains(':')
         {
             // Start of a new top-level key
-            if !current.is_empty() && current.len() >= MIN_CHUNK_CHARS {
+            if !current.is_empty() && current.len() >= MIN_CHUNK_BYTES {
                 chunks.push(RawChunk {
                     content: std::mem::take(&mut current),
                     chunk_type: ChunkType::Config,
@@ -461,14 +474,14 @@ fn split_json(content: &str, lines: &[&str]) -> Vec<RawChunk> {
         current.push('\n');
 
         // Split when we return to depth 1 (top-level key boundary)
-        if depth == 1 && current.len() >= MIN_CHUNK_CHARS {
+        if depth == 1 && current.len() >= MIN_CHUNK_BYTES {
             let trimmed = line.trim();
             if trimmed.ends_with(',') || trimmed.ends_with('{') || trimmed.ends_with('[') {
                 found_first_key = true;
             }
 
             if found_first_key
-                && current.len() >= MIN_CHUNK_CHARS
+                && current.len() >= MIN_CHUNK_BYTES
                 && (trimmed.ends_with(',') || trimmed.ends_with('{'))
             {
                 chunks.push(RawChunk {
@@ -524,10 +537,10 @@ impl Chunker for TextChunker {
         for (i, line) in lines.iter().enumerate() {
             let line_num = i + 1; // 1-based
 
-            if current.len() + line.len() + 1 > MAX_CHUNK_CHARS && !current.is_empty() {
+            if current.len() + line.len() + 1 > MAX_CHUNK_BYTES && !current.is_empty() {
                 // Try to break at sentence boundary
                 let break_point = find_sentence_break(&current);
-                if break_point >= MIN_CHUNK_CHARS {
+                if break_point >= MIN_CHUNK_BYTES {
                     let (before, after) = current.split_at(break_point);
                     chunks.push(RawChunk {
                         content: before.to_string(),
@@ -540,13 +553,16 @@ impl Chunker for TextChunker {
                     current = after.to_string();
                     start_line = line_num;
                 } else {
+                    // The whole accumulated text is emitted, so its word
+                    // count is the real one, not a placeholder.
+                    let word_count = current.split_whitespace().count();
                     chunks.push(RawChunk {
                         content: std::mem::take(&mut current),
                         chunk_type: ChunkType::Text,
                         language: None,
                         start_line,
                         end_line: line_num - 1,
-                        metadata: serde_json::json!({ "wordCount": 0 }),
+                        metadata: serde_json::json!({ "wordCount": word_count }),
                     });
                     start_line = line_num;
                 }
@@ -554,6 +570,24 @@ impl Chunker for TextChunker {
 
             current.push_str(line);
             current.push('\n');
+
+            // A single line can push `current` past the hard limit when no
+            // natural break exists; force-split on a character boundary so
+            // chunk sizes stay bounded.
+            while current.len() > ABSOLUTE_MAX_CHUNK_BYTES {
+                let cut = floor_to_char_boundary(&current, ABSOLUTE_MAX_CHUNK_BYTES);
+                let head: String = current.drain(..cut).collect();
+                let word_count = head.split_whitespace().count();
+                chunks.push(RawChunk {
+                    content: head,
+                    chunk_type: ChunkType::Text,
+                    language: None,
+                    start_line,
+                    end_line: line_num,
+                    metadata: serde_json::json!({ "wordCount": word_count }),
+                });
+                start_line = line_num;
+            }
         }
 
         if !current.is_empty() {
@@ -592,6 +626,63 @@ pub fn chunk_content(content: &str, file_path: &str) -> Vec<RawChunk> {
 
 // ====================== HELPERS ======================
 
+/// Round a byte index down to the nearest UTF-8 character boundary of
+/// `text`. Indices derived from byte-length arithmetic (such as
+/// `len() / 2` or `len() - n`) can land inside a multi-byte sequence,
+/// and slicing at such an index panics, so callers snap the index to a
+/// boundary first. For ASCII input this is the identity.
+fn floor_to_char_boundary(text: &str, index: usize) -> usize {
+    let mut idx = index.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Split a chunk whose content exceeds the hard byte limit into pieces of at
+/// most that limit, cutting on character boundaries and preserving the
+/// chunk's type, language, and metadata. Line ranges of pieces cut mid-line
+/// are approximate.
+fn split_oversized_chunk(mut chunk: RawChunk) -> Vec<RawChunk> {
+    if chunk.content.len() <= ABSOLUTE_MAX_CHUNK_BYTES {
+        return vec![chunk];
+    }
+
+    let mut pieces = Vec::new();
+    let content = std::mem::take(&mut chunk.content);
+    let mut rest: &str = &content;
+    let mut start_line = chunk.start_line;
+
+    while rest.len() > ABSOLUTE_MAX_CHUNK_BYTES {
+        let cut = floor_to_char_boundary(rest, ABSOLUTE_MAX_CHUNK_BYTES);
+        let (head, tail) = rest.split_at(cut);
+        let piece_lines = head.matches('\n').count();
+        pieces.push(RawChunk {
+            content: head.to_string(),
+            chunk_type: chunk.chunk_type.clone(),
+            language: chunk.language.clone(),
+            start_line,
+            end_line: start_line + piece_lines,
+            metadata: chunk.metadata.clone(),
+        });
+        start_line += piece_lines;
+        rest = tail;
+    }
+
+    if !rest.is_empty() {
+        pieces.push(RawChunk {
+            content: rest.to_string(),
+            chunk_type: chunk.chunk_type,
+            language: chunk.language,
+            start_line,
+            end_line: chunk.end_line,
+            metadata: chunk.metadata,
+        });
+    }
+
+    pieces
+}
+
 fn node_text(node: Node, source: &str) -> String {
     let start = node.start_byte();
     let end = node.end_byte();
@@ -622,9 +713,11 @@ fn build_chunk_metadata(
 
     if !imports.is_empty() {
         let imports_str = imports.join("\n");
-        // Truncate imports to avoid oversized metadata
+        // Truncate imports to avoid oversized metadata. Cut on a character
+        // boundary so multi-byte import text is never split mid-character.
         let truncated = if imports_str.len() > 500 {
-            format!("{}...", &imports_str[..500])
+            let cut = floor_to_char_boundary(&imports_str, 500);
+            format!("{}...", &imports_str[..cut])
         } else {
             imports_str
         };
@@ -658,35 +751,45 @@ fn build_markdown_metadata(heading_chain: &[String]) -> serde_json::Value {
 }
 
 /// Find a good sentence break point within a string, searching backwards from
-/// the end to find the last sentence-ending punctuation followed by whitespace.
+/// the end of the split-search window for the last sentence-ending punctuation
+/// followed by whitespace. Returns 0 when no usable break exists.
 fn find_sentence_break(text: &str) -> usize {
-    let search_end = if text.len() > MAX_CHUNK_CHARS {
-        text.len().saturating_sub(OVERLAP_CHARS)
+    let byte_limit = if text.len() > MAX_CHUNK_BYTES {
+        text.len().saturating_sub(OVERLAP_BYTES)
     } else {
         text.len() / 2
     };
+    // The limit is derived from byte length and can fall inside a
+    // multi-byte UTF-8 sequence; snap it to a boundary before slicing.
+    let search_end = floor_to_char_boundary(text, byte_limit);
 
-    // Search backwards for the last sentence-ending punctuation followed by whitespace.
-    let haystack = &text[..search_end];
-    if let Some(pos) = haystack.rfind(['.', '!', '?']) {
-        if pos > MIN_CHUNK_CHARS {
-            let after = &text[pos + 1..];
+    // Every break search stays inside this window so a split leaves the
+    // trailing overlap region as the seed of the next chunk.
+    let window = &text[..search_end];
+
+    // Search backwards for the last sentence-ending punctuation followed by
+    // whitespace. Advance past the whole punctuation character so multi-byte
+    // sentence marks stay safe if the pattern set grows beyond ASCII.
+    if let Some(pos) = window.rfind(['.', '!', '?']) {
+        let after_punct = pos + text[pos..].chars().next().map_or(1, char::len_utf8);
+        if pos > MIN_CHUNK_BYTES {
+            let after = &text[after_punct..];
             if after.starts_with(char::is_whitespace) {
-                return pos + 1;
+                return after_punct;
             }
         }
     }
 
     // Fallback: find last newline
-    if let Some(pos) = text.rfind('\n') {
-        if pos > MIN_CHUNK_CHARS && pos < text.len() - 1 {
+    if let Some(pos) = window.rfind('\n') {
+        if pos > MIN_CHUNK_BYTES && pos < text.len() - 1 {
             return pos + 1;
         }
     }
 
     // Fallback: find last space
-    if let Some(pos) = text.rfind(' ') {
-        if pos > MIN_CHUNK_CHARS && pos < text.len() - 1 {
+    if let Some(pos) = window.rfind(' ') {
+        if pos > MIN_CHUNK_BYTES && pos < text.len() - 1 {
             return pos + 1;
         }
     }
@@ -704,8 +807,8 @@ fn merge_small_chunks(chunks: Vec<RawChunk>) -> Vec<RawChunk> {
     let mut current = chunks[0].clone();
 
     for next in chunks.iter().skip(1) {
-        if current.content.len() < MIN_CHUNK_CHARS
-            && current.content.len() + next.content.len() <= MAX_CHUNK_CHARS
+        if current.content.len() < MIN_CHUNK_BYTES
+            && current.content.len() + next.content.len() <= MAX_CHUNK_BYTES
         {
             // Merge
             current.content.push('\n');
@@ -776,7 +879,7 @@ mod tests {
         );
         for chunk in &chunks {
             assert!(
-                chunk.content.len() <= ABSOLUTE_MAX_CHUNK_CHARS + 200,
+                chunk.content.len() <= ABSOLUTE_MAX_CHUNK_BYTES + 200,
                 "Chunk too large: {} chars",
                 chunk.content.len()
             );
@@ -866,15 +969,18 @@ struct Foo {
 
     #[test]
     fn test_find_sentence_break() {
-        // Text must be > MIN_CHUNK_CHARS (100) for the function to find breaks
-        let padding = "Word ".repeat(30); // ~150 chars of padding
-        let text = format!(
-            "{}First sentence. Second sentence. Third sentence.",
-            padding
-        );
+        // A break is only returned when it sits inside the search window
+        // (the first half of a sub-limit text) and past MIN_CHUNK_BYTES.
+        let text = "Word. ".repeat(40); // 240 bytes, window = first 120 bytes
         let pos = find_sentence_break(&text);
         assert!(pos > 0, "Should find a sentence break");
         assert!(pos < text.len(), "Break should not be at the end");
+        assert!(pos > MIN_CHUNK_BYTES);
+        assert!(
+            pos * 2 <= text.len(),
+            "break must stay inside the search window"
+        );
+        assert!(text[..pos].ends_with('.'));
     }
 
     #[test]
@@ -1059,10 +1165,16 @@ class Foo:
 
     #[test]
     fn test_find_sentence_break_fallback_newline() {
-        let text = "Line one\nLine two\nLine three";
-        let pos = find_sentence_break(text);
-        // Function returns a valid position (always succeeds for non-empty input)
-        assert!(pos <= text.len());
+        // With no sentence punctuation, newlines inside the search window
+        // (the first half of a sub-limit text) qualify as break points.
+        let text = "Line of text here\n".repeat(13); // 234 bytes
+        let pos = find_sentence_break(&text);
+        assert!(pos > MIN_CHUNK_BYTES);
+        assert!(text[..pos].ends_with('\n'));
+        assert!(
+            pos * 2 <= text.len(),
+            "break must stay inside the search window"
+        );
     }
 
     #[test]
@@ -1101,5 +1213,305 @@ class Foo:
             let result = chunker.chunk("test content", "test.txt");
             assert!(result.is_empty() || !result.is_empty());
         }
+    }
+
+    // ====================== MULTIBYTE SAFETY TESTS ======================
+
+    #[test]
+    fn test_find_sentence_break_multibyte_long_text() {
+        // Each "ابت " unit is 7 bytes (three 2-byte Arabic letters plus a
+        // 1-byte space); 300 units plus a 12-byte trailing word are 2112
+        // bytes, and `len - OVERLAP_BYTES` lands inside a letter. The
+        // trailing word keeps the last space strictly inside the text so a
+        // word break actually qualifies.
+        let text = format!("{}{}", "ابت ".repeat(300), "نهايةا");
+        assert!(text.len() > MAX_CHUNK_BYTES);
+        let naive_offset = text.len() - OVERLAP_BYTES;
+        assert!(
+            !text.is_char_boundary(naive_offset),
+            "fixture must place the naive byte offset inside a multi-byte character"
+        );
+
+        let pos = find_sentence_break(&text);
+        assert!(
+            text.is_char_boundary(pos),
+            "returned break offset must be a char boundary"
+        );
+        assert!(pos > MIN_CHUNK_BYTES);
+        assert!(pos <= text.len());
+        assert!(text[..pos].ends_with(' '));
+        assert!(
+            text.len() - pos >= OVERLAP_BYTES,
+            "split must leave the overlap region as the remainder"
+        );
+    }
+
+    #[test]
+    fn test_find_sentence_break_multibyte_short_text() {
+        // 281 units of 7 bytes plus a 4-byte trailing word are 1971 bytes;
+        // half of that (985) falls inside a multi-byte character. The
+        // trailing word keeps the last space strictly inside the text.
+        let text = format!("{}{}", "ابت ".repeat(281), "نه");
+        assert!(text.len() <= MAX_CHUNK_BYTES);
+        let naive_offset = text.len() / 2;
+        assert!(
+            !text.is_char_boundary(naive_offset),
+            "fixture must place the naive byte offset inside a multi-byte character"
+        );
+
+        let pos = find_sentence_break(&text);
+        assert!(
+            text.is_char_boundary(pos),
+            "returned break offset must be a char boundary"
+        );
+        assert!(pos > MIN_CHUNK_BYTES);
+        assert!(text[..pos].ends_with(' '));
+        assert!(
+            pos * 2 <= text.len(),
+            "break must stay inside the search window"
+        );
+    }
+
+    #[test]
+    fn test_find_sentence_break_multibyte_without_break_candidates() {
+        // 700 three-byte characters are 2100 bytes; the search offset lands
+        // mid-character and the text contains no break candidates, so the
+        // function must return 0 without panicking.
+        let text = "あ".repeat(700);
+        assert!(text.len() > MAX_CHUNK_BYTES);
+        let naive_offset = text.len() - OVERLAP_BYTES;
+        assert!(
+            !text.is_char_boundary(naive_offset),
+            "fixture must place the naive byte offset inside a multi-byte character"
+        );
+
+        assert_eq!(find_sentence_break(&text), 0);
+    }
+
+    #[test]
+    fn test_find_sentence_break_multibyte_sentence_punctuation() {
+        // 100 three-byte characters, then ". ", then 102 more three-byte
+        // characters: 608 bytes total, and the half-length offset (304) falls
+        // inside the second run, after the ASCII sentence break.
+        let text = format!("{}. {}", "あ".repeat(100), "ん".repeat(102));
+        assert!(text.len() <= MAX_CHUNK_BYTES);
+        let naive_offset = text.len() / 2;
+        assert!(
+            !text.is_char_boundary(naive_offset),
+            "fixture must place the naive byte offset inside a multi-byte character"
+        );
+
+        let pos = find_sentence_break(&text);
+        assert!(
+            text.is_char_boundary(pos),
+            "returned break offset must be a char boundary"
+        );
+        assert!(text[..pos].ends_with('.'));
+        assert!(pos > MIN_CHUNK_BYTES);
+        assert!(
+            pos * 2 <= text.len(),
+            "break must stay inside the search window"
+        );
+    }
+
+    #[test]
+    fn test_find_sentence_break_four_byte_long_text() {
+        // 300 four-byte characters, then ". ", then 300 more plus one ASCII
+        // byte: 2403 bytes total, and `len - OVERLAP_BYTES` lands inside a
+        // character of the second run.
+        let text = format!("{}. {}x", "😀".repeat(300), "😀".repeat(300));
+        assert!(text.len() > MAX_CHUNK_BYTES);
+        let naive_offset = text.len() - OVERLAP_BYTES;
+        assert!(
+            !text.is_char_boundary(naive_offset),
+            "fixture must place the naive byte offset inside a multi-byte character"
+        );
+
+        let pos = find_sentence_break(&text);
+        assert!(
+            text.is_char_boundary(pos),
+            "returned break offset must be a char boundary"
+        );
+        assert!(text[..pos].ends_with('.'));
+        assert!(pos > MIN_CHUNK_BYTES);
+        assert!(
+            text.len() - pos >= OVERLAP_BYTES,
+            "split must leave the overlap region as the remainder"
+        );
+    }
+
+    #[test]
+    fn test_find_sentence_break_four_byte_short_text() {
+        // 150 four-byte characters, then ". ", then 200 more plus one ASCII
+        // byte: 1403 bytes total, and the half-length offset lands inside a
+        // character of the second run, after the sentence break.
+        let text = format!("{}. {}x", "😀".repeat(150), "😀".repeat(200));
+        assert!(text.len() <= MAX_CHUNK_BYTES);
+        let naive_offset = text.len() / 2;
+        assert!(
+            !text.is_char_boundary(naive_offset),
+            "fixture must place the naive byte offset inside a multi-byte character"
+        );
+
+        let pos = find_sentence_break(&text);
+        assert!(
+            text.is_char_boundary(pos),
+            "returned break offset must be a char boundary"
+        );
+        assert!(text[..pos].ends_with('.'));
+        assert!(pos > MIN_CHUNK_BYTES);
+        assert!(
+            pos * 2 <= text.len(),
+            "break must stay inside the search window"
+        );
+    }
+
+    #[test]
+    fn test_text_chunker_preserves_multibyte_arabic_content() {
+        // Varying word counts per line keep byte offsets from aligning with
+        // character boundaries while the document crosses MAX_CHUNK_BYTES.
+        let mut content = String::new();
+        for i in 0..40 {
+            let words = i % 5 + 4;
+            content.push_str(&"ابجد ".repeat(words));
+            content.push('\n');
+        }
+        assert!(content.len() > MAX_CHUNK_BYTES);
+
+        let chunks = TextChunker.chunk(&content, "arabic.txt");
+        assert!(chunks.len() > 1, "content above the chunk limit must split");
+        for chunk in &chunks {
+            assert!(chunk.content.len() <= ABSOLUTE_MAX_CHUNK_BYTES);
+        }
+        let reconstructed: String = chunks.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(reconstructed, content, "chunking must not lose characters");
+    }
+
+    #[test]
+    fn test_text_chunker_force_splits_lines_beyond_the_hard_limit() {
+        // A single line longer than the hard limit offers no natural break;
+        // chunk sizes must stay bounded regardless, with no content lost.
+        let ascii_line = format!("{}\n", "word".repeat(2500));
+        let emoji_line = format!("{}\n", "😀".repeat(1500));
+        for content in [ascii_line, emoji_line] {
+            assert!(content.len() > ABSOLUTE_MAX_CHUNK_BYTES);
+
+            let chunks = TextChunker.chunk(&content, "long-line.txt");
+            assert!(
+                chunks.len() > 1,
+                "a line beyond the hard limit must be split"
+            );
+            for chunk in &chunks {
+                assert!(chunk.content.len() <= ABSOLUTE_MAX_CHUNK_BYTES);
+            }
+            let reconstructed: String = chunks.iter().map(|c| c.content.as_str()).collect();
+            assert_eq!(reconstructed, content, "chunking must not lose characters");
+        }
+    }
+
+    #[test]
+    fn test_text_chunker_preserves_multibyte_cjk_content() {
+        let line = format!("{}\n", "こんにちは、世界。".repeat(10));
+        let content = line.repeat(15);
+        assert!(content.len() > MAX_CHUNK_BYTES);
+
+        let chunks = TextChunker.chunk(&content, "cjk.txt");
+        assert!(chunks.len() > 1, "content above the chunk limit must split");
+        for chunk in &chunks {
+            assert!(chunk.content.len() <= ABSOLUTE_MAX_CHUNK_BYTES);
+        }
+        let reconstructed: String = chunks.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(reconstructed, content, "chunking must not lose characters");
+    }
+
+    #[test]
+    fn test_markdown_chunker_splits_headingless_content_beyond_hard_limit() {
+        // A document with no ## headings accumulates as one section; it must
+        // still be split into bounded pieces.
+        let content = format!("{}\n", "paragraph text without headings. ".repeat(160));
+        assert!(content.len() > ABSOLUTE_MAX_CHUNK_BYTES);
+
+        let chunks = MarkdownChunker.chunk(&content, "long.md");
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.content.len() <= ABSOLUTE_MAX_CHUNK_BYTES);
+            assert_eq!(chunk.chunk_type, ChunkType::Markdown);
+        }
+        let reconstructed: String = chunks.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(reconstructed, content, "chunking must not lose characters");
+    }
+
+    #[test]
+    fn test_code_chunker_splits_single_expression_beyond_hard_limit() {
+        // A file whose AST is one top-level expression (e.g. minified code)
+        // bypasses statement-boundary splitting and must still be bounded.
+        let content = format!("console.log(\"{}\");\n", "a".repeat(5000));
+        assert!(content.len() > ABSOLUTE_MAX_CHUNK_BYTES);
+
+        let chunks = CodeChunker.chunk(&content, "minified.js");
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.content.len() <= ABSOLUTE_MAX_CHUNK_BYTES);
+            assert_eq!(chunk.chunk_type, ChunkType::Code);
+        }
+        assert_eq!(chunks[0].language.as_deref(), Some("javascript"));
+    }
+
+    #[test]
+    fn test_config_chunker_splits_single_key_beyond_hard_limit() {
+        // One top-level key with a huge nested value forms a single chunk by
+        // key boundaries; it must still be split into bounded pieces.
+        let content = format!("root:\n  data: {}\n", "v".repeat(5000));
+        assert!(content.len() > ABSOLUTE_MAX_CHUNK_BYTES);
+
+        let chunks = ConfigChunker.chunk(&content, "big.yaml");
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.content.len() <= ABSOLUTE_MAX_CHUNK_BYTES);
+            assert_eq!(chunk.chunk_type, ChunkType::Config);
+        }
+    }
+
+    #[test]
+    fn test_text_chunker_counts_words_when_no_break_exists() {
+        // A chunk emitted without a natural break still reports its real
+        // word count instead of a hardcoded zero.
+        let content = format!("{}\n{}\n", "x".repeat(1990) + " tail", "y".repeat(50));
+        let chunks = TextChunker.chunk(&content, "words.txt");
+        assert!(chunks.len() > 1);
+        assert_eq!(
+            chunks[0].metadata.get("wordCount"),
+            Some(&serde_json::json!(2))
+        );
+    }
+
+    #[test]
+    fn test_chunk_metadata_truncates_multibyte_imports_on_char_boundary() {
+        // Each import is 28 bytes of two-byte Arabic letters; 18 imports
+        // joined with newlines are 521 bytes, placing the 500-byte cut
+        // inside a letter (the last import starts at byte 493, so byte 500
+        // falls mid-character).
+        let import = "استخدام".repeat(2);
+        assert_eq!(import.len(), 28);
+        let imports: Vec<String> = vec![import; 18];
+        let joined = imports.join("\n");
+        assert_eq!(joined.len(), 521);
+        assert!(
+            !joined.is_char_boundary(500),
+            "fixture must place the 500-byte cut inside a multi-byte character"
+        );
+
+        let metadata = build_chunk_metadata(&[], &imports, None);
+        let truncated = metadata
+            .get("imports")
+            .and_then(|v| v.as_str())
+            .expect("imports metadata must be a string");
+        assert!(truncated.ends_with("..."));
+        let body = &truncated[..truncated.len() - 3];
+        assert!(
+            joined.starts_with(body),
+            "truncation must keep a valid character-boundary prefix"
+        );
+        assert!(body.len() <= 500);
     }
 }
