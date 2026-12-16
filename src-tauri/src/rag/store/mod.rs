@@ -219,6 +219,47 @@ impl RagStore {
         upsert_file(self, file).await
     }
 
+    /// Atomically replaces a file's stored index state in a single
+    /// transaction: upserts the file row (writing the new content hash),
+    /// deletes the file's previous chunks together with their embeddings and
+    /// corpus statistics, and inserts the new chunks. A failure at any step
+    /// rolls the whole per-file unit back, so the file either lands fully at
+    /// its new hash or is left fully at its previous state for the next
+    /// indexing pass to retry.
+    ///
+    /// The stored chunk count is derived from `chunks`, so the row can never
+    /// disagree with the rows actually committed. `check_cancelled` is
+    /// polled during the insert; its error (e.g. cancellation) rolls the
+    /// whole per-file unit back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sqlite-vec extension is not loaded and
+    /// `embeddings` is non-empty, or if the vector shape is invalid: exactly
+    /// one vector per chunk, all of the same length, no longer than the
+    /// vector column width, and matching the project's recorded embedding
+    /// dimension when one exists. Committing a hash over chunks whose
+    /// vectors are missing or distorted would leave them degraded or
+    /// unsearchable while appearing up-to-date. These contracts are enforced
+    /// by the underlying operation for every caller. The indexing pipeline
+    /// checks chunk/vector alignment upstream and classifies a short embed
+    /// pool as a transient embedding failure; from the store's perspective
+    /// any remaining violation is a caller-contract error.
+    pub async fn replace_file_index(
+        &self,
+        file: &FileRecord,
+        chunks: &[RawChunk],
+        embeddings: &[Vec<f32>],
+        check_cancelled: &(dyn Fn() -> RagResult<()> + Send + Sync),
+    ) -> RagResult<()> {
+        if !embeddings.is_empty() && !self.rag_enabled {
+            return Err(RagError::VecDisabled(
+                "sqlite-vec extension not loaded".to_string(),
+            ));
+        }
+        replace_file_index(self, file, chunks, embeddings, check_cancelled).await
+    }
+
     pub async fn delete_file(&self, file_id: i64) -> RagResult<()> {
         delete_file(self, file_id).await
     }
@@ -249,13 +290,18 @@ impl RagStore {
         insert_chunks_batch(self, chunks).await
     }
 
-    /// Inserts a file's chunks and optionally their embeddings in a single
-    /// transaction (atomic per-file store; RAG P2).
+    /// Inserts a file's chunks and their embeddings in a single transaction.
+    /// The embedding shape contract (one vector per chunk, uniform length,
+    /// column width, project dimension) is enforced by the underlying
+    /// operation. For the atomic replacement of a file's whole index state
+    /// (file row upsert, stale-chunk delete, and insert together), use
+    /// [`RagStore::replace_file_index`].
     ///
     /// # Errors
     ///
     /// Returns an error if the sqlite-vec extension is not loaded and
-    /// `embeddings` is non-empty.
+    /// `embeddings` is non-empty, or if the embeddings do not satisfy the
+    /// shape contract enforced by the insert operation.
     pub async fn insert_chunks_with_embeddings(
         &self,
         chunks: &[ChunkRow],

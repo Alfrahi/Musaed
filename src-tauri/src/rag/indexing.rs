@@ -9,8 +9,9 @@ use crate::rag::chunker::chunk_content;
 use crate::rag::embedder::OllamaEmbedder;
 use crate::rag::error::{RagError, RagResult};
 use crate::rag::ignore::discover_files;
+use crate::rag::store::connection::MAX_EMBEDDING_DIMENSION;
 use crate::rag::store::RagStore;
-use crate::rag::types::{ChunkRow, FileRecord, IndexPhase, IndexProgress, ProjectStatus, RawChunk};
+use crate::rag::types::{FileRecord, IndexPhase, IndexProgress, ProjectStatus, RawChunk};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -482,6 +483,25 @@ async fn phase_embed<R: tauri::Runtime>(
     }
 
     let dimension = embedder.dimension().unwrap_or(768);
+    if dimension == 0 {
+        // Backstop for the same broken-server shape detect_dimension
+        // rejects: a persisted 0 would disable the recorded-dimension
+        // checks on every later write.
+        return Err(RagError::EmbedFailed(format!(
+            "embedding model '{}' returned a zero-dimension vector; the embedding server or proxy appears to be misbehaving",
+            ctx.embedding_model
+        )));
+    }
+    if dimension > MAX_EMBEDDING_DIMENSION {
+        // Permanent: the model itself is incompatible with the vector
+        // column, and retrying cannot change its output dimension. Failing
+        // here — before the corpus is embedded and before the incompatible
+        // dimension is persisted — keeps the rejection cheap and actionable.
+        return Err(RagError::Config(format!(
+            "embedding model '{}' produces {}-dimensional vectors, but the vector store supports at most {} — choose a model with a compatible dimension",
+            ctx.embedding_model, dimension, MAX_EMBEDDING_DIMENSION
+        )));
+    }
     {
         let s = ctx.store.write().await;
         s.set_embedding_dimension(ctx.project_id, dimension).await?;
@@ -531,8 +551,15 @@ async fn phase_embed<R: tauri::Runtime>(
 /// Progress events are emitted every 100 chunks.
 ///
 /// Cancellation is checked at the top of each file iteration **and** every
-/// 100 chunks inside the inner loop, so a very large file (e.g. 10 000+
-/// chunks) does not keep running for minutes after the user clicks cancel.
+/// 100 chunks inside the file's insert, so a very large file does not stall
+/// an abort; the check's error rolls the file's transaction back,
+/// preserving the all-or-nothing per-file guarantee.
+///
+/// The embed output must carry exactly one vector per chunk. A short pool
+/// means a batch under-reported — an embedder fault, not a per-file store
+/// problem — so the phase aborts before any file is written and is
+/// classified as a transient embedding failure, letting the indexing
+/// service's in-run retry simply re-embed.
 async fn phase_store<R: tauri::Runtime>(
     ctx: &PhaseContext<'_, R>,
     discovered: &[crate::rag::ignore::DiscoveredFile],
@@ -545,6 +572,14 @@ async fn phase_store<R: tauri::Runtime>(
         chunked.total_chunks,
         "Storing chunks and embeddings...".to_string(),
     );
+
+    if embedded.all_embeddings.len() != chunked.total_chunks {
+        return Err(RagError::EmbedFailed(format!(
+            "embedding count mismatch: {} chunks to store but {} vectors were generated",
+            chunked.total_chunks,
+            embedded.all_embeddings.len()
+        )));
+    }
 
     let mut embedding_idx = 0;
     let mut total_stored = 0usize;
@@ -584,39 +619,35 @@ async fn phase_store<R: tauri::Runtime>(
         // it before the next file so concurrent operations are not blocked.
         {
             let s = ctx.store.write().await;
-            let file_id = s.upsert_file(&file_record).await?;
-            let _ = s.delete_file_chunks(ctx.project_id, file_id).await;
 
-            // Build all rows for this file, then persist chunks + embeddings
-            // in one transaction — a failure mid-file rolls back everything,
-            // so no partial file state can be observed (RAG P2).
-            let chunk_rows: Vec<ChunkRow> = chunks
-                .iter()
-                .enumerate()
-                .map(|(chunk_idx, chunk)| ChunkRow {
-                    id: None,
-                    project_id: ctx.project_id.to_string(),
-                    file_id,
-                    chunk_index: chunk_idx,
-                    content: chunk.content.clone(),
-                    chunk_type: chunk.chunk_type.as_str().to_string(),
-                    language: chunk.language.clone(),
-                    start_line: chunk.start_line,
-                    end_line: chunk.end_line,
-                    metadata: chunk.metadata.clone(),
-                })
-                .collect();
-
-            let end = (embedding_idx + chunks.len()).min(embedded.all_embeddings.len());
-            let embeddings: Vec<Vec<f32>> = if embedding_idx < end {
-                embedded.all_embeddings[embedding_idx..end].to_vec()
-            } else {
-                Vec::new()
-            };
+            // The phase-level check guarantees exactly one vector per chunk,
+            // so each file takes an exact, contiguous slice of the pool.
+            let embeddings = &embedded.all_embeddings[embedding_idx..embedding_idx + chunks.len()];
             embedding_idx += chunks.len();
 
-            s.insert_chunks_with_embeddings(&chunk_rows, &embeddings)
-                .await?;
+            // One transaction per file: the file-row upsert (which writes the
+            // new content hash), the deletion of the previous chunks, and the
+            // insertion of the new chunks + embeddings all commit together or
+            // not at all. A failure rolls the hash write back too, so the
+            // next indexing pass still sees the file as changed and retries
+            // it instead of skipping a hash-matched file with stale chunks.
+            if let Err(e) = s
+                .replace_file_index(&file_record, chunks, embeddings, &|| ctx.check_cancelled())
+                .await
+            {
+                // The propagated error is often a bare SQLite message; name
+                // the file and the rollback outcome so a persistently
+                // failing file is diagnosable from the logs. The error is
+                // returned unchanged, preserving its retry classification.
+                tracing::warn!(
+                    project_id = %ctx.project_id,
+                    file = %file_record.relative_path,
+                    chunks = chunks.len(),
+                    error = %e,
+                    "Storing file index failed; the whole per-file unit was rolled back"
+                );
+                return Err(e);
+            }
 
             total_stored += chunks.len();
 

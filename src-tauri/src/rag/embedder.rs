@@ -169,6 +169,7 @@ impl OllamaEmbedder {
             model: self.model.clone(),
             input: texts,
         };
+        let input_count = request.input.len();
 
         let body_str = serde_json::to_string(&request)?;
 
@@ -212,6 +213,63 @@ impl OllamaEmbedder {
                 e
             ))
         })?;
+
+        // The server must return exactly one vector per input. A short or
+        // over-long array would silently shift every subsequent chunk's
+        // embedding onto the wrong chunk, so fail the batch immediately —
+        // the transient classification lets the indexing service's retry
+        // re-embed instead of storing a misaligned pool.
+        if embed_response.embeddings.len() != input_count {
+            return Err(crate::rag::error::RagError::EmbedFailed(format!(
+                "embedding count mismatch: sent {} inputs but the server returned {} vectors",
+                input_count,
+                embed_response.embeddings.len()
+            )));
+        }
+
+        // A correct count with wrong vector lengths is the same class of
+        // embedder fault (e.g. a proxy switching models mid-run): once the
+        // model's dimension is known, every vector must match it, and until
+        // it is known the batch must at least be internally consistent —
+        // mixed lengths cannot share one vector space. Both fail the batch
+        // as a transient embedding error so the indexing retry re-embeds.
+        match self.dimension {
+            Some(expected) => {
+                if let Some(bad_idx) = embed_response
+                    .embeddings
+                    .iter()
+                    .position(|v| v.len() != expected)
+                {
+                    return Err(crate::rag::error::RagError::EmbedFailed(format!(
+                        "embedding dimension mismatch: model '{}' produces {}-dimensional vectors but vector {} has {}",
+                        self.model,
+                        expected,
+                        bad_idx,
+                        embed_response.embeddings[bad_idx].len()
+                    )));
+                }
+            }
+            None => {
+                let first_len = embed_response.embeddings[0].len();
+                if first_len == 0 {
+                    return Err(crate::rag::error::RagError::EmbedFailed(
+                        "server returned zero-dimension embedding vectors".to_string(),
+                    ));
+                }
+                if let Some(bad_idx) = embed_response
+                    .embeddings
+                    .iter()
+                    .position(|v| v.len() != first_len)
+                {
+                    return Err(crate::rag::error::RagError::EmbedFailed(format!(
+                        "inconsistent embedding dimensions within a batch: vector 0 has {} dimensions but vector {} has {}",
+                        first_len,
+                        bad_idx,
+                        embed_response.embeddings[bad_idx].len()
+                    )));
+                }
+            }
+        }
 
         // Detect dimension from first response
         if self.dimension.is_none() {
@@ -274,6 +332,15 @@ impl OllamaEmbedder {
             crate::rag::error::RagError::EmbedFailed("No embedding returned".to_string())
         })?;
         let dim = embedding.len();
+        if dim == 0 {
+            // Transient: a zero-dimension vector is a broken server or
+            // proxy, not an incompatible model — a retry against a working
+            // server can succeed. Persisting it would disable the recorded
+            // dimension checks on every later write.
+            return Err(crate::rag::error::RagError::EmbedFailed(
+                "server returned a zero-dimension embedding vector".to_string(),
+            ));
+        }
         self.dimension = Some(dim);
         Ok(dim)
     }
@@ -293,6 +360,12 @@ impl OllamaEmbedder {
             "validation test".to_string()
         };
         match self.embed_query_uncached(&probe).await {
+            Ok(embedding) if embedding.is_empty() => Ok(RagModelValidation {
+                is_valid: false,
+                model_name: self.model.clone(),
+                embedding_dimension: Some(0),
+                error: Some("server returned a zero-dimension embedding vector".to_string()),
+            }),
             Ok(embedding) => Ok(RagModelValidation {
                 is_valid: true,
                 model_name: self.model.clone(),

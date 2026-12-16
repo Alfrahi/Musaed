@@ -2,9 +2,85 @@
 
 use super::bm25_stats::{add_chunk_stats, remove_chunk_stats};
 use super::connection::MAX_EMBEDDING_DIMENSION;
-use crate::rag::error::RagResult;
+use crate::rag::error::{RagError, RagResult};
 use crate::rag::types::ChunkRow;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
+
+/// Shape contract for a per-file embedding write, enforced inside the
+/// caller's transaction on every write path: exactly one vector per chunk,
+/// all the same length, no longer than the vector column width, and — when
+/// the project has a recorded embedding dimension — of exactly that
+/// dimension. The insert statements would otherwise zero-pad or truncate a
+/// mismatched vector, silently distorting vector search while the file
+/// appears fully indexed at its new hash.
+pub(super) fn validate_embedding_shape(
+    tx: &rusqlite::Transaction<'_>,
+    chunks: &[ChunkRow],
+    embeddings: &[Vec<f32>],
+) -> RagResult<()> {
+    if chunks.len() != embeddings.len() {
+        return Err(RagError::InvalidInput(format!(
+            "embedding count mismatch for project '{}' file {}: {} chunks but {} embeddings",
+            chunks.first().map(|c| c.project_id.as_str()).unwrap_or("?"),
+            chunks.first().map(|c| c.file_id).unwrap_or(0),
+            chunks.len(),
+            embeddings.len()
+        )));
+    }
+
+    let Some(first_len) = embeddings.first().map(|e| e.len()) else {
+        return Ok(());
+    };
+
+    if let Some(bad_idx) = embeddings.iter().position(|e| e.len() != first_len) {
+        return Err(RagError::InvalidInput(format!(
+            "inconsistent embedding dimensions for project '{}' file {}: vector 0 has {} dimensions but vector {} has {}",
+            chunks[0].project_id,
+            chunks[0].file_id,
+            first_len,
+            bad_idx,
+            embeddings[bad_idx].len()
+        )));
+    }
+
+    if first_len == 0 {
+        return Err(RagError::InvalidInput(format!(
+            "zero-dimension embedding for project '{}' file {}: vectors must carry at least one dimension",
+            chunks[0].project_id, chunks[0].file_id
+        )));
+    }
+
+    if first_len > MAX_EMBEDDING_DIMENSION {
+        return Err(RagError::InvalidInput(format!(
+            "embedding dimension {} for project '{}' file {} exceeds the vector column width of {}",
+            first_len, chunks[0].project_id, chunks[0].file_id, MAX_EMBEDDING_DIMENSION
+        )));
+    }
+
+    // A recorded dimension of 0 means "not yet detected": the schema
+    // default (legacy rows) and the reset applied when the embedding model
+    // changes both leave 0 until the next indexing pass detects the model's
+    // dimension. 0 skips only the recorded-dimension comparison.
+    let stored_dimension: i64 = tx
+        .query_row(
+            "SELECT embedding_dimension FROM projects WHERE id = ?1",
+            params![chunks[0].project_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    if stored_dimension > 0 && first_len != stored_dimension as usize {
+        return Err(RagError::InvalidInput(format!(
+            "embedding dimension mismatch for project '{}' file {}: chunks carry {}-dimensional vectors but the project uses {}",
+            chunks[0].project_id,
+            chunks[0].file_id,
+            first_len,
+            stored_dimension
+        )));
+    }
+
+    Ok(())
+}
 
 /// Insert a single chunk and return its ID.
 pub(super) async fn insert_chunk(store: &super::RagStore, chunk: &ChunkRow) -> RagResult<i64> {
@@ -63,10 +139,12 @@ pub(super) async fn insert_chunks_batch(
 
 /// Insert a file's chunks and their embeddings in a single transaction.
 ///
-/// `embeddings` aligns index-for-index with `chunks`; pass an empty slice to
-/// skip embedding writes. Chunk IDs come from `last_insert_rowid` inside the
-/// transaction, so a failure rolls back the whole file — no partial chunk
-/// state can be persisted (RAG P2, atomic per-file store).
+/// `embeddings` must align index-for-index with `chunks` and satisfy the
+/// shared shape contract (see [`validate_embedding_shape`]). Chunk IDs come
+/// from `last_insert_rowid` inside the transaction, so a failure rolls back
+/// every chunk, embedding, and corpus statistic written by this call. The
+/// atomic replacement of a file's whole index state (file row + stale-chunk
+/// delete + insert together) is [`super::files::replace_file_index`].
 pub(super) async fn insert_chunks_with_embeddings(
     store: &super::RagStore,
     chunks: &[ChunkRow],
@@ -74,6 +152,26 @@ pub(super) async fn insert_chunks_with_embeddings(
 ) -> RagResult<()> {
     let conn = store.write_conn().await;
     let tx = conn.unchecked_transaction()?;
+    insert_chunks_with_embeddings_in_tx(&tx, chunks, embeddings, &|| Ok(()))?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Transaction-scoped body of [`insert_chunks_with_embeddings`]: validates
+/// the embedding shape contract, then writes the chunks, their per-chunk
+/// corpus statistics, and the embeddings into an already-open transaction.
+/// The caller owns commit and rollback. `check_cancelled` is polled every
+/// 100 chunks so a pathological file cannot stall an abort for the whole
+/// insert; its error rolls the transaction back, preserving the
+/// all-or-nothing per-file guarantee.
+pub(super) fn insert_chunks_with_embeddings_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    chunks: &[ChunkRow],
+    embeddings: &[Vec<f32>],
+    check_cancelled: &(dyn Fn() -> RagResult<()> + Send + Sync),
+) -> RagResult<()> {
+    validate_embedding_shape(tx, chunks, embeddings)?;
+
     {
         let mut chunk_stmt = tx.prepare(
             "INSERT INTO chunks (project_id, file_id, chunk_index, content, chunk_type, language, start_line, end_line, metadata) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -81,7 +179,11 @@ pub(super) async fn insert_chunks_with_embeddings(
         let mut embed_stmt =
             tx.prepare("INSERT INTO vec_chunks (chunk_id, embedding) VALUES (?1, ?2)")?;
 
+        const CANCEL_CHECK_INTERVAL: usize = 100;
         for (i, chunk) in chunks.iter().enumerate() {
+            if i % CANCEL_CHECK_INTERVAL == 0 {
+                check_cancelled()?;
+            }
             chunk_stmt.execute(params![
                 chunk.project_id,
                 chunk.file_id,
@@ -95,7 +197,7 @@ pub(super) async fn insert_chunks_with_embeddings(
             ])?;
 
             let chunk_id = tx.last_insert_rowid();
-            add_chunk_stats(&tx, &chunk.project_id, chunk_id, &chunk.content)?;
+            add_chunk_stats(tx, &chunk.project_id, chunk_id, &chunk.content)?;
 
             if let Some(embedding) = embeddings.get(i) {
                 let mut padded = vec![0.0f32; MAX_EMBEDDING_DIMENSION];
@@ -106,7 +208,6 @@ pub(super) async fn insert_chunks_with_embeddings(
             }
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -141,7 +242,9 @@ pub(super) async fn get_file_chunks(
 /// Both deletions must happen under a **single** lock acquisition to prevent
 /// race conditions, and within a **single transaction** so a crash between the
 /// two deletes cannot leave orphaned chunks whose embeddings were already
-/// removed (or vice versa).
+/// removed (or vice versa). The same statements are reused inside
+/// [`super::files::replace_file_index`], where the delete is one step of the
+/// per-file replacement transaction.
 pub(super) async fn delete_file_chunks(
     store: &super::RagStore,
     project_id: &str,
@@ -149,7 +252,20 @@ pub(super) async fn delete_file_chunks(
 ) -> RagResult<()> {
     let conn = store.write_conn().await;
     let tx = conn.unchecked_transaction()?;
+    delete_file_chunks_in_tx(&tx, project_id, file_id)?;
+    tx.commit()?;
+    Ok(())
+}
 
+/// Transaction-scoped body of [`delete_file_chunks`]: removes the file's
+/// embeddings, chunks, and their corpus statistics inside an already-open
+/// transaction. The caller owns commit and rollback; errors are returned to
+/// the caller rather than discarded.
+pub(super) fn delete_file_chunks_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: &str,
+    file_id: i64,
+) -> RagResult<()> {
     // Collect chunk contents before deletion so corpus stats can be decremented.
     let contents: Vec<(i64, String)> = {
         let mut stmt = tx.prepare("SELECT id, content FROM chunks WHERE file_id = ?1")?;
@@ -170,9 +286,8 @@ pub(super) async fn delete_file_chunks(
 
     // Remove corpus stats for the deleted chunks.
     for (chunk_id, content) in contents {
-        remove_chunk_stats(&tx, project_id, chunk_id, &content)?;
+        remove_chunk_stats(tx, project_id, chunk_id, &content)?;
     }
 
-    tx.commit()?;
     Ok(())
 }

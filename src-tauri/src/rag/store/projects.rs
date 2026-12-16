@@ -269,10 +269,16 @@ pub(super) async fn update_embedding_model(
     )?;
     // Remove corpus stats for the wiped chunks.
     clear_project_stats(&tx, id)?;
-    // Reset model + index state so a reindex is forced
+    // Reset model + index state so a reindex is forced. embedding_dimension
+    // goes back to 0 (= unknown) as well: the wiped vectors belonged to the
+    // old model's space, and the recorded dimension is treated as
+    // authoritative by the store's shape validation — leaving the old value
+    // would make valid vectors from the next model reject until a run
+    // happens to rewrite it.
     tx.execute(
         "UPDATE projects SET embedding_model = ?1, file_count = 0, chunk_count = 0, \
-         total_bytes = 0, indexed_at = NULL, status = 'idle', updated_at = ?2 WHERE id = ?3",
+         total_bytes = 0, indexed_at = NULL, status = 'idle', embedding_dimension = 0, \
+         updated_at = ?2 WHERE id = ?3",
         rusqlite::params![model, now, id],
     )?;
 

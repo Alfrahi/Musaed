@@ -83,6 +83,161 @@ async fn mock_embed_server(dimension: usize) -> (mockito::ServerGuard, mockito::
     (server, mock)
 }
 
+/// Embed mock that under-reports by one vector whenever a request carries
+/// more than one input (the dimension probe sends exactly one), simulating
+/// an Ollama (or proxy) response whose `embeddings` array is shorter than
+/// its `input` array.
+async fn mock_embed_server_under_reporting(
+    dimension: usize,
+) -> (mockito::ServerGuard, mockito::Mock) {
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", "/api/embed")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body_from_request(move |req| {
+            let parsed: serde_json::Value = req
+                .utf8_lossy_body()
+                .ok()
+                .and_then(|b| serde_json::from_str(&b).ok())
+                .unwrap_or_else(|| serde_json::json!({"input": []}));
+            let count = parsed["input"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(1)
+                .max(1);
+            let returned = if count > 1 { count - 1 } else { count };
+            let embeddings: Vec<Vec<f32>> = (0..returned)
+                .map(|i| {
+                    let mut v = vec![0.0f32; dimension];
+                    v[i % dimension] = 1.0;
+                    v
+                })
+                .collect();
+            serde_json::json!({"embeddings": embeddings})
+                .to_string()
+                .into_bytes()
+        })
+        .create_async()
+        .await;
+    (server, mock)
+}
+
+/// Embed mock that over-reports by one vector whenever a request carries
+/// more than one input (the dimension probe sends exactly one) — the
+/// opposite direction of [`mock_embed_server_under_reporting`], which a
+/// per-batch count check must reject just as firmly.
+async fn mock_embed_server_over_reporting(
+    dimension: usize,
+) -> (mockito::ServerGuard, mockito::Mock) {
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", "/api/embed")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body_from_request(move |req| {
+            let parsed: serde_json::Value = req
+                .utf8_lossy_body()
+                .ok()
+                .and_then(|b| serde_json::from_str(&b).ok())
+                .unwrap_or_else(|| serde_json::json!({"input": []}));
+            let count = parsed["input"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(1)
+                .max(1);
+            let returned = if count > 1 { count + 1 } else { count };
+            let embeddings: Vec<Vec<f32>> = (0..returned)
+                .map(|i| {
+                    let mut v = vec![0.0f32; dimension];
+                    v[i % dimension] = 1.0;
+                    v
+                })
+                .collect();
+            serde_json::json!({"embeddings": embeddings})
+                .to_string()
+                .into_bytes()
+        })
+        .create_async()
+        .await;
+    (server, mock)
+}
+
+/// Embed mock whose vector length depends on the batch size: single-input
+/// requests (the dimension probe) return `probe_dimension`, multi-input
+/// batches return `batch_dimension` — the shape a proxy switching models
+/// mid-run produces.
+async fn mock_embed_server_dimension_flip(
+    probe_dimension: usize,
+    batch_dimension: usize,
+) -> (mockito::ServerGuard, mockito::Mock) {
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", "/api/embed")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body_from_request(move |req| {
+            let parsed: serde_json::Value = req
+                .utf8_lossy_body()
+                .ok()
+                .and_then(|b| serde_json::from_str(&b).ok())
+                .unwrap_or_else(|| serde_json::json!({"input": []}));
+            let count = parsed["input"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(1)
+                .max(1);
+            let dim = if count > 1 {
+                batch_dimension
+            } else {
+                probe_dimension
+            };
+            let embeddings: Vec<Vec<f32>> = (0..count)
+                .map(|i| {
+                    let mut v = vec![0.0f32; dim];
+                    v[i % dim] = 1.0;
+                    v
+                })
+                .collect();
+            serde_json::json!({"embeddings": embeddings})
+                .to_string()
+                .into_bytes()
+        })
+        .create_async()
+        .await;
+    (server, mock)
+}
+
+/// Embed mock that returns the correct count of vectors but zero-length
+/// ones — a broken-server shape that passes count and uniformity checks
+/// and would corrupt the project's recorded dimension if persisted.
+async fn mock_embed_server_zero_dimension() -> (mockito::ServerGuard, mockito::Mock) {
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", "/api/embed")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body_from_request(move |req| {
+            let parsed: serde_json::Value = req
+                .utf8_lossy_body()
+                .ok()
+                .and_then(|b| serde_json::from_str(&b).ok())
+                .unwrap_or_else(|| serde_json::json!({"input": []}));
+            let count = parsed["input"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(1)
+                .max(1);
+            let embeddings: Vec<Vec<f32>> = (0..count).map(|_| Vec::new()).collect();
+            serde_json::json!({"embeddings": embeddings})
+                .to_string()
+                .into_bytes()
+        })
+        .create_async()
+        .await;
+    (server, mock)
+}
+
 /// Request-counting variant of [`mock_embed_server`]; every `/api/embed`
 /// call bumps the returned counter, letting tests assert exactly how many
 /// embedding round-trips a pipeline run performed.
@@ -482,6 +637,20 @@ async fn test_switch_embedding_model() {
         let s = store.write().await;
         s.update_embedding_model(&proj_id, "model-b").await.unwrap();
     }
+
+    // The wipe resets the recorded dimension to unknown (0): the old value
+    // belonged to model A's vector space, and the store treats the recorded
+    // dimension as authoritative for shape validation.
+    let dimension = store
+        .read()
+        .await
+        .get_embedding_dimension(&proj_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        dimension, 0,
+        "switching models must reset the recorded embedding dimension"
+    );
 
     let (server_b, _mock_b) = mock_embed_server(512).await;
     run_pipeline(
@@ -1026,5 +1195,465 @@ async fn test_file_chunk_lookup_round_trips_forward_slash_paths() {
     assert!(
         !chunks.is_empty(),
         "lookup by rebuilt path must return the file's chunks"
+    );
+}
+
+// ==================== 16. ATOMIC PER-FILE STORE ====================
+
+/// A storage failure while replacing a file's index must not leave the file
+/// row carrying the new content hash with stale or missing chunks: the whole
+/// per-file unit (hash write, old-chunk delete, new-chunk insert) rolls back,
+/// the failed run surfaces as an error, and the next run re-processes the
+/// file because its stored hash still differs from disk.
+#[tokio::test]
+async fn test_store_failure_keeps_old_hash_and_next_run_reprocesses_file() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "atomic", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (server, _mock) = mock_embed_server_counting(768, counter.clone()).await;
+    let url = mock_url(&server);
+    let cancel = Arc::new(CancellationToken::new());
+
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        cancel.clone(),
+    )
+    .await
+    .expect("initial index must succeed");
+
+    // Snapshot the tracked state of the file we will mutate.
+    let target = "doc_0000.txt";
+    let (old_hash, old_chunk_contents) = {
+        let s = store.read().await;
+        let file = s
+            .get_file_by_path(&proj_id, target)
+            .await
+            .unwrap()
+            .expect("file must be tracked after the first run");
+        let contents = s
+            .get_file_chunks(file.id.unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.content)
+            .collect::<Vec<_>>();
+        assert!(!contents.is_empty());
+        (file.file_hash, contents)
+    };
+
+    // Modify the file so the next diff marks it for re-indexing.
+    std::fs::write(
+        tmp.path().join(target),
+        "REPLACED body for the atomic-store test.\nSecond line of the new body.\n",
+    )
+    .unwrap();
+
+    // Block chunk deletions at the SQL level: the trigger aborts every
+    // DELETE on chunks, so the store phase fails for the modified file.
+    {
+        let s = store.write().await;
+        let conn = s.write_conn().await;
+        conn.execute_batch(
+            "CREATE TRIGGER block_chunk_deletes BEFORE DELETE ON chunks BEGIN
+                 SELECT RAISE(ABORT, 'chunk deletion blocked');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let failed = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        cancel.clone(),
+    )
+    .await;
+    assert!(failed.is_err(), "blocked chunk deletion must fail the run");
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the failed run must surface as a project error"
+    );
+
+    // The file kept its PREVIOUS index state: old hash and old chunks. A
+    // run that persisted the new hash before failing here would make every
+    // future non-forced run skip this file with stale chunks forever.
+    {
+        let s = store.read().await;
+        let file = s
+            .get_file_by_path(&proj_id, target)
+            .await
+            .unwrap()
+            .expect("file must remain tracked after the failed run");
+        assert_eq!(
+            file.file_hash, old_hash,
+            "the hash write must roll back with the failed delete"
+        );
+        let contents = s
+            .get_file_chunks(file.id.unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.content)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            contents, old_chunk_contents,
+            "old chunks must survive a failed replacement"
+        );
+    }
+    let embeds_after_failed_run = counter.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Remove the blocker: the retry re-processes the file (its stored hash
+    // still differs from disk) and lands the new content.
+    {
+        let s = store.write().await;
+        let conn = s.write_conn().await;
+        conn.execute_batch("DROP TRIGGER block_chunk_deletes;")
+            .unwrap();
+    }
+
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        cancel.clone(),
+    )
+    .await
+    .expect("retry run must succeed");
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+
+    {
+        let s = store.read().await;
+        let file = s
+            .get_file_by_path(&proj_id, target)
+            .await
+            .unwrap()
+            .expect("file must remain tracked after the retry");
+        assert_ne!(
+            file.file_hash, old_hash,
+            "the retry must store the new content hash"
+        );
+        let contents = s
+            .get_file_chunks(file.id.unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.content)
+            .collect::<Vec<_>>();
+        assert!(
+            contents.iter().any(|c| c.contains("REPLACED body")),
+            "the retry must store the new chunk content, got: {contents:?}"
+        );
+    }
+    let embeds_after_retry = counter.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        embeds_after_retry > embeds_after_failed_run,
+        "the retry must re-embed the failed file"
+    );
+}
+
+/// An embed response that returns fewer vectors than inputs must abort the
+/// run BEFORE any file state is written: committing a new content hash over
+/// chunks without vectors would leave them unsearchable while appearing
+/// up-to-date to the next pass. The failure is classified as a transient
+/// embedding failure so the indexing service's in-run retry re-embeds
+/// automatically instead of demanding a manual re-index.
+#[tokio::test]
+async fn test_under_reported_embed_batch_aborts_run_before_storing() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "short-embed", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 3, "doc");
+
+    let (server, _mock) = mock_embed_server_under_reporting(768).await;
+
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+
+    let err = result.expect_err("an under-reporting embedder must fail the run");
+    assert!(
+        err.is_transient(),
+        "a short embed pool is an embedder fault and must be retryable: {err}"
+    );
+    assert!(
+        matches!(err, RagError::EmbedFailed(_)),
+        "expected the embedding-failure classification, got: {err}"
+    );
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the failed run must surface as a project error"
+    );
+
+    // Nothing was stored: no file rows, no chunks, no partial commits.
+    let s = store.read().await;
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert!(
+        files.is_empty(),
+        "a misaligned embed pool must not commit any file: {files:?}"
+    );
+    let stats = s.get_project_stats(&proj_id).await.unwrap();
+    assert_eq!(stats.chunk_count, 0, "no chunks may be committed");
+}
+
+/// The over-reporting direction is rejected with the same guarantees: a
+/// batch returning more vectors than inputs fails the run as a transient
+/// embedding error before any file state is written.
+#[tokio::test]
+async fn test_over_reported_embed_batch_aborts_run_before_storing() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "long-embed", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 3, "doc");
+
+    let (server, _mock) = mock_embed_server_over_reporting(768).await;
+
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+
+    let err = result.expect_err("an over-reporting embedder must fail the run");
+    assert!(
+        err.is_transient(),
+        "a misaligned embed batch is an embedder fault and must be retryable: {err}"
+    );
+    assert!(
+        matches!(err, RagError::EmbedFailed(_)),
+        "expected the embedding-failure classification, got: {err}"
+    );
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the failed run must surface as a project error"
+    );
+
+    // Nothing was stored.
+    let s = store.read().await;
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert!(
+        files.is_empty(),
+        "a misaligned embed pool must not commit any file: {files:?}"
+    );
+    let stats = s.get_project_stats(&proj_id).await.unwrap();
+    assert_eq!(stats.chunk_count, 0, "no chunks may be committed");
+}
+
+/// A model whose vectors are wider than the vector column is incompatible
+/// and must be rejected immediately after dimension detection — before the
+/// corpus is embedded and before the incompatible dimension is persisted —
+/// with a permanent, actionable error.
+#[tokio::test]
+async fn test_oversized_embedding_model_fails_fast_before_embedding_corpus() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "wide", &path_str, "wide-model", &[]).await;
+    create_text_files(tmp.path(), 3, "doc");
+
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (server, _mock) = mock_embed_server_counting(2000, counter.clone()).await;
+
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "wide-model",
+        &mock_url(&server),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+
+    let err = result.expect_err("a model wider than the vector column must fail the run");
+    assert!(
+        !err.is_transient(),
+        "the model's output dimension cannot change on retry: {err}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("2000") && message.contains("1024"),
+        "the error must name the model's dimension and the supported limit: {message}"
+    );
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the failed run must surface as a project error"
+    );
+
+    // Fail-fast: only the dimension probe reached the server; the corpus
+    // was never embedded.
+    let probes = counter.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        probes, 1,
+        "the run must abort after detection, before embedding the corpus"
+    );
+
+    // The incompatible dimension was not persisted over the project's own.
+    let s = store.read().await;
+    let dimension = s.get_embedding_dimension(&proj_id).await.unwrap();
+    assert_ne!(
+        dimension, 2000,
+        "an incompatible dimension must not be recorded on the project"
+    );
+    assert!(
+        s.get_project_files(&proj_id).await.unwrap().is_empty(),
+        "nothing may be stored for an incompatible model"
+    );
+}
+
+/// A batch returning the right count but vectors of the wrong length — the
+/// signature of a proxy switching models mid-run — is an embedder fault: the
+/// run fails as a transient embedding error before any file state is written.
+#[tokio::test]
+async fn test_mid_run_dimension_flip_aborts_run_before_storing() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "flip", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 3, "doc");
+
+    let (server, _mock) = mock_embed_server_dimension_flip(768, 512).await;
+
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+
+    let err = result.expect_err("a mid-run dimension flip must fail the run");
+    assert!(
+        err.is_transient(),
+        "a dimension flip is an embedder fault and must be retryable: {err}"
+    );
+    assert!(
+        matches!(err, RagError::EmbedFailed(_)),
+        "expected the embedding-failure classification, got: {err}"
+    );
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the failed run must surface as a project error"
+    );
+
+    let s = store.read().await;
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert!(
+        files.is_empty(),
+        "a dimension-flipped pool must not commit any file: {files:?}"
+    );
+}
+
+/// A broken server answering with zero-length vectors must fail the run as
+/// a transient embedding error, and must NOT persist the zero dimension
+/// over the project's recorded one — a persisted 0 would disable the
+/// recorded-dimension checks on every later write and let a corpus of
+/// zero-padded vectors commit under new hashes.
+#[tokio::test]
+async fn test_zero_dimension_embeddings_fail_run_and_preserve_recorded_dimension() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "zerodim", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 3, "doc");
+
+    let (server, _mock) = mock_embed_server_zero_dimension().await;
+
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+
+    let err = result.expect_err("a zero-dimension embedder must fail the run");
+    assert!(
+        err.is_transient(),
+        "a zero-dimension response is a broken-server fault and must be retryable: {err}"
+    );
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the failed run must surface as a project error"
+    );
+
+    let s = store.read().await;
+    let dimension = s.get_embedding_dimension(&proj_id).await.unwrap();
+    assert_eq!(
+        dimension, 768,
+        "the project's recorded dimension must not be overwritten with 0"
+    );
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert!(
+        files.is_empty(),
+        "a zero-dimension pool must not commit any file: {files:?}"
+    );
+}
+
+/// Without a prior probe (no known dimension), a batch of zero-length
+/// vectors is still rejected: "uniformly zero" is not a valid vector space.
+#[tokio::test]
+async fn test_embedder_rejects_zero_length_batch_without_known_dimension() {
+    use musaed_lib::rag::embedder::OllamaEmbedder;
+
+    let (server, _mock) = mock_embed_server_zero_dimension().await;
+
+    let mut embedder = OllamaEmbedder::new(&mock_url(&server), "test-model");
+    let result = embedder
+        .embed_chunks(vec!["a".to_string(), "b".to_string()], None)
+        .await;
+
+    let err = result.expect_err("zero-length vectors must be rejected");
+    assert!(
+        err.is_transient(),
+        "a zero-dimension response is a broken-server fault and must be retryable: {err}"
     );
 }

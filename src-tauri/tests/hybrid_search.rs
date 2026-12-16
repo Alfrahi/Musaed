@@ -5,7 +5,9 @@
 
 use musaed_lib::rag::store::connection::DEFAULT_EMBEDDING_DIMENSION;
 use musaed_lib::rag::store::RagStore;
-use musaed_lib::rag::types::{ChunkRow, FileRecord, ProjectStatus, RagProject};
+use musaed_lib::rag::types::{
+    ChunkRow, ChunkType, FileRecord, ProjectStatus, RagProject, RawChunk,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -773,6 +775,610 @@ async fn test_insert_chunks_with_embeddings_batch() {
         .unwrap();
     assert!(!results.is_empty());
     assert_eq!(results[0].content, "fn part_0() {}");
+}
+
+// ---------------------------------------------------------------------------
+// Atomic per-file replacement: the file-row upsert (which writes the new
+// content hash), the stale-chunk delete, and the new-chunk insert commit
+// together or not at all.
+// ---------------------------------------------------------------------------
+
+/// Replacing a file's index swaps the whole unit: the row carries the new
+/// hash, the old chunks/embeddings/statistics are gone, and only the new
+/// version is stored and searchable.
+#[tokio::test]
+async fn test_replace_file_index_swaps_file_state_atomically() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("swap", "Swap", "/tmp/swap"))
+        .await
+        .unwrap();
+
+    // Previous index state: two chunks with distinct embeddings.
+    let file = FileRecord {
+        id: None,
+        project_id: "swap".to_string(),
+        relative_path: "src/lib.rs".to_string(),
+        file_hash: "old-hash".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 2,
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let old_chunks: Vec<ChunkRow> = (0..2)
+        .map(|i| ChunkRow {
+            id: None,
+            project_id: "swap".to_string(),
+            file_id,
+            chunk_index: i,
+            content: format!("old content {i} with token oldtoken{i}"),
+            chunk_type: "text".to_string(),
+            language: None,
+            start_line: 1,
+            end_line: 1,
+            metadata: serde_json::json!({}),
+        })
+        .collect();
+    let old_embeddings: Vec<Vec<f32>> = (0..2)
+        .map(|i| {
+            let mut v = vec![0.0f32; 768];
+            v[i] = 1.0;
+            v
+        })
+        .collect();
+    store
+        .insert_chunks_with_embeddings(&old_chunks, &old_embeddings)
+        .await
+        .unwrap();
+
+    // New version of the file: new hash, a single new chunk. The caller's
+    // chunk_count is deliberately wrong — the store must derive the stored
+    // count from the rows it actually commits.
+    let new_file = FileRecord {
+        file_hash: "new-hash".to_string(),
+        file_size: 20,
+        chunk_count: 99,
+        ..file.clone()
+    };
+    let new_chunk = RawChunk {
+        content: "new content with token newtoken".to_string(),
+        chunk_type: ChunkType::Text,
+        language: None,
+        start_line: 1,
+        end_line: 3,
+        metadata: serde_json::json!({}),
+    };
+    let mut new_embedding = vec![0.0f32; 768];
+    new_embedding[5] = 1.0;
+    store
+        .replace_file_index(&new_file, &[new_chunk], &[new_embedding], &|| Ok(()))
+        .await
+        .unwrap();
+
+    // The file row carries the new hash and the new chunk count.
+    let stored = store
+        .get_file_by_path("swap", "src/lib.rs")
+        .await
+        .unwrap()
+        .expect("replaced file must remain tracked");
+    assert_eq!(stored.file_hash, "new-hash");
+    assert_eq!(stored.chunk_count, 1);
+
+    // Exactly the new chunk remains, under the same file id.
+    let chunks = store.get_file_chunks(file_id).await.unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].content, "new content with token newtoken");
+
+    // Old embeddings were removed with their chunks; the new one is the
+    // only vector left for the project.
+    let mut query = vec![0.0f32; 768];
+    query[5] = 1.0;
+    let results = store.search_similar("swap", &query, 10, 0.0).await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].content, "new content with token newtoken");
+
+    // Corpus statistics describe exactly the surviving chunk: the deleted
+    // chunks' terms must not linger.
+    let stats = store.load_corpus_stats("swap").await.unwrap();
+    assert_eq!(stats.doc_count, 1);
+    assert_eq!(stats.doc_freq.get("newtoken"), Some(&1));
+    assert_eq!(stats.doc_freq.get("oldtoken0"), None);
+    assert_eq!(stats.doc_freq.get("oldtoken1"), None);
+}
+
+/// A chunk/embedding count mismatch is rejected before any statement runs:
+/// committing a new content hash over chunks whose vectors are missing would
+/// leave them unsearchable while the file appears up-to-date to the next
+/// indexing pass.
+#[tokio::test]
+async fn test_replace_file_index_rejects_embedding_count_mismatch() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("mismatch", "Mismatch", "/tmp/mismatch"))
+        .await
+        .unwrap();
+
+    // Previous index state: one chunk with one embedding.
+    let file = FileRecord {
+        id: None,
+        project_id: "mismatch".to_string(),
+        relative_path: "src/lib.rs".to_string(),
+        file_hash: "old-hash".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 1,
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let old_chunk = ChunkRow {
+        id: None,
+        project_id: "mismatch".to_string(),
+        file_id,
+        chunk_index: 0,
+        content: "old chunk oldtoken".to_string(),
+        chunk_type: "text".to_string(),
+        language: None,
+        start_line: 1,
+        end_line: 1,
+        metadata: serde_json::json!({}),
+    };
+    let mut old_embedding = vec![0.0f32; 768];
+    old_embedding[1] = 1.0;
+    store
+        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding])
+        .await
+        .unwrap();
+
+    // Two chunks but only one vector: a shape that would strand a chunk
+    // without a vector row under the new hash.
+    let new_file = FileRecord {
+        file_hash: "new-hash".to_string(),
+        file_size: 20,
+        chunk_count: 2,
+        ..file.clone()
+    };
+    let new_chunks = vec![
+        RawChunk {
+            content: "new chunk one".to_string(),
+            chunk_type: ChunkType::Text,
+            language: None,
+            start_line: 1,
+            end_line: 2,
+            metadata: serde_json::json!({}),
+        },
+        RawChunk {
+            content: "new chunk two".to_string(),
+            chunk_type: ChunkType::Text,
+            language: None,
+            start_line: 2,
+            end_line: 3,
+            metadata: serde_json::json!({}),
+        },
+    ];
+    let mut short_embedding = vec![0.0f32; 768];
+    short_embedding[2] = 1.0;
+    let result = store
+        .replace_file_index(&new_file, &new_chunks, &[short_embedding], &|| Ok(()))
+        .await;
+    let err = result.expect_err("count mismatch must be rejected");
+    assert!(
+        err.to_string().contains("embedding"),
+        "error must name the mismatch: {err}"
+    );
+
+    // The previous state is fully intact — the guard fired before any
+    // statement, and nothing about the file changed.
+    let stored = store
+        .get_file_by_path("mismatch", "src/lib.rs")
+        .await
+        .unwrap()
+        .expect("file row must survive the rejected replacement");
+    assert_eq!(stored.file_hash, "old-hash");
+    let chunks = store.get_file_chunks(file_id).await.unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].content, "old chunk oldtoken");
+}
+
+/// Vector-length validation: a replaced file's embeddings must be uniform,
+/// must fit the vector column, and must match the project's recorded
+/// embedding dimension. The insert path would otherwise zero-pad or
+/// truncate a mismatched vector, silently distorting search while the file
+/// appears fully indexed at its new hash.
+#[tokio::test]
+async fn test_replace_file_index_rejects_mismatched_embedding_dimensions() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("dims", "Dims", "/tmp/dims"))
+        .await
+        .unwrap();
+    store.set_embedding_dimension("dims", 768).await.unwrap();
+
+    // Previous index state: one chunk with a 768-dimensional embedding.
+    let file = FileRecord {
+        id: None,
+        project_id: "dims".to_string(),
+        relative_path: "src/lib.rs".to_string(),
+        file_hash: "old-hash".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 1,
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let old_chunk = ChunkRow {
+        id: None,
+        project_id: "dims".to_string(),
+        file_id,
+        chunk_index: 0,
+        content: "old chunk".to_string(),
+        chunk_type: "text".to_string(),
+        language: None,
+        start_line: 1,
+        end_line: 1,
+        metadata: serde_json::json!({}),
+    };
+    let mut old_embedding = vec![0.0f32; 768];
+    old_embedding[1] = 1.0;
+    store
+        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding])
+        .await
+        .unwrap();
+
+    let new_file = FileRecord {
+        file_hash: "new-hash".to_string(),
+        file_size: 20,
+        chunk_count: 2,
+        ..file.clone()
+    };
+    let new_chunk = || RawChunk {
+        content: "new chunk".to_string(),
+        chunk_type: ChunkType::Text,
+        language: None,
+        start_line: 1,
+        end_line: 2,
+        metadata: serde_json::json!({}),
+    };
+
+    // Inconsistent slice: vectors of different lengths within one unit
+    // would be padded/truncated to different degrees.
+    let mixed = vec![
+        {
+            let mut v = vec![0.0f32; 768];
+            v[0] = 1.0;
+            v
+        },
+        {
+            let mut v = vec![0.0f32; 512];
+            v[1] = 1.0;
+            v
+        },
+    ];
+    let result = store
+        .replace_file_index(&new_file, &[new_chunk(), new_chunk()], &mixed, &|| Ok(()))
+        .await;
+    assert!(
+        result.is_err(),
+        "an embedding slice mixing vector lengths must be rejected"
+    );
+
+    // Uniform length, but not the project's recorded dimension: a proxy
+    // mixing models mid-run produces exactly this shape.
+    let mut short = vec![0.0f32; 512];
+    short[2] = 1.0;
+    let result = store
+        .replace_file_index(&new_file, &[new_chunk()], &[short], &|| Ok(()))
+        .await;
+    assert!(
+        result.is_err(),
+        "vectors must match the project's recorded embedding dimension"
+    );
+
+    // Exceeding the vector column width would be silently truncated.
+    let mut oversized = vec![0.0f32; 768];
+    oversized[3] = 1.0;
+    oversized.resize(2000, 0.0);
+    let result = store
+        .replace_file_index(&new_file, &[new_chunk()], &[oversized], &|| Ok(()))
+        .await;
+    assert!(
+        result.is_err(),
+        "vectors longer than the vector column must be rejected, not truncated"
+    );
+
+    // Every rejection fired before any write: the previous state is intact.
+    let stored = store
+        .get_file_by_path("dims", "src/lib.rs")
+        .await
+        .unwrap()
+        .expect("file row must survive the rejected replacements");
+    assert_eq!(stored.file_hash, "old-hash");
+    let chunks = store.get_file_chunks(file_id).await.unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].content, "old chunk");
+}
+
+/// The standalone per-file insert path enforces the same embedding shape
+/// contract as the atomic replacement: count mismatch, wrong vector length
+/// against the project's recorded dimension, and over-wide vectors are all
+/// rejected before any row is written.
+#[tokio::test]
+async fn test_insert_chunks_with_embeddings_enforces_shape() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("shape", "Shape", "/tmp/shape"))
+        .await
+        .unwrap();
+    store.set_embedding_dimension("shape", 768).await.unwrap();
+
+    let file = FileRecord {
+        id: None,
+        project_id: "shape".to_string(),
+        relative_path: "src/lib.rs".to_string(),
+        file_hash: "h".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 1,
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let chunk = |index: usize| ChunkRow {
+        id: None,
+        project_id: "shape".to_string(),
+        file_id,
+        chunk_index: index,
+        content: format!("chunk {index}"),
+        chunk_type: "text".to_string(),
+        language: None,
+        start_line: 1,
+        end_line: 1,
+        metadata: serde_json::json!({}),
+    };
+
+    // Fewer vectors than chunks.
+    let result = store.insert_chunks_with_embeddings(&[chunk(0)], &[]).await;
+    assert!(
+        result.is_err(),
+        "missing vectors must be rejected, not skipped"
+    );
+
+    // More vectors than chunks.
+    let two = vec![vec![0.0f32; 768], vec![0.0f32; 768]];
+    let result = store.insert_chunks_with_embeddings(&[chunk(0)], &two).await;
+    assert!(result.is_err(), "extra vectors must be rejected");
+
+    // Right count, wrong length for the project's recorded dimension.
+    let mut short = vec![0.0f32; 512];
+    short[1] = 1.0;
+    let result = store
+        .insert_chunks_with_embeddings(&[chunk(0)], &[short])
+        .await;
+    assert!(result.is_err(), "dimension drift must be rejected");
+
+    // Longer than the vector column width would be silently truncated.
+    let oversized = vec![0.0f32; 2000];
+    let result = store
+        .insert_chunks_with_embeddings(&[chunk(0)], &[oversized])
+        .await;
+    assert!(
+        result.is_err(),
+        "over-wide vectors must be rejected, not truncated"
+    );
+
+    // Every rejection fired before any write: the file has no chunks.
+    let chunks = store.get_file_chunks(file_id).await.unwrap();
+    assert!(chunks.is_empty(), "rejected shapes must not commit rows");
+}
+
+/// Cancellation is honoured mid-insert (every 100 chunks) and rolls the
+/// whole per-file unit back: no partial chunk state may survive an aborted
+/// replacement, and the file keeps its previous hash.
+#[tokio::test]
+async fn test_replace_file_index_cancellation_mid_insert_leaves_previous_state() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("cancel", "Cancel", "/tmp/cancel"))
+        .await
+        .unwrap();
+
+    // Previous index state: one chunk with one embedding.
+    let file = FileRecord {
+        id: None,
+        project_id: "cancel".to_string(),
+        relative_path: "src/lib.rs".to_string(),
+        file_hash: "old-hash".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 1,
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let old_chunk = ChunkRow {
+        id: None,
+        project_id: "cancel".to_string(),
+        file_id,
+        chunk_index: 0,
+        content: "old chunk".to_string(),
+        chunk_type: "text".to_string(),
+        language: None,
+        start_line: 1,
+        end_line: 1,
+        metadata: serde_json::json!({}),
+    };
+    let mut old_embedding = vec![0.0f32; 768];
+    old_embedding[1] = 1.0;
+    store
+        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding])
+        .await
+        .unwrap();
+
+    // 150 replacement chunks: the callback fails on its second poll (chunk
+    // 100), after the upsert/delete and the first hundred inserts are
+    // already buffered inside the transaction.
+    let new_file = FileRecord {
+        file_hash: "new-hash".to_string(),
+        file_size: 20,
+        chunk_count: 150,
+        ..file.clone()
+    };
+    let new_chunks: Vec<RawChunk> = (0..150)
+        .map(|i| RawChunk {
+            content: format!("new chunk {i} newtoken"),
+            chunk_type: ChunkType::Text,
+            language: None,
+            start_line: i + 1,
+            end_line: i + 1,
+            metadata: serde_json::json!({}),
+        })
+        .collect();
+    let new_embeddings: Vec<Vec<f32>> = (0..150).map(|_| vec![0.0f32; 768]).collect();
+
+    let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let polls_for_callback = std::sync::Arc::clone(&polls);
+    let check = move || {
+        if polls_for_callback.fetch_add(1, Ordering::SeqCst) >= 1 {
+            Err(musaed_lib::rag::error::RagError::Cancelled(
+                "aborted mid-insert".to_string(),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let result = store
+        .replace_file_index(&new_file, &new_chunks, &new_embeddings, &check)
+        .await;
+    assert!(
+        matches!(result, Err(musaed_lib::rag::error::RagError::Cancelled(_))),
+        "mid-insert cancellation must surface as cancelled, got: {result:?}"
+    );
+
+    // The rollback removed the buffered inserts AND the upsert/delete: the
+    // file keeps its previous hash and chunk.
+    let stored = store
+        .get_file_by_path("cancel", "src/lib.rs")
+        .await
+        .unwrap()
+        .expect("file row must survive the aborted replacement");
+    assert_eq!(stored.file_hash, "old-hash");
+    let chunks = store.get_file_chunks(file_id).await.unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].content, "old chunk");
+}
+
+/// A failure while deleting the previous chunks must abort the ENTIRE
+/// per-file replacement — including the file-row hash write — so the file
+/// keeps its previous index state and the next indexing pass re-processes it.
+#[tokio::test]
+async fn test_replace_file_index_delete_failure_keeps_previous_state() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("rb", "Rollback", "/tmp/rb"))
+        .await
+        .unwrap();
+
+    // Previous index state: one chunk with one embedding.
+    let file = FileRecord {
+        id: None,
+        project_id: "rb".to_string(),
+        relative_path: "src/lib.rs".to_string(),
+        file_hash: "old-hash".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 1,
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let old_chunk = ChunkRow {
+        id: None,
+        project_id: "rb".to_string(),
+        file_id,
+        chunk_index: 0,
+        content: "old chunk oldtoken".to_string(),
+        chunk_type: "text".to_string(),
+        language: None,
+        start_line: 1,
+        end_line: 1,
+        metadata: serde_json::json!({}),
+    };
+    let mut old_embedding = vec![0.0f32; 768];
+    old_embedding[1] = 1.0;
+    store
+        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding])
+        .await
+        .unwrap();
+
+    // Block chunk deletions at the SQL level: the trigger aborts every
+    // DELETE on chunks, simulating a storage failure mid-replacement.
+    {
+        let conn = store.write_conn().await;
+        conn.execute_batch(
+            "CREATE TRIGGER block_chunk_deletes BEFORE DELETE ON chunks BEGIN
+                 SELECT RAISE(ABORT, 'chunk deletion blocked');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let new_file = FileRecord {
+        file_hash: "new-hash".to_string(),
+        file_size: 20,
+        chunk_count: 1,
+        ..file.clone()
+    };
+    let new_chunk = || RawChunk {
+        content: "new chunk newtoken".to_string(),
+        chunk_type: ChunkType::Text,
+        language: None,
+        start_line: 1,
+        end_line: 2,
+        metadata: serde_json::json!({}),
+    };
+    let mut new_embedding = vec![0.0f32; 768];
+    new_embedding[2] = 1.0;
+    let result = store
+        .replace_file_index(&new_file, &[new_chunk()], &[new_embedding.clone()], &|| {
+            Ok(())
+        })
+        .await;
+    assert!(
+        result.is_err(),
+        "blocked chunk deletion must fail the whole per-file replacement"
+    );
+
+    // Nothing changed: the hash write rolled back together with the failed
+    // delete, and the previous chunks/embeddings survive.
+    let stored = store
+        .get_file_by_path("rb", "src/lib.rs")
+        .await
+        .unwrap()
+        .expect("file row must survive the failed replacement");
+    assert_eq!(stored.file_hash, "old-hash", "hash write must roll back");
+    let chunks = store.get_file_chunks(file_id).await.unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].content, "old chunk oldtoken");
+    let mut old_query = vec![0.0f32; 768];
+    old_query[1] = 1.0;
+    let results = store
+        .search_similar("rb", &old_query, 10, 0.0)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].content, "old chunk oldtoken");
+
+    // Remove the blocker: the retry now succeeds and swaps the state, which
+    // is what makes the next indexing pass able to repair the file.
+    {
+        let conn = store.write_conn().await;
+        conn.execute_batch("DROP TRIGGER block_chunk_deletes;")
+            .unwrap();
+    }
+    store
+        .replace_file_index(&new_file, &[new_chunk()], &[new_embedding], &|| Ok(()))
+        .await
+        .unwrap();
+    let stored = store
+        .get_file_by_path("rb", "src/lib.rs")
+        .await
+        .unwrap()
+        .expect("replaced file must remain tracked");
+    assert_eq!(stored.file_hash, "new-hash");
+    let chunks = store.get_file_chunks(file_id).await.unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].content, "new chunk newtoken");
 }
 
 // ---------------------------------------------------------------------------
