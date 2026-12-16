@@ -15,13 +15,18 @@ import {
   calculateTokenBudget,
 } from '@/lib/token-budget';
 import toast from 'react-hot-toast';
-import { useMessageStore, type MessageState } from '@/store/message-store';
+import { useMessageStore } from '@/store/message-store';
 import { useSettingsStore } from '@/store/settings-store';
 import { useModelStore } from '@/store/model-store';
 import { useConversationStore } from '@/store/conversation-store';
 import { selectResolvedParams } from '@/store/model-params-store';
 import { stopStream } from '@/store/coordination';
-import { isConversationStreaming, notifyAlreadyStreaming } from './streaming-guard';
+import { translate } from '@/lib/i18n';
+import {
+  isConversationStreaming,
+  isStreamRegistered,
+  notifyAlreadyStreaming,
+} from './streaming-guard';
 
 import { persistUserMessage } from '@/lib/message-persistence';
 import type { FileAttachment } from '@/features/conversation/hooks/useAttachmentUtils';
@@ -130,12 +135,29 @@ function createChatMessages(
   return [userMsg, assistantMsg];
 }
 
-/** Persist a message to the Rust backend. Errors are logged but non-fatal. */
+/** Persist a message to the Rust backend. The retrying wrapper resolves
+ *  retryable failures into its result; when the write is ultimately lost,
+ *  surface the same translated toast the stream-coordination persistence
+ *  path uses and log with the same fields. Never throws into the send
+ *  pipeline — a persistence problem must not abort the turn. */
 async function persistMessage(conversationId: string, message: Message) {
   try {
-    await persistUserMessage(conversationId, message);
+    const result = await persistUserMessage(conversationId, message);
+    if (!result.success) {
+      const lang = useSettingsStore.getState().globalSettings.language;
+      toast.error(translate('error.messageSaveFailed', lang));
+      logger.error('Message persistence failed after retries', {
+        conversationId,
+        messageId: message.id,
+        role: message.role,
+        retries: result.retries,
+        error: result.error,
+      });
+    }
   } catch (err) {
-    logger.error('Failed to persist assistant message', {
+    // A rejection here means an unexpected crash (e.g. a transport bug),
+    // not a classified persistence failure — log and keep the turn alive.
+    logger.error('Failed to persist message', {
       error: err instanceof Error ? err.message : String(err),
     });
   }
@@ -175,9 +197,15 @@ function buildChatPayload(
 }
 
 /**
- * Send pipeline for the chat feature. Owns the full send lifecycle:
- * validation → message creation → RAG context → persist → chatApi.chat →
- * persist assistant message → error handling.
+ * Send pipeline for the chat feature. Owns the send lifecycle:
+ * validation → stream registration → RAG context assembly (cancel-safe) →
+ * message creation → user-message persistence → chatApi.chat →
+ * error handling.
+ *
+ * Assistant replies are NOT persisted here: the stream coordination layer
+ * (`store/coordination.ts`) persists the assistant message for every
+ * terminal stream state (complete, abort, error), so this pipeline never
+ * writes assistant content to the backend.
  *
  * This service is framework-agnostic — it holds no React references and
  * reads all store state via `.getState()` at call time, so it always sees
@@ -186,6 +214,47 @@ function buildChatPayload(
  */
 export class ChatSendService {
   constructor(private readonly deps: ChatSendServiceDeps) {}
+
+  /**
+   * Read the conversation's messages from the message store at the point
+   * of use. Message-store actions replace the state object, so a snapshot
+   * captured before a mutation (adding the turn's messages, applying an
+   * edit, deleting a reply) must never be reused for reads that are
+   * supposed to observe that mutation.
+   */
+  private currentMessages(conversationId: string): Message[] {
+    return useMessageStore.getState().messages[conversationId] ?? [];
+  }
+
+  /**
+   * Whether this send attempt was cancelled while an await was in flight:
+   * the stream registration for its request id is gone because a stop path
+   * tore the stream down (flush, terminal marker, registration removal are
+   * all handled there). The attempt must proceed no further — continuing
+   * would add messages nobody asked for or issue a chat request whose
+   * tokens the request-id gate would silently drop.
+   */
+  private sendCancelled(conversationId: string, requestId: string): boolean {
+    return !isStreamRegistered(conversationId, requestId);
+  }
+
+  /**
+   * Cancel handling for the window after the chat request has been issued.
+   * Local teardown and user feedback are owned by the stop path (see the
+   * invariant on {@link isStreamRegistered}); this only covers the backend
+   * side: the stop path's abort call can race ahead of the backend's
+   * request registration (the request may still be waiting for a
+   * concurrency slot), so the abort is re-issued here — aborting an unknown
+   * or already finished request is a safe backend no-op.
+   */
+  private cancelIssuedChatRequest(requestId: string): void {
+    chatApi.abort(requestId).catch((err: unknown) => {
+      logger.warn('Failed to abort the backend request after cancellation', {
+        requestId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
 
   /**
    * Reject an attempt to start a second generation in a conversation that
@@ -209,20 +278,23 @@ export class ChatSendService {
 
   /**
    * Delete the assistant reply that followed the edited message, from the
-   * message store and the backend. Backend errors are logged but non-fatal:
-   * the reply is immediately replaced by the fresh streaming placeholder.
+   * message store and the backend. Reads the message store's CURRENT state
+   * — the caller has already applied the edit by the time this runs, so a
+   * pre-edit snapshot could target the wrong message. Backend errors are
+   * logged but non-fatal: the reply is immediately replaced by the fresh
+   * streaming placeholder. Known residual risk of the fire-and-forget
+   * delete: if the backend write fails, the reply reappears from the
+   * backend the next time the conversation is hydrated, diverging from the
+   * UI — reconciling that failure would need retry/restore semantics that
+   * live with the persistence layer, not in the send pipeline.
    */
-  private deleteFollowingAssistantMessage(
-    conversationId: string,
-    editedMessageId: string,
-    messageStore: MessageState
-  ) {
-    const msgs = messageStore.messages[conversationId] ?? [];
+  private deleteFollowingAssistantMessage(conversationId: string, editedMessageId: string) {
+    const msgs = this.currentMessages(conversationId);
     const editedIdx = msgs.findIndex((m) => m.id === editedMessageId);
     if (editedIdx === -1) return;
     const nextAssistant = msgs.slice(editedIdx + 1).find((m) => m.role === 'assistant');
     if (!nextAssistant) return;
-    messageStore.removeMessage(conversationId, nextAssistant.id);
+    useMessageStore.getState().removeMessage(conversationId, nextAssistant.id);
     conversationApi.deleteMessage(conversationId, nextAssistant.id).catch((err) => {
       logger.error('Failed to delete old assistant message from backend', {
         error: err instanceof Error ? err.message : String(err),
@@ -239,7 +311,9 @@ export class ChatSendService {
    * already streaming), assembles RAG context, creates user + assistant
    * message objects, persists the user message, then calls `chatApi.chat`
    * to start the stream. On pre-stream failure, cleans up the orphaned
-   * stream entry via `stopStream('batch-end')`.
+   * stream entry via `stopStream('batch-end')`. The pipeline is cancel-safe
+   * at every await: a stop while an await was in flight removes the stream
+   * registration, which the pipeline re-checks and treats as cancellation.
    *
    * Resolves to true when the send attempt started (messages were created
    * and the chat call was initiated) and false otherwise, so callers can
@@ -249,7 +323,6 @@ export class ChatSendService {
     const { t, assembleChatRag, handleStreamError, initiateStreaming } = this.deps;
     const { input, images = [], files = [] } = params;
 
-    const messageStore = useMessageStore.getState();
     const conversationState = useConversationStore.getState();
     const settingsState = useSettingsStore.getState();
     const modelState = useModelStore.getState();
@@ -295,7 +368,7 @@ export class ChatSendService {
       const systemPromptChars = systemPrompt ? systemPrompt.length : 0;
       const currentPromptChars = fullPrompt.length;
 
-      const convMessages = messageStore.messages[currentConversationId] || [];
+      const convMessages = this.currentMessages(currentConversationId);
       const historyTokens = estimateHistoryTokens(convMessages, requestId);
       const ragMaxChars = computeRagCharBudget(
         resolved.numCtx,
@@ -309,6 +382,13 @@ export class ChatSendService {
         ragMaxChars
       );
 
+      // A stop while RAG context was being assembled removed the stream
+      // registration and performed the full teardown. No turn has been
+      // created yet, so there is nothing to clean up: proceed no further,
+      // and report the attempt as not started so the caller keeps the
+      // typed input for a retry.
+      if (this.sendCancelled(currentConversationId, requestId)) return false;
+
       const [userMsg, assistantMsg] = createChatMessages(
         trimmedInput,
         images,
@@ -317,7 +397,7 @@ export class ChatSendService {
         ragSources
       );
 
-      messageStore.addMessages(currentConversationId, [userMsg, assistantMsg]);
+      useMessageStore.getState().addMessages(currentConversationId, [userMsg, assistantMsg]);
       persistMessage(currentConversationId, userMsg);
 
       await this.executeChatSendAttempt({
@@ -326,7 +406,6 @@ export class ChatSendService {
         ollamaUrl,
         fullPrompt,
         selectedModel,
-        messages: messageStore.messages,
         systemPrompt: settingsState.globalSettings.systemPrompt,
         assembledContext,
         ragTokenCount,
@@ -358,7 +437,6 @@ export class ChatSendService {
     const { t, assembleChatRag, handleStreamError, initiateStreaming } = this.deps;
     const { editedMessageId, newContent, images = [] } = params;
 
-    const messageStore = useMessageStore.getState();
     const conversationState = useConversationStore.getState();
     const settingsState = useSettingsStore.getState();
     const modelState = useModelStore.getState();
@@ -375,7 +453,7 @@ export class ChatSendService {
     // Locate the edited message BEFORE registering the stream: an invalid
     // edit id must bail out here, never leave an orphaned registration
     // behind that the re-entry guard would then hold in place.
-    const editedMsg = (messageStore.messages[currentConversationId] ?? []).find(
+    const editedMsg = this.currentMessages(currentConversationId).find(
       (m) => m.id === editedMessageId
     );
     if (!editedMsg || editedMsg.role !== 'user') return;
@@ -397,7 +475,7 @@ export class ChatSendService {
       const systemPromptChars = systemPrompt ? systemPrompt.length : 0;
       const currentPromptChars = fullPrompt.length;
 
-      const convMessages = messageStore.messages[currentConversationId] || [];
+      const convMessages = this.currentMessages(currentConversationId);
       const historyTokens = estimateHistoryTokens(convMessages, requestId);
       const ragMaxChars = computeRagCharBudget(
         resolved.numCtx,
@@ -411,29 +489,37 @@ export class ChatSendService {
         ragMaxChars
       );
 
+      // A stop while RAG context was being assembled removed the stream
+      // registration and performed the full teardown. The edit has not been
+      // applied yet, so there is nothing to clean up: apply no mutation and
+      // issue no chat request.
+      if (this.sendCancelled(currentConversationId, requestId)) return;
+
       // The edit target may have been deleted while RAG context was being
       // assembled. Bail out and tear down the registration rather than
       // updating or re-persisting a message that no longer exists.
-      if (
-        !useMessageStore
-          .getState()
-          .messages[currentConversationId]?.some((m) => m.id === editedMessageId)
-      ) {
+      if (!this.currentMessages(currentConversationId).some((m) => m.id === editedMessageId)) {
         stopStream(currentConversationId, 'batch-end', requestId);
         return;
       }
 
-      messageStore.updateMessage(currentConversationId, editedMessageId, {
+      // Re-tag the edited message with the new turn's request id: it IS the
+      // current turn now, so the history builder excludes it and the edited
+      // text reaches the model exactly once (as the final prompt), instead
+      // of once as history and once as the prompt.
+      useMessageStore.getState().updateMessage(currentConversationId, editedMessageId, {
         content: trimmedInput,
         images: images.length > 0 ? images : undefined,
+        requestId,
       });
       persistMessage(currentConversationId, {
         ...editedMsg,
         content: trimmedInput,
         images: images.length > 0 ? images : undefined,
+        requestId,
       });
 
-      this.deleteFollowingAssistantMessage(currentConversationId, editedMessageId, messageStore);
+      this.deleteFollowingAssistantMessage(currentConversationId, editedMessageId);
 
       const assistantMsg: Message = {
         id: crypto.randomUUID(),
@@ -444,7 +530,7 @@ export class ChatSendService {
         requestId,
         ragSources,
       };
-      messageStore.addMessage(currentConversationId, assistantMsg);
+      useMessageStore.getState().addMessage(currentConversationId, assistantMsg);
 
       await this.executeChatSendAttempt({
         conversationId: currentConversationId,
@@ -452,7 +538,6 @@ export class ChatSendService {
         ollamaUrl,
         fullPrompt,
         selectedModel,
-        messages: messageStore.messages,
         systemPrompt: settingsState.globalSettings.systemPrompt,
         assembledContext,
         ragTokenCount,
@@ -469,14 +554,26 @@ export class ChatSendService {
     }
   }
 
-  /** Execute the chat API call and persist the assistant message on success. */
+  /**
+   * Execute the chat API call for a send attempt whose messages are
+   * already in the store.
+   *
+   * History is built from the message store's CURRENT state: the caller
+   * mutates the store (adding the turn, applying an edit, deleting a
+   * reply) between assembling context and calling the API, so a snapshot
+   * taken earlier would send the model stale turns.
+   *
+   * When the stream was stopped while the call was in flight — whether the
+   * call resolves or rejects — the attempt cancels silently: the stop path
+   * already performed the teardown and owns the user feedback, and the
+   * backend request is aborted (see {@link cancelIssuedChatRequest}).
+   */
   private async executeChatSendAttempt(params: {
     conversationId: string;
     requestId: string;
     ollamaUrl: string;
     fullPrompt: string;
     selectedModel: string;
-    messages: Record<string, Message[]>;
     systemPrompt: string;
     assembledContext?: string;
     ragTokenCount?: number;
@@ -489,7 +586,6 @@ export class ChatSendService {
       ollamaUrl,
       fullPrompt,
       selectedModel,
-      messages,
       systemPrompt,
       assembledContext,
       ragTokenCount,
@@ -515,7 +611,7 @@ export class ChatSendService {
         requestedOutputTokens: resolved.numPredict,
       });
 
-      const convMessages = messages[conversationId] || [];
+      const convMessages = this.currentMessages(conversationId);
       const history = buildHistorySlice(convMessages, requestId, budget.inputBudgetTokens);
 
       // Assemble the full messages array:
@@ -539,20 +635,30 @@ export class ChatSendService {
         this.deps.paramsStop
       );
       const success = await chatApi.chat(payload);
+
+      // The stream may have been stopped while the chat request was in
+      // flight (e.g. during the backend's queueing/connection window).
+      // Stay silent: the stop path owns the user feedback.
+      if (this.sendCancelled(conversationId, requestId)) {
+        this.cancelIssuedChatRequest(requestId);
+        return;
+      }
+
       // `null` means the transport blocked the call locally (URL security
       // check or payload validation) and already showed the specific reason
       // in a toast. Backend-reported errors reach us as thrown IpcError via
       // `throwOnError`, carrying Ollama's real message instead of this
       // generic one.
       if (success !== true) throw new Error(t('error.genericError'));
-
-      const assistantMsg = convMessages.find(
-        (msg) => msg.role === 'assistant' && msg.requestId === requestId
-      );
-      if (assistantMsg) {
-        await persistMessage(conversationId, assistantMsg);
-      }
     } catch (err) {
+      // A stop while the call was in flight can also surface as a
+      // rejection (backend cancellation report, IPC timeout). The stop
+      // path owns the user feedback in that case — stay silent instead of
+      // delegating to the stream-error handler.
+      if (this.sendCancelled(conversationId, requestId)) {
+        this.cancelIssuedChatRequest(requestId);
+        return;
+      }
       params.handleStreamError(
         err,
         conversationId,

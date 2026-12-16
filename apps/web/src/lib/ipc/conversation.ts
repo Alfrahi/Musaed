@@ -15,8 +15,13 @@ export const conversationApi = {
   getConversation: (id: string) => callInternal('cmd_conversation_get', { id }),
   createConversation: (conversation: Conversation) =>
     callInternal('cmd_conversation_create', { conversation }),
+  // Opts into throwOnError so backend-reported write failures reach the
+  // retrying persistence wrapper (which owns the user-facing save-failed
+  // feedback) instead of collapsing to a null that would count as success.
+  // Local transport blocks still return null and toast at the transport
+  // layer.
   appendMessage: (conversationId: string, message: Message) =>
-    callInternal('cmd_message_append', { conversationId, message }),
+    callInternal('cmd_message_append', { conversationId, message }, { throwOnError: true }),
   deleteMessage: (conversationId: string, messageId: string) =>
     callInternal('cmd_message_delete', { conversationId, messageId }),
   deleteConversation: (id: string) => callInternal('cmd_conversation_delete', { id }),

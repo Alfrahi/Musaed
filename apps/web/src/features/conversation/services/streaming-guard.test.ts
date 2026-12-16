@@ -10,6 +10,7 @@ vi.mock('react-hot-toast', () => ({ default: { error: mockToastError } }));
 import { useStreamingStore } from '@/store/streaming-store';
 import {
   isConversationStreaming,
+  isStreamRegistered,
   notifyAlreadyStreaming,
   ALREADY_STREAMING_TOAST_ID,
 } from './streaming-guard';
@@ -48,5 +49,24 @@ describe('notifyAlreadyStreaming', () => {
     expect(mockToastError).toHaveBeenCalledWith('Already streaming', {
       id: ALREADY_STREAMING_TOAST_ID,
     });
+  });
+});
+
+describe('isStreamRegistered', () => {
+  it('reports a request as registered while it owns the stream slot', () => {
+    useStreamingStore.setState({ activeStreams: { conv1: 'req-1' } });
+    expect(isStreamRegistered('conv1', 'req-1')).toBe(true);
+    // A different conversation's slot does not count.
+    expect(isStreamRegistered('conv2', 'req-1')).toBe(false);
+  });
+
+  it('reports a request as unregistered once the slot is removed or replaced', () => {
+    useStreamingStore.setState({ activeStreams: { conv1: 'req-1' } });
+    useStreamingStore.setState({ activeStreams: {} });
+    expect(isStreamRegistered('conv1', 'req-1')).toBe(false);
+
+    useStreamingStore.setState({ activeStreams: { conv1: 'req-2' } });
+    expect(isStreamRegistered('conv1', 'req-1')).toBe(false);
+    expect(isStreamRegistered('conv1', 'req-2')).toBe(true);
   });
 });

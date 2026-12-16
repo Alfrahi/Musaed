@@ -9,17 +9,61 @@ import type { Message, ModelParams } from '@musaed/contracts';
 // reference must itself be hoisted via vi.hoisted(). The store state objects
 // are mutable — tests and beforeEach reassign their properties directly.
 
-const messageStoreActions = vi.hoisted(() => ({
-  addMessages: vi.fn(),
-  addMessage: vi.fn(),
-  updateMessage: vi.fn(),
-  removeMessage: vi.fn(),
-  updateLastMessage: vi.fn(),
-}));
-
 const messageStoreState = vi.hoisted(() => ({
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
   messages: {} as Record<string, Message[]>,
+}));
+
+// The mutating message-store actions mirror the real Zustand store's
+// behavior (immutable state replacement), so a snapshot captured before a
+// mutation stays stale — a stale read in the send pipeline becomes
+// observable here instead of silently passing.
+const messageStoreActions = vi.hoisted(() => ({
+  addMessages: vi.fn((conversationId: string, messages: Message[]) => {
+    messageStoreState.messages = {
+      ...messageStoreState.messages,
+      [conversationId]: [...(messageStoreState.messages[conversationId] ?? []), ...messages],
+    };
+  }),
+  addMessage: vi.fn((conversationId: string, message: Message) => {
+    messageStoreState.messages = {
+      ...messageStoreState.messages,
+      [conversationId]: [...(messageStoreState.messages[conversationId] ?? []), message],
+    };
+  }),
+  updateMessage: vi.fn((conversationId: string, messageId: string, patch: Partial<Message>) => {
+    const msgs = messageStoreState.messages[conversationId];
+    if (!msgs) return;
+    const idx = msgs.findIndex((m) => m.id === messageId);
+    if (idx === -1) return;
+    const next = [...msgs];
+    next[idx] = { ...next[idx], ...patch };
+    messageStoreState.messages = { ...messageStoreState.messages, [conversationId]: next };
+  }),
+  removeMessage: vi.fn((conversationId: string, messageId: string) => {
+    const msgs = messageStoreState.messages[conversationId];
+    if (!msgs) return;
+    messageStoreState.messages = {
+      ...messageStoreState.messages,
+      [conversationId]: msgs.filter((m) => m.id !== messageId),
+    };
+  }),
+  // Mirrors the real append/replace semantics: content is appended unless
+  // `replace` is set.
+  updateLastMessage: vi.fn((conversationId: string, update: Partial<Message>, replace = false) => {
+    const msgs = messageStoreState.messages[conversationId];
+    if (!msgs || msgs.length === 0) return;
+    const next = [...msgs];
+    const lastIdx = next.length - 1;
+    next[lastIdx] = {
+      ...next[lastIdx],
+      ...update,
+      content: replace
+        ? (update.content ?? next[lastIdx].content)
+        : next[lastIdx].content + (update.content ?? ''),
+    };
+    messageStoreState.messages = { ...messageStoreState.messages, [conversationId]: next };
+  }),
 }));
 
 const conversationStoreState = vi.hoisted(() => ({
@@ -53,17 +97,20 @@ const modelStoreState = vi.hoisted(() => ({
 
 const mockChatApi = vi.hoisted(() => ({
   chat: vi.fn().mockResolvedValue(true),
-  abort: vi.fn(),
+  // Resolves like the real callInternal promise; tests assert .catch safety.
+  abort: vi.fn().mockResolvedValue(undefined),
 }));
 
 const mockConversationApi = vi.hoisted(() => ({
   deleteMessage: vi.fn().mockResolvedValue(undefined),
 }));
 
-const mockPersistUserMessage = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const mockPersistUserMessage = vi.hoisted(() =>
+  vi.fn().mockResolvedValue({ success: true, retries: 0 })
+);
 const mockStopStream = vi.hoisted(() => vi.fn());
 const mockToastError = vi.hoisted(() => vi.fn());
-const mockLogger = vi.hoisted(() => ({ error: vi.fn() }));
+const mockLogger = vi.hoisted(() => ({ error: vi.fn(), warn: vi.fn() }));
 const mockSelectResolvedParams = vi.hoisted(() =>
   vi.fn((_model: string, _ctx: number | null, _dp: unknown): ModelParams => DEFAULT_MODEL_PARAMS)
 );
@@ -118,12 +165,25 @@ vi.mock('@/lib/logger', () => ({
 
 vi.mock('react-hot-toast', () => ({ default: { error: mockToastError } }));
 
+const mockTranslate = vi.hoisted(() => vi.fn((key: string) => key));
+
+vi.mock('@/lib/i18n', () => ({
+  translate: mockTranslate,
+}));
+
 // Import after mocks are in place.
 import { ChatSendService } from './ChatSendService';
 import { ALREADY_STREAMING_TOAST_ID } from './streaming-guard';
 // Real streaming store (not mocked): the send-during-stream guard test seeds
 // an active stream through the production store implementation.
 import { useStreamingStore } from '@/store/streaming-store';
+
+// The teardown double applies the same store effect the real coordination
+// teardown produces (registration removal), so initiation and teardown
+// operate on the same streaming-store state while calls stay assertable.
+mockStopStream.mockImplementation((conversationId: string) => {
+  useStreamingStore.getState().stopStream(conversationId);
+});
 
 // --- Injected hook deps (not module-level vi.mock, just plain consts) ------
 
@@ -139,7 +199,12 @@ const mockT = vi.fn((key: string, values?: Record<string, string | number | bool
 
 const mockAssembleChatRag = vi.fn().mockResolvedValue({ ragSources: undefined });
 const mockHandleStreamError = vi.fn();
-const mockInitiateStreaming = vi.fn();
+// Production wires this to coordinateStartStream, which registers the stream
+// in the real streaming store; the send pipeline's cancellation checks read
+// that registration after each await, so the double must do the same.
+const mockInitiateStreaming = vi.fn((conversationId: string, requestId: string) => {
+  useStreamingStore.getState().startStream(conversationId, requestId);
+});
 
 // --- Test helper ------------------------------------------------------------
 
@@ -196,7 +261,7 @@ beforeEach(() => {
 
   mockChatApi.chat.mockResolvedValue(true);
   mockAssembleChatRag.mockResolvedValue({ ragSources: undefined });
-  mockPersistUserMessage.mockResolvedValue(undefined);
+  mockPersistUserMessage.mockResolvedValue({ success: true, retries: 0 });
   mockSelectResolvedParams.mockReturnValue(DEFAULT_MODEL_PARAMS);
   mockConversationApi.deleteMessage.mockResolvedValue(undefined);
 });
@@ -720,6 +785,133 @@ describe('ChatSendService.sendMessage', () => {
     expect(useStreamingStore.getState().activeStreams).toEqual({ conv1: 'req-active' });
     expect(mockStopStream).not.toHaveBeenCalled();
   });
+
+  // A stop while RAG context is being assembled removes the stream
+  // registration (the stop path performs the full teardown). The pipeline
+  // must then proceed no further: no turn added, no chat request issued,
+  // and no second teardown — and the attempt is reported as not started so
+  // the caller keeps the typed input.
+  it('does not create the turn or issue the chat call when the stream is stopped during RAG assembly', async () => {
+    let resolveRag: (value: { ragSources?: undefined }) => void = () => {};
+    mockAssembleChatRag.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRag = resolve;
+        })
+    );
+    const service = createService();
+    const pending = service.sendMessage({ input: 'hello' });
+
+    // The user stops mid-assembly: teardown removes the registration.
+    useStreamingStore.getState().stopStream('conv1');
+    resolveRag({});
+
+    await expect(pending).resolves.toBe(false);
+
+    expect(mockInitiateStreaming).toHaveBeenCalledTimes(1);
+    expect(messageStoreActions.addMessages).not.toHaveBeenCalled();
+    expect(mockChatApi.chat).not.toHaveBeenCalled();
+    expect(mockStopStream).not.toHaveBeenCalled();
+    expect(mockHandleStreamError).not.toHaveBeenCalled();
+  });
+
+  // A stop while the chat request itself is in flight leaves no local
+  // registration; the pipeline must stay silent (no error path, no toast)
+  // and make sure the backend request is cancelled — the stop path's abort
+  // can race ahead of the backend's request registration. The attempt still
+  // reports "started": the turn (user message + placeholder) exists and was
+  // terminalized by the stop path, so the caller must consume the input —
+  // returning false would leave the sent text in the composer.
+  it('aborts the backend request without surfacing an error when the stream is stopped while the chat call is in flight', async () => {
+    mockChatApi.chat.mockImplementation(async () => {
+      // The user stops while the chat request is in flight.
+      useStreamingStore.getState().stopStream('conv1');
+      return true;
+    });
+    const service = createService();
+    const pending = service.sendMessage({ input: 'hello' });
+
+    const issuedRequestId = mockInitiateStreaming.mock.calls[0][1];
+    await expect(pending).resolves.toBe(true);
+
+    expect(mockChatApi.abort).toHaveBeenCalledWith(issuedRequestId);
+    expect(mockHandleStreamError).not.toHaveBeenCalled();
+    expect(mockToastError).not.toHaveBeenCalled();
+    expect(mockStopStream).not.toHaveBeenCalled();
+  });
+
+  // The abort re-issue must never end in an unhandled rejection when the
+  // backend abort call itself fails.
+  it('logs and continues when the post-cancellation abort call rejects', async () => {
+    mockChatApi.abort.mockRejectedValueOnce(new Error('abort IPC failed'));
+    mockChatApi.chat.mockImplementation(async () => {
+      useStreamingStore.getState().stopStream('conv1');
+      return true;
+    });
+    const service = createService();
+    await expect(service.sendMessage({ input: 'hello' })).resolves.toBe(true);
+
+    expect(mockLogger.warn).toHaveBeenCalledWith(
+      'Failed to abort the backend request after cancellation',
+      expect.objectContaining({ requestId: expect.any(String) })
+    );
+    expect(mockHandleStreamError).not.toHaveBeenCalled();
+  });
+
+  // The common production race: the chat call REJECTS after a mid-flight
+  // stop (backend cancellation report, IPC timeout). The silence contract
+  // must not depend on the stream-error handler's own guards — the pipeline
+  // itself must skip the error path for a cancelled attempt.
+  it('stays silent when the chat call rejects after the stream was stopped mid-flight', async () => {
+    mockChatApi.chat.mockImplementation(async () => {
+      // The user stops; the backend then reports the cancellation and the
+      // call rejects.
+      useStreamingStore.getState().stopStream('conv1');
+      throw new Error('Request cancelled');
+    });
+    const service = createService();
+    const pending = service.sendMessage({ input: 'hello' });
+
+    const issuedRequestId = mockInitiateStreaming.mock.calls[0][1];
+    await expect(pending).resolves.toBe(true);
+
+    expect(mockChatApi.abort).toHaveBeenCalledWith(issuedRequestId);
+    expect(mockHandleStreamError).not.toHaveBeenCalled();
+    expect(mockToastError).not.toHaveBeenCalled();
+  });
+
+  // The user-message write is this pipeline's only persistence; when it
+  // exhausts its retries the user must hear about it, matching the toast
+  // policy the stream-coordination persistence path uses for assistant
+  // messages.
+  it('surfaces the save-failed toast when the user message exhausts persistence retries', async () => {
+    mockPersistUserMessage.mockResolvedValue({ success: false, retries: 3, error: 'db gone' });
+    const service = createService();
+    await service.sendMessage({ input: 'hello' });
+
+    // The toast text is resolved through the i18n layer with the store's
+    // active language, then shown.
+    await vi.waitFor(() =>
+      expect(mockTranslate).toHaveBeenCalledWith('error.messageSaveFailed', 'en')
+    );
+    await vi.waitFor(() => expect(mockToastError).toHaveBeenCalledWith('error.messageSaveFailed'));
+    expect(mockLogger.error).toHaveBeenCalledWith(
+      'Message persistence failed after retries',
+      expect.objectContaining({ conversationId: 'conv1', retries: 3 })
+    );
+  });
+
+  // Assistant replies are persisted by the stream coordination layer when
+  // the stream reaches a terminal state — never by the send attempt itself,
+  // which would create a second, divergent persistence path. The attempt
+  // only ever writes the user message.
+  it('persists only the user message during a send attempt', async () => {
+    const service = createService();
+    await service.sendMessage({ input: 'hello' });
+
+    expect(mockPersistUserMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistUserMessage.mock.calls[0][1].role).toBe('user');
+  });
 });
 
 describe('ChatSendService.editAndResend', () => {
@@ -842,9 +1034,9 @@ describe('ChatSendService.editAndResend', () => {
       requestId: 'req-old',
     };
     messageStoreState.messages = { conv1: [userMsg] };
-    let resolveRag: () => void = () => {};
+    let resolveRag: (value: { ragSources?: undefined }) => void = () => {};
     mockAssembleChatRag.mockReturnValue(
-      new Promise<void>((resolve) => {
+      new Promise((resolve) => {
         resolveRag = resolve;
       })
     );
@@ -857,7 +1049,7 @@ describe('ChatSendService.editAndResend', () => {
 
     // The message disappears while RAG context is being assembled.
     messageStoreState.messages = { conv1: [] };
-    resolveRag();
+    resolveRag({});
     await pending;
 
     // The registration is torn down and no stale write happens.
@@ -867,5 +1059,128 @@ describe('ChatSendService.editAndResend', () => {
     expect(messageStoreActions.addMessage).not.toHaveBeenCalled();
     expect(mockPersistUserMessage).not.toHaveBeenCalled();
     expect(mockChatApi.chat).not.toHaveBeenCalled();
+  });
+
+  // The model context must reflect what the user sees after the edit: the
+  // edited text exactly once (as the current prompt), the deleted reply
+  // out, earlier turns preserved. Building history from a snapshot captured
+  // before the store mutations would send the pre-edit text and the deleted
+  // reply instead; failing to re-tag the edited message with the new turn's
+  // request id would send the edited text twice (history + prompt).
+  it('sends the edited content once as the prompt and excludes the reply the edit deleted', async () => {
+    messageStoreState.messages = {
+      conv1: [
+        { id: 'u0', role: 'user', content: 'earlier question', timestamp: 1, requestId: 'req-0' },
+        {
+          id: 'a0',
+          role: 'assistant',
+          content: 'earlier answer',
+          timestamp: 2,
+          model: 'llama3',
+          requestId: 'req-0',
+          done: true,
+        },
+        {
+          id: 'msg-user-1',
+          role: 'user',
+          content: 'old content',
+          timestamp: 3,
+          requestId: 'req-old',
+        },
+        {
+          id: 'msg-asst-1',
+          role: 'assistant',
+          content: 'old response',
+          timestamp: 4,
+          model: 'llama3',
+          requestId: 'req-old',
+          done: true,
+        },
+      ],
+    };
+
+    const service = createService();
+    await service.editAndResend({
+      editedMessageId: 'msg-user-1',
+      newContent: 'edited content',
+    });
+
+    const issuedRequestId = mockInitiateStreaming.mock.calls[0][1];
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    // Exact payload: earlier turns as history, then the edited prompt once.
+    // The edited message was re-tagged with the new request id, so it is
+    // excluded from the history slice.
+    expect(payload.messages).toEqual([
+      { role: 'user', content: 'earlier question' },
+      { role: 'assistant', content: 'earlier answer' },
+      { role: 'user', content: 'edited content' },
+    ]);
+
+    // The edit is persisted as the current turn: new request id, no trace
+    // of the pre-edit text or the deleted reply.
+    expect(mockPersistUserMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistUserMessage.mock.calls[0][1]).toEqual(
+      expect.objectContaining({
+        id: 'msg-user-1',
+        role: 'user',
+        content: 'edited content',
+        requestId: issuedRequestId,
+      })
+    );
+  });
+
+  // A stop while RAG context is being assembled removes the stream
+  // registration; the edit pipeline must then apply no mutation (the edit
+  // has not been applied yet) and issue no chat request.
+  it('applies no edit and issues no chat call when the stream is stopped during RAG assembly', async () => {
+    messageStoreState.messages = {
+      conv1: [
+        { id: 'msg-user-1', role: 'user', content: 'original', timestamp: 1, requestId: 'req-old' },
+      ],
+    };
+    let resolveRag: (value: { ragSources?: undefined }) => void = () => {};
+    mockAssembleChatRag.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRag = resolve;
+        })
+    );
+
+    const service = createService();
+    const pending = service.editAndResend({
+      editedMessageId: 'msg-user-1',
+      newContent: 'edited',
+    });
+
+    // The user stops mid-assembly: teardown removes the registration.
+    useStreamingStore.getState().stopStream('conv1');
+    resolveRag({});
+    await pending;
+
+    expect(mockChatApi.chat).not.toHaveBeenCalled();
+    expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
+    expect(messageStoreActions.removeMessage).not.toHaveBeenCalled();
+    expect(messageStoreActions.addMessage).not.toHaveBeenCalled();
+    expect(mockPersistUserMessage).not.toHaveBeenCalled();
+    expect(mockStopStream).not.toHaveBeenCalled();
+  });
+
+  // The edit attempt persists only the edited user message; the fresh
+  // assistant placeholder it creates is persisted by the stream
+  // coordination layer when the stream reaches a terminal state.
+  it('persists only the edited user message during an edit-and-resend', async () => {
+    messageStoreState.messages = {
+      conv1: [
+        { id: 'msg-user-1', role: 'user', content: 'original', timestamp: 1, requestId: 'req-old' },
+      ],
+    };
+
+    const service = createService();
+    await service.editAndResend({ editedMessageId: 'msg-user-1', newContent: 'edited' });
+
+    expect(mockPersistUserMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistUserMessage.mock.calls[0][1]).toEqual(
+      expect.objectContaining({ id: 'msg-user-1', role: 'user', content: 'edited' })
+    );
   });
 });

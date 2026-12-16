@@ -29,3 +29,20 @@ export function isConversationStreaming(conversationId: string): boolean {
 export function notifyAlreadyStreaming(translatedMessage: string): void {
   toast.error(translatedMessage, { id: ALREADY_STREAMING_TOAST_ID });
 }
+
+/**
+ * Whether `requestId` still owns the conversation's stream slot. The send
+ * pipeline re-checks this after every await: a stop while an await was in
+ * flight removes the registration and performs the full teardown, so a
+ * missing or replaced entry means that attempt was cancelled and must
+ * proceed no further.
+ *
+ * Load-bearing precondition: a missing entry is treated as "a stop path
+ * already performed the full teardown (flush, terminal marker, cleanup)".
+ * Every current stop path goes through `stopStream`, which guarantees this;
+ * code that only removes the registration without the teardown would leave
+ * a turn un-terminalized.
+ */
+export function isStreamRegistered(conversationId: string, requestId: string): boolean {
+  return useStreamingStore.getState().activeStreams[conversationId] === requestId;
+}
