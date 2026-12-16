@@ -17,7 +17,7 @@ use crate::shared::{
 };
 use crate::validation::{
     is_valid_model_name, is_valid_request_id, validate_chat_message, validate_chat_options,
-    MAX_MESSAGES_COUNT,
+    MAX_MESSAGES_COUNT, MAX_TOTAL_IMAGE_B64_LEN,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -294,7 +294,7 @@ fn validate_chat_inputs(req: &OllamaChatRequest) -> Result<(), BackendError> {
         .map(|s| s.len())
         .sum();
 
-    if total_b64_len > (MAX_TOTAL_IMAGE_SIZE_BYTES * 4 / 3 + 1024) {
+    if total_b64_len > MAX_TOTAL_IMAGE_B64_LEN {
         return Err(BackendError::new(
             error_codes::FILE_TOO_LARGE,
             format!(

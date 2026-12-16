@@ -34,6 +34,14 @@ export const MAX_IMAGES_PER_MESSAGE = 10;
 /** Maximum length for a single base64-encoded image string (10 MiB). */
 export const MAX_IMAGE_B64_LEN = 10 * 1024 * 1024;
 
+/**
+ * Maximum combined base64 length of all images in one chat request. Mirrors
+ * the backend's aggregate cap of 10 MiB decoded image bytes per request,
+ * inflated to the encoded form with the same 4/3 ratio + 1 KiB slack the
+ * backend's check applies.
+ */
+export const MAX_TOTAL_IMAGE_B64_LEN = Math.floor((10 * 1024 * 1024 * 4) / 3) + 1024;
+
 /** Maximum length for a log entry string (10 KiB). */
 export const MAX_LOG_ENTRY_LEN = 10 * 1024;
 
@@ -144,6 +152,16 @@ export const MAX_FILE_WRITE_LEN = 10 * 1024 * 1024;
 /** Default maximum character budget for assembled RAG context. */
 export const MAX_RAG_CONTEXT_CHARS = 20_000;
 
+/**
+ * Decoded-megabytes equivalent of an encoded (base64) byte limit, for
+ * user-facing copy: base64 inflates a payload by ~4/3, and the file a user
+ * picks weighs its decoded size, not its encoded length. Rounded to one
+ * decimal so limits read naturally ("7.5 MB").
+ */
+export function decodedMbFromB64Len(b64Len: number): number {
+  return Math.round(((b64Len * 3) / 4 / (1024 * 1024)) * 10) / 10;
+}
+
 // ====================== CONVENIENCE GROUPINGS ======================
 // These objects re-export the flat constants above so existing consumers
 // that reference `VALIDATION_LIMITS.X` or `RAG_VALIDATION_LIMITS.X`
@@ -157,6 +175,7 @@ export const VALIDATION_LIMITS = {
   MAX_MESSAGES_COUNT,
   MAX_IMAGES_PER_MESSAGE,
   MAX_IMAGE_B64_LEN,
+  MAX_TOTAL_IMAGE_B64_LEN,
   MAX_LOG_ENTRY_LEN,
   MAX_LOG_CLEAR_TOKEN_LEN,
   MAX_TITLE_INPUT_LEN,

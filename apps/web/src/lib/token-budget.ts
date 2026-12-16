@@ -107,6 +107,23 @@ export function estimateTextTokens(text: string): number {
   return Math.ceil(text.length / charsPerToken);
 }
 
+/** Conservative token cost assumed per attached image on the current turn.
+ *  Text estimation has no model for image cost, but local vision runners
+ *  spend hundreds of tokens per image (e.g. 576 for a 336px llava-style
+ *  input), so reserving a floor keeps history, RAG context, and the images
+ *  themselves inside the context window. */
+const IMAGE_TOKENS_PER_IMAGE = 576;
+
+/**
+ * Estimated token cost of the current turn's attached images — context-
+ * window room that text-only estimation cannot see. The send pipeline
+ * reserves this against both the history slice and the RAG char budget.
+ */
+export function estimateImageTokens(imageCount: number): number {
+  if (imageCount <= 0) return 0;
+  return imageCount * IMAGE_TOKENS_PER_IMAGE;
+}
+
 /** A prior message is eligible as chat history when it is a user/assistant
  *  turn with content that isn't an error/stopped placeholder and doesn't
  *  belong to the request currently being built. */
@@ -143,6 +160,11 @@ export function estimateHistoryTokens(
  * the first message that would overflow `inputBudgetTokens`; each message
  * is weighted by its own content estimate (see {@link estimateHistoryTokens}).
  * The returned slice is in chronological order.
+ *
+ * History entries are text-only by design: image attachments ride solely on
+ * the current turn's message. Their token cost is reserved upstream (see
+ * {@link estimateImageTokens}) so history cannot crowd the images out of
+ * the context window.
  */
 export function buildHistorySlice(
   convMessages: readonly Message[],
@@ -180,20 +202,30 @@ const RAG_MAX_CHARS = RAG_VALIDATION_LIMITS.MAX_RAG_CONTEXT_CHARS;
 /**
  * Derive the character budget for RAG context assembly so it fits within the
  * model's context window alongside the system prompt, conversation history,
- * and current user message. Returns undefined when nothing useful remains,
- * letting the RAG hook fall back to its default.
+ * the current user message, and its attached images. Returns undefined when
+ * nothing useful remains, letting the RAG hook fall back to its default.
+ *
+ * @param imageTokens Estimated token cost of the current turn's attached
+ * images ({@link estimateImageTokens}) — converted to chars here so RAG
+ * assembly cannot claim the room the images need.
  */
 export function computeRagCharBudget(
   numCtx: number,
   systemPromptChars: number,
   historyTokens: number,
-  currentPromptChars: number
+  currentPromptChars: number,
+  imageTokens = 0
 ): number | undefined {
   const totalCharCapacity = numCtx * CHARS_PER_TOKEN;
   const reserveForPrompt = systemPromptChars + currentPromptChars;
   const reserveForHistory = historyTokens * CHARS_PER_TOKEN;
+  const reserveForImages = imageTokens * CHARS_PER_TOKEN;
   const remaining =
-    totalCharCapacity - reserveForPrompt - reserveForHistory - MIN_RAG_RESERVE_CHARS;
+    totalCharCapacity -
+    reserveForPrompt -
+    reserveForHistory -
+    reserveForImages -
+    MIN_RAG_RESERVE_CHARS;
 
   if (remaining <= 0) return undefined;
   return Math.min(RAG_MAX_CHARS, remaining);

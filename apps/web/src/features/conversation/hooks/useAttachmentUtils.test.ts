@@ -126,7 +126,9 @@ describe('handleTauriImageUploadInternal', () => {
     const result = await handleTauriImageUploadInternal(mockT);
 
     expect(result).toHaveLength(0);
-    expect(toast.error).toHaveBeenCalledWith('error.fileTooLarge');
+    // The mock translator resolves to the key itself; the real translator
+    // interpolates the {limit} MB value into the message.
+    expect(toast.error).toHaveBeenCalledWith('chat.imageTooLarge');
   });
 
   it('should handle valid base64 data', async () => {

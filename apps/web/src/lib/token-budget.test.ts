@@ -10,6 +10,7 @@ import {
   resolveModelParams,
   estimateTextTokens,
   estimateHistoryTokens,
+  estimateImageTokens,
   buildHistorySlice,
   computeRagCharBudget,
   calculateTokenBudget,
@@ -312,6 +313,27 @@ describe('computeRagCharBudget', () => {
 
   it('returns undefined when nothing useful remains', () => {
     expect(computeRagCharBudget(50, 0, 0, 48)).toBeUndefined();
+  });
+
+  it('shrinks the budget by the attached images’ reserved tokens at the same rate', () => {
+    // 4096*3 - prompt(5) - history(0) - images(576 tokens * 3) - 200 = 10363.
+    expect(computeRagCharBudget(4096, 0, 0, 5, 576)).toBe(12083 - 576 * 3);
+  });
+
+  it('returns undefined when the image reserve alone exhausts the window', () => {
+    expect(computeRagCharBudget(100, 0, 0, 5, 576)).toBeUndefined();
+  });
+});
+
+describe('estimateImageTokens', () => {
+  it('reserves nothing when the turn has no images', () => {
+    expect(estimateImageTokens(0)).toBe(0);
+    expect(estimateImageTokens(-1)).toBe(0);
+  });
+
+  it('reserves a fixed per-image allowance that scales with the count', () => {
+    expect(estimateImageTokens(1)).toBeGreaterThan(0);
+    expect(estimateImageTokens(2)).toBe(estimateImageTokens(1) * 2);
   });
 });
 

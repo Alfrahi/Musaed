@@ -4,6 +4,7 @@ export {
   VALID_ROLES,
   VALID_LANGUAGES,
   MAX_FILE_PATH_LEN,
+  decodedMbFromB64Len,
 } from './validation-limits';
 
 // Default chat settings (mirrors previous definition in index.ts)

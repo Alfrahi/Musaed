@@ -3,6 +3,7 @@ import {
   type ChatMessage,
   type ModelParams,
   type ModelDefaultParams,
+  decodedMbFromB64Len,
   VALIDATION_LIMITS,
 } from '@musaed/contracts';
 import { chatApi, conversationApi } from '@/lib/ipc';
@@ -10,6 +11,7 @@ import { logger } from '@/lib/logger';
 import {
   estimateTextTokens,
   estimateHistoryTokens,
+  estimateImageTokens,
   buildHistorySlice,
   computeRagCharBudget,
   calculateTokenBudget,
@@ -27,6 +29,7 @@ import {
   isStreamRegistered,
   notifyAlreadyStreaming,
 } from './streaming-guard';
+import { toOllamaPayloadImages } from '../image-attachment';
 
 import { persistUserMessage } from '@/lib/message-persistence';
 import type { FileAttachment } from '@/features/conversation/hooks/useAttachmentUtils';
@@ -168,6 +171,14 @@ function resolveOllamaUrl(globalSettings: { ollamaUrl?: string } | undefined): s
   return globalSettings?.ollamaUrl || 'http://localhost:11434';
 }
 
+/** Raw-file equivalent of the encoded per-image cap, for user-facing copy:
+ *  the limits bound the base64 form, but the user's file weighs its decoded
+ *  size (encoded ≈ decoded × 4/3). */
+const IMAGE_SIZE_LIMIT_MB = decodedMbFromB64Len(VALIDATION_LIMITS.MAX_IMAGE_B64_LEN);
+
+/** Raw-file equivalent of the aggregate all-images cap, for user-facing copy. */
+const TOTAL_IMAGE_SIZE_LIMIT_MB = decodedMbFromB64Len(VALIDATION_LIMITS.MAX_TOTAL_IMAGE_B64_LEN);
+
 /**
  * Build the chat API payload with full multi-message context:
  * [systemPrompt?, ...history, ragContext?, currentUserMessage]
@@ -277,6 +288,60 @@ export class ChatSendService {
   }
 
   /**
+   * Validate the current turn's image attachments against the same limits
+   * the chat transport and the backend enforce, and convert the sendable
+   * ones to the bare base64 the vision runner decodes. Must run BEFORE
+   * stream registration: a chat call that gets rejected after registration
+   * leaves an errored assistant placeholder behind in the conversation and
+   * the backend.
+   *
+   * Checks, in order: per-message image count, per-image encoded size, and
+   * the aggregate encoded size of all images in the request (the backend's
+   * decoded-bytes cap expressed in its base64 form). Size is measured on
+   * the converted payload, exactly what the request will carry.
+   *
+   * Attachments the vision runner cannot use (unsupported formats such as
+   * SVG or webp, malformed values) do not fail the send: they are skipped
+   * with a notice and stay visible in the transcript, and the model simply
+   * receives the rest.
+   *
+   * Returns null when the attachments are rejected (caller must not
+   * proceed), otherwise the converted payload images.
+   */
+  private convertAndValidateImages(images: string[]): string[] | null {
+    if (images.length > VALIDATION_LIMITS.MAX_IMAGES_PER_MESSAGE) {
+      toast.error(
+        this.deps.t('chat.tooManyImages', { limit: VALIDATION_LIMITS.MAX_IMAGES_PER_MESSAGE })
+      );
+      return null;
+    }
+
+    const payloadImages = toOllamaPayloadImages(images);
+
+    if (payloadImages.some((base64) => base64.length > VALIDATION_LIMITS.MAX_IMAGE_B64_LEN)) {
+      toast.error(this.deps.t('chat.imageTooLarge', { limit: IMAGE_SIZE_LIMIT_MB }));
+      return null;
+    }
+    const totalLen = payloadImages.reduce((sum, base64) => sum + base64.length, 0);
+    if (totalLen > VALIDATION_LIMITS.MAX_TOTAL_IMAGE_B64_LEN) {
+      toast.error(this.deps.t('chat.imagesTooLarge', { limit: TOTAL_IMAGE_SIZE_LIMIT_MB }));
+      return null;
+    }
+
+    const skipped = images.length - payloadImages.length;
+    if (skipped > 0) {
+      // Advisory: the turn proceeds without these images. Shown as a
+      // neutral toast and logged so the degradation is observable.
+      toast(this.deps.t('chat.imagesUnsupported', { count: skipped }));
+      logger.warn('Some image attachments were not sent to the model', {
+        skipped,
+        total: images.length,
+      });
+    }
+    return payloadImages;
+  }
+
+  /**
    * Delete the assistant reply that followed the edited message, from the
    * message store and the backend. Reads the message store's CURRENT state
    * — the caller has already applied the edit by the time this runs, so a
@@ -353,6 +418,8 @@ export class ChatSendService {
       );
       return false;
     }
+    const payloadImages = this.convertAndValidateImages(images);
+    if (!payloadImages) return false;
 
     const requestId = crypto.randomUUID();
     initiateStreaming(currentConversationId, requestId);
@@ -374,7 +441,8 @@ export class ChatSendService {
         resolved.numCtx,
         systemPromptChars,
         historyTokens,
-        currentPromptChars
+        currentPromptChars,
+        estimateImageTokens(payloadImages.length)
       );
 
       const { ragSources, assembledContext, ragTokenCount } = await assembleChatRag(
@@ -405,6 +473,7 @@ export class ChatSendService {
         requestId,
         ollamaUrl,
         fullPrompt,
+        images: payloadImages,
         selectedModel,
         systemPrompt: settingsState.globalSettings.systemPrompt,
         assembledContext,
@@ -458,6 +527,14 @@ export class ChatSendService {
     );
     if (!editedMsg || editedMsg.role !== 'user') return;
 
+    // Effective attachments for the edited turn: an edit that passes no
+    // images keeps the message's existing ones (the edit UI supplies text
+    // only). Derived BEFORE stream registration so pre-flight validation
+    // and the context budgets see the images that will actually be sent.
+    const effectiveImages = images.length > 0 ? images : (editedMsg.images ?? []);
+    const payloadImages = this.convertAndValidateImages(effectiveImages);
+    if (!payloadImages) return;
+
     const ollamaUrl = resolveOllamaUrl(settingsState.globalSettings);
     const fullPrompt = buildPromptWithContext(trimmedInput, [], t);
 
@@ -481,7 +558,8 @@ export class ChatSendService {
         resolved.numCtx,
         systemPromptChars,
         historyTokens,
-        currentPromptChars
+        currentPromptChars,
+        estimateImageTokens(payloadImages.length)
       );
 
       const { ragSources, assembledContext, ragTokenCount } = await assembleChatRag(
@@ -498,7 +576,10 @@ export class ChatSendService {
       // The edit target may have been deleted while RAG context was being
       // assembled. Bail out and tear down the registration rather than
       // updating or re-persisting a message that no longer exists.
-      if (!this.currentMessages(currentConversationId).some((m) => m.id === editedMessageId)) {
+      const editedNow = this.currentMessages(currentConversationId).find(
+        (m) => m.id === editedMessageId
+      );
+      if (!editedNow) {
         stopStream(currentConversationId, 'batch-end', requestId);
         return;
       }
@@ -509,13 +590,13 @@ export class ChatSendService {
       // of once as history and once as the prompt.
       useMessageStore.getState().updateMessage(currentConversationId, editedMessageId, {
         content: trimmedInput,
-        images: images.length > 0 ? images : undefined,
+        images: effectiveImages.length > 0 ? effectiveImages : undefined,
         requestId,
       });
       persistMessage(currentConversationId, {
-        ...editedMsg,
+        ...editedNow,
         content: trimmedInput,
-        images: images.length > 0 ? images : undefined,
+        images: effectiveImages.length > 0 ? effectiveImages : undefined,
         requestId,
       });
 
@@ -537,6 +618,7 @@ export class ChatSendService {
         requestId,
         ollamaUrl,
         fullPrompt,
+        images: payloadImages,
         selectedModel,
         systemPrompt: settingsState.globalSettings.systemPrompt,
         assembledContext,
@@ -563,6 +645,12 @@ export class ChatSendService {
    * reply) between assembling context and calling the API, so a snapshot
    * taken earlier would send the model stale turns.
    *
+   * `images` carries the current turn's payload images, already converted
+   * to bare base64 with unsendable values removed (see
+   * {@link toOllamaPayloadImages}); their token cost is reserved against
+   * the context window here so history and RAG context cannot crowd them
+   * out.
+   *
    * When the stream was stopped while the call was in flight — whether the
    * call resolves or rejects — the attempt cancels silently: the stop path
    * already performed the teardown and owns the user feedback, and the
@@ -573,6 +661,7 @@ export class ChatSendService {
     requestId: string;
     ollamaUrl: string;
     fullPrompt: string;
+    images: string[];
     selectedModel: string;
     systemPrompt: string;
     assembledContext?: string;
@@ -585,6 +674,7 @@ export class ChatSendService {
       requestId,
       ollamaUrl,
       fullPrompt,
+      images,
       selectedModel,
       systemPrompt,
       assembledContext,
@@ -605,9 +695,10 @@ export class ChatSendService {
       const ragTokens =
         ragTokenCount ?? (assembledContext ? estimateTextTokens(assembledContext) : 0);
       const currentPromptTokens = estimateTextTokens(fullPrompt);
+      const imageTokens = estimateImageTokens(images.length);
       const budget = calculateTokenBudget({
         contextWindow: numCtx,
-        estimatedPromptTokens: systemPromptTokens + ragTokens + currentPromptTokens,
+        estimatedPromptTokens: systemPromptTokens + ragTokens + currentPromptTokens + imageTokens,
         requestedOutputTokens: resolved.numPredict,
       });
 
@@ -624,7 +715,15 @@ export class ChatSendService {
       if (assembledContext) {
         chatMessages.push({ role: 'system', content: assembledContext });
       }
-      chatMessages.push({ role: 'user', content: fullPrompt });
+      // The current turn's images — already converted to bare base64 by the
+      // caller, with values the vision runner cannot use skipped — ride on
+      // the final user message. The field is omitted entirely when the turn
+      // has no images.
+      const currentUserMessage: ChatMessage = { role: 'user', content: fullPrompt };
+      if (images.length > 0) {
+        currentUserMessage.images = images;
+      }
+      chatMessages.push(currentUserMessage);
 
       const payload = buildChatPayload(
         ollamaUrl,

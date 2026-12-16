@@ -3,7 +3,11 @@
 import { checkIsTauri, dialogApi, fsApi } from '@/lib/ipc';
 import { logger } from '@/lib/logger';
 import { fileNameFromPath } from '@/lib/utils';
+import { decodedMbFromB64Len, VALIDATION_LIMITS } from '@musaed/contracts';
 import toast from 'react-hot-toast';
+
+/** Raw-file equivalent of the encoded per-image cap, for user-facing copy. */
+const IMAGE_SIZE_LIMIT_MB = decodedMbFromB64Len(VALIDATION_LIMITS.MAX_IMAGE_B64_LEN);
 
 export interface FileAttachment {
   name: string;
@@ -54,7 +58,10 @@ export function mimeFromExtension(path: string): string {
 /**
  * Validates file size and shows user-friendly error if exceeded.
  */
-export function validateFileSize(size: number, t: (key: string) => string): boolean {
+export function validateFileSize(
+  size: number,
+  t: (key: string, values?: Record<string, string | number | boolean>) => string
+): boolean {
   if (size > MAX_FILE_SIZE) {
     toast.error(t('error.fileTooLarge'));
     return false;
@@ -67,7 +74,7 @@ export function validateFileSize(size: number, t: (key: string) => string): bool
  * Returns array of data URLs (base64).
  */
 export async function handleTauriImageUploadInternal(
-  t: (key: string) => string
+  t: (key: string, values?: Record<string, string | number | boolean>) => string
 ): Promise<string[]> {
   if (!checkIsTauri()) return [];
 
@@ -90,7 +97,7 @@ export async function handleTauriImageUploadInternal(
  */
 export async function processImagePaths(
   paths: string[],
-  t: (key: string) => string
+  t: (key: string, values?: Record<string, string | number | boolean>) => string
 ): Promise<string[]> {
   const newImages: string[] = [];
 
@@ -101,9 +108,14 @@ export async function processImagePaths(
       continue;
     }
 
-    // Validate file size from base64 length (approximate)
-    const estimatedSize = Math.ceil((base64.length * 3) / 4);
-    if (!validateFileSize(estimatedSize, t)) continue;
+    // The chat pipeline and the backend both cap the base64-encoded image
+    // string itself, so validate the encoded length directly — a decoded-
+    // byte estimate would admit images that can never be sent. The limit
+    // is quoted in decoded megabytes, which is what the user's file weighs.
+    if (base64.length > VALIDATION_LIMITS.MAX_IMAGE_B64_LEN) {
+      toast.error(t('chat.imageTooLarge', { limit: IMAGE_SIZE_LIMIT_MB }));
+      continue;
+    }
 
     const mime = mimeFromExtension(filePath);
     newImages.push(`data:${mime};base64,${base64}`);

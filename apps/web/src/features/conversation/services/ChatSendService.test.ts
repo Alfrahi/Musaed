@@ -1,7 +1,7 @@
 // Tests for ChatSendService — the framework-agnostic send pipeline.
 // No React rendering required; store access is mocked via getState().
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { DEFAULT_MODEL_PARAMS } from '@musaed/contracts';
+import { DEFAULT_MODEL_PARAMS, VALIDATION_LIMITS } from '@musaed/contracts';
 import type { Message, ModelParams } from '@musaed/contracts';
 
 // --- Hoisted mocks ---------------------------------------------------------
@@ -110,6 +110,7 @@ const mockPersistUserMessage = vi.hoisted(() =>
 );
 const mockStopStream = vi.hoisted(() => vi.fn());
 const mockToastError = vi.hoisted(() => vi.fn());
+const mockToastNotify = vi.hoisted(() => vi.fn());
 const mockLogger = vi.hoisted(() => ({ error: vi.fn(), warn: vi.fn() }));
 const mockSelectResolvedParams = vi.hoisted(() =>
   vi.fn((_model: string, _ctx: number | null, _dp: unknown): ModelParams => DEFAULT_MODEL_PARAMS)
@@ -163,7 +164,10 @@ vi.mock('@/lib/logger', () => ({
   logger: mockLogger,
 }));
 
-vi.mock('react-hot-toast', () => ({ default: { error: mockToastError } }));
+vi.mock('react-hot-toast', () => ({
+  // The default export is callable (neutral notices) and carries .error.
+  default: Object.assign(mockToastNotify, { error: mockToastError }),
+}));
 
 const mockTranslate = vi.hoisted(() => vi.fn((key: string) => key));
 
@@ -382,6 +386,224 @@ describe('ChatSendService.sendMessage', () => {
       { role: 'user', content: 'previous question' },
       { role: 'assistant', content: 'previous answer' },
       { role: 'user', content: 'follow up' },
+    ]);
+  });
+
+  // The attached images must actually reach the model: they ride on the
+  // final payload message as bare base64 (data-URL prefixes and whitespace
+  // stripped; values without a prefix are already base64). The stored user
+  // message keeps its data URLs so the UI can render previews.
+  it('sends the attached images as base64-clean data on the final payload message', async () => {
+    const dataUrlPng = 'data:image/png;base64,AAECAw==';
+    const rawBase64 = 'QUJDRA==';
+    const dataUrlWhitespace = 'data:image/jpeg;base64, BB EC\nDA==';
+    const service = createService();
+
+    await service.sendMessage({
+      input: 'what is in these images?',
+      images: [dataUrlPng, rawBase64, dataUrlWhitespace],
+    });
+
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.messages[payload.messages.length - 1]).toEqual({
+      role: 'user',
+      content: 'what is in these images?',
+      images: ['AAECAw==', 'QUJDRA==', 'BBECDA=='],
+    });
+
+    const [storedUserMsg] = messageStoreActions.addMessages.mock.calls[0][1];
+    expect(storedUserMsg.images).toEqual([dataUrlPng, rawBase64, dataUrlWhitespace]);
+  });
+
+  // History entries stay text-only: the token budget estimates text content
+  // only and does not model image cost, so images must not leak into
+  // history — only the current turn's message carries them.
+  it('keeps image attachments out of history entries', async () => {
+    const priorUser: Message = {
+      id: 'u1',
+      role: 'user',
+      content: 'previous question',
+      images: ['data:image/png;base64,QUJDRA=='],
+      timestamp: 1,
+      requestId: 'req-1',
+    };
+    const priorAssistant: Message = {
+      id: 'a1',
+      role: 'assistant',
+      content: 'previous answer',
+      timestamp: 2,
+      model: 'llama3',
+      requestId: 'req-1',
+      done: true,
+    };
+    messageStoreState.messages = { conv1: [priorUser, priorAssistant] };
+    const service = createService();
+
+    await service.sendMessage({
+      input: 'follow up',
+      images: ['data:image/png;base64,AAECAw=='],
+    });
+
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.messages).toEqual([
+      { role: 'user', content: 'previous question' },
+      { role: 'assistant', content: 'previous answer' },
+      { role: 'user', content: 'follow up', images: ['AAECAw=='] },
+    ]);
+  });
+
+  // The images field is omitted entirely (not an empty array) when the turn
+  // has no attachments, keeping the payload shape unchanged.
+  it('omits the images field entirely when the turn has no attachments', async () => {
+    const service = createService();
+
+    await service.sendMessage({ input: 'plain text' });
+
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.messages).toEqual([{ role: 'user', content: 'plain text' }]);
+    expect('images' in payload.messages[0]).toBe(false);
+  });
+
+  // Attachments the vision runners cannot decode (vector or unhandled
+  // formats) must not break the turn: they are skipped in the payload while
+  // the stored message keeps them for display.
+  it('skips images the vision runner cannot use but still sends the turn', async () => {
+    const svgAttachment = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=';
+    const pngAttachment = 'data:image/png;base64,AAECAw==';
+    const service = createService();
+
+    await service.sendMessage({ input: 'describe this', images: [svgAttachment, pngAttachment] });
+
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.messages[payload.messages.length - 1]).toEqual({
+      role: 'user',
+      content: 'describe this',
+      images: ['AAECAw=='],
+    });
+
+    const [storedUserMsg] = messageStoreActions.addMessages.mock.calls[0][1];
+    expect(storedUserMsg.images).toEqual([svgAttachment, pngAttachment]);
+  });
+
+  // Attachment limits are enforced BEFORE the stream is registered: a send
+  // the transport would refuse must never create the turn, or an errored
+  // assistant placeholder would stay behind in the conversation and the
+  // backend.
+  it('rejects a send with more images than the per-message limit before creating the turn', async () => {
+    const tooMany = Array.from(
+      { length: VALIDATION_LIMITS.MAX_IMAGES_PER_MESSAGE + 1 },
+      () => 'data:image/png;base64,AAECAw=='
+    );
+    const service = createService();
+
+    await expect(service.sendMessage({ input: 'hello', images: tooMany })).resolves.toBe(false);
+
+    expect(mockInitiateStreaming).not.toHaveBeenCalled();
+    expect(mockChatApi.chat).not.toHaveBeenCalled();
+    expect(messageStoreActions.addMessages).not.toHaveBeenCalled();
+    expect(mockToastError).toHaveBeenCalledWith('chat.tooManyImages');
+  });
+
+  it('rejects a send whose image exceeds the encoded per-image size limit before creating the turn', async () => {
+    // A length that is a valid multiple of four, so the value passes the
+    // base64 shape check and reaches the size limit instead of being
+    // dropped as malformed.
+    const oversized =
+      'data:image/png;base64,' + 'A'.repeat(VALIDATION_LIMITS.MAX_IMAGE_B64_LEN + 4);
+    const service = createService();
+
+    await expect(service.sendMessage({ input: 'hello', images: [oversized] })).resolves.toBe(false);
+
+    expect(mockInitiateStreaming).not.toHaveBeenCalled();
+    expect(mockChatApi.chat).not.toHaveBeenCalled();
+    expect(messageStoreActions.addMessages).not.toHaveBeenCalled();
+    expect(mockToastError).toHaveBeenCalledWith('chat.imageTooLarge');
+  });
+
+  // The backend also caps the COMBINED size of all images in one request;
+  // enforcing it pre-registration keeps the aggregate-cap rejection from
+  // leaving an errored turn behind.
+  it('rejects a send whose images exceed the aggregate size limit before creating the turn', async () => {
+    const half = 'A'.repeat(7_000_000); // under the per-image limit…
+    const images = [
+      `data:image/png;base64,${half}`,
+      `data:image/png;base64,${half}`, // …but the pair exceeds the total cap
+    ];
+    const service = createService();
+
+    await expect(service.sendMessage({ input: 'hello', images })).resolves.toBe(false);
+
+    expect(mockInitiateStreaming).not.toHaveBeenCalled();
+    expect(mockChatApi.chat).not.toHaveBeenCalled();
+    expect(messageStoreActions.addMessages).not.toHaveBeenCalled();
+    expect(mockToastError).toHaveBeenCalledWith('chat.imagesTooLarge');
+  });
+
+  // Unsendable attachments (unsupported format) degrade instead of failing
+  // the turn — and the user is told, so the model ignoring the image is
+  // never silent.
+  it('notifies the user when unusable attachments are skipped and still sends the turn', async () => {
+    const svgAttachment = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=';
+    const pngAttachment = 'data:image/png;base64,AAECAw==';
+    const service = createService();
+
+    await service.sendMessage({ input: 'describe this', images: [svgAttachment, pngAttachment] });
+
+    expect(mockToastNotify).toHaveBeenCalledWith('chat.imagesUnsupported');
+    expect(mockChatApi.chat).toHaveBeenCalledTimes(1);
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.messages[payload.messages.length - 1].images).toEqual(['AAECAw==']);
+  });
+
+  // MIME types are case-insensitive per RFC; an uppercase-MIME data URL is
+  // a valid attachment, not an unknown format.
+  it('accepts data URLs whose MIME type uses different casing', async () => {
+    const service = createService();
+
+    await service.sendMessage({
+      input: 'describe this',
+      images: ['data:image/PNG;base64,AAECAw=='],
+    });
+
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.messages[payload.messages.length - 1].images).toEqual(['AAECAw==']);
+    expect(mockToastNotify).not.toHaveBeenCalled();
+  });
+
+  // Attached images consume context-window room that text estimation cannot
+  // see; reserving their token cost must shrink the history slice so the
+  // window holds the images instead of silently overflowing. Without the
+  // reserve, the same short history would fit alongside the image.
+  it('shrinks history to zero when the attached images need the remaining window', async () => {
+    mockSelectResolvedParams.mockReturnValue({
+      ...DEFAULT_MODEL_PARAMS,
+      numCtx: 100,
+      numPredict: 50,
+    });
+    messageStoreState.messages = {
+      conv1: [
+        { id: 'u1', role: 'user', content: 'previous question', timestamp: 1, requestId: 'req-1' },
+        {
+          id: 'a1',
+          role: 'assistant',
+          content: 'previous answer',
+          timestamp: 2,
+          model: 'llama3',
+          requestId: 'req-1',
+          done: true,
+        },
+      ],
+    };
+    const service = createService();
+
+    await service.sendMessage({
+      input: 'what is this?',
+      images: ['data:image/png;base64,AAECAw=='],
+    });
+
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.messages).toEqual([
+      { role: 'user', content: 'what is this?', images: ['AAECAw=='] },
     ]);
   });
 
@@ -1182,5 +1404,130 @@ describe('ChatSendService.editAndResend', () => {
     expect(mockPersistUserMessage.mock.calls[0][1]).toEqual(
       expect.objectContaining({ id: 'msg-user-1', role: 'user', content: 'edited' })
     );
+  });
+
+  // The edited turn is the current turn: images attached to the edit ride
+  // on the final payload message as bare base64, exactly as for a fresh
+  // send.
+  it('sends the edited turn images as base64-clean data on the final payload message', async () => {
+    const userMsg: Message = {
+      id: 'msg-user-1',
+      role: 'user',
+      content: 'original',
+      timestamp: 1,
+      requestId: 'req-old',
+    };
+    messageStoreState.messages = { conv1: [userMsg] };
+
+    const service = createService();
+    await service.editAndResend({
+      editedMessageId: 'msg-user-1',
+      newContent: 'edited with image',
+      images: ['data:image/png;base64,AAECAw=='],
+    });
+
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.messages[payload.messages.length - 1]).toEqual({
+      role: 'user',
+      content: 'edited with image',
+      images: ['AAECAw=='],
+    });
+  });
+
+  // The edit UI supplies text only, so an edit that passes no images must
+  // keep the message's existing attachments everywhere — store, backend
+  // persistence, and the resent payload — instead of silently deleting
+  // them.
+  it('keeps the message attachments when an edit supplies none', async () => {
+    const storedImages = ['data:image/png;base64,QUJDRA=='];
+    messageStoreState.messages = {
+      conv1: [
+        {
+          id: 'msg-user-1',
+          role: 'user',
+          content: 'original',
+          images: storedImages,
+          timestamp: 1,
+          requestId: 'req-old',
+        },
+      ],
+    };
+
+    const service = createService();
+    await service.editAndResend({ editedMessageId: 'msg-user-1', newContent: 'edited text' });
+
+    expect(messageStoreActions.updateMessage).toHaveBeenCalledWith(
+      'conv1',
+      'msg-user-1',
+      expect.objectContaining({ content: 'edited text', images: storedImages })
+    );
+    expect(mockPersistUserMessage).toHaveBeenCalledWith(
+      'conv1',
+      expect.objectContaining({ id: 'msg-user-1', images: storedImages })
+    );
+
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.messages[payload.messages.length - 1]).toEqual({
+      role: 'user',
+      content: 'edited text',
+      images: ['QUJDRA=='],
+    });
+  });
+
+  // The edit path enforces the same pre-registration attachment limits as a
+  // fresh send: no mutation, no persistence, no stream, no chat call.
+  it('rejects an edit whose images exceed the attachment limits before mutating anything', async () => {
+    messageStoreState.messages = {
+      conv1: [
+        { id: 'msg-user-1', role: 'user', content: 'original', timestamp: 1, requestId: 'req-old' },
+      ],
+    };
+    // A length that is a valid multiple of four, so the value passes the
+    // base64 shape check and reaches the size limit instead of being
+    // dropped as malformed.
+    const oversized =
+      'data:image/png;base64,' + 'A'.repeat(VALIDATION_LIMITS.MAX_IMAGE_B64_LEN + 4);
+
+    const service = createService();
+    await service.editAndResend({
+      editedMessageId: 'msg-user-1',
+      newContent: 'edited text',
+      images: [oversized],
+    });
+
+    expect(mockInitiateStreaming).not.toHaveBeenCalled();
+    expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
+    expect(mockPersistUserMessage).not.toHaveBeenCalled();
+    expect(mockChatApi.chat).not.toHaveBeenCalled();
+    expect(mockToastError).toHaveBeenCalledWith('chat.imageTooLarge');
+  });
+
+  // Attachments inherited from the edited message (a text-only edit) go
+  // through the same pre-registration validation as explicitly supplied
+  // ones — legacy rows or tightened limits cannot bypass the checks.
+  it('validates attachments inherited by a text-only edit against the current limits', async () => {
+    const oversizedStored =
+      'data:image/png;base64,' + 'A'.repeat(VALIDATION_LIMITS.MAX_IMAGE_B64_LEN + 4);
+    messageStoreState.messages = {
+      conv1: [
+        {
+          id: 'msg-user-1',
+          role: 'user',
+          content: 'original',
+          images: [oversizedStored],
+          timestamp: 1,
+          requestId: 'req-old',
+        },
+      ],
+    };
+
+    const service = createService();
+    await service.editAndResend({ editedMessageId: 'msg-user-1', newContent: 'edited text' });
+
+    expect(mockInitiateStreaming).not.toHaveBeenCalled();
+    expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
+    expect(mockPersistUserMessage).not.toHaveBeenCalled();
+    expect(mockChatApi.chat).not.toHaveBeenCalled();
+    expect(mockToastError).toHaveBeenCalledWith('chat.imageTooLarge');
   });
 });
