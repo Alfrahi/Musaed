@@ -411,15 +411,22 @@ pub async fn search<'a>(req: SearchRequest<'a>) -> ApiResponse<Vec<SearchResult>
             data: Some(results),
             error: None,
         },
-        Err(e) => ApiResponse {
-            success: false,
-            data: None,
-            error: Some(
-                BackendError::new(error_codes::RAG_SEARCH_ERROR, e.to_string())
-                    .with_context("RAG vector search failed".to_string())
-                    .retryable(),
-            ),
-        },
+        Err(e) => {
+            // Retryability follows the error's own classification: a
+            // permanent configuration problem (e.g. a drifted embedding
+            // dimension) must not advertise a retry that can never succeed.
+            let error = BackendError::new(error_codes::RAG_SEARCH_ERROR, e.to_string())
+                .with_context("RAG vector search failed".to_string());
+            ApiResponse {
+                success: false,
+                data: None,
+                error: Some(if e.is_transient() {
+                    error.retryable()
+                } else {
+                    error
+                }),
+            }
+        }
     }
 }
 
@@ -631,15 +638,17 @@ pub async fn assemble_context<'a>(
     {
         Ok(r) => r,
         Err(e) => {
+            let error = BackendError::new(error_codes::RAG_SEARCH_ERROR, e.to_string())
+                .with_context("RAG context assembly search failed".to_string());
             return ApiResponse {
                 success: false,
                 data: None,
-                error: Some(
-                    BackendError::new(error_codes::RAG_SEARCH_ERROR, e.to_string())
-                        .with_context("RAG context assembly search failed".to_string())
-                        .retryable(),
-                ),
-            }
+                error: Some(if e.is_transient() {
+                    error.retryable()
+                } else {
+                    error
+                }),
+            };
         }
     };
     let assembled = context_assembler::assemble_context(&results, &project.path, req.max_chars);

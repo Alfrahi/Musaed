@@ -250,6 +250,7 @@ impl RagStore {
         file: &FileRecord,
         chunks: &[RawChunk],
         embeddings: &[Vec<f32>],
+        embedding_dimension: usize,
         check_cancelled: &(dyn Fn() -> RagResult<()> + Send + Sync),
     ) -> RagResult<()> {
         if !embeddings.is_empty() && !self.rag_enabled {
@@ -257,7 +258,15 @@ impl RagStore {
                 "sqlite-vec extension not loaded".to_string(),
             ));
         }
-        replace_file_index(self, file, chunks, embeddings, check_cancelled).await
+        replace_file_index(
+            self,
+            file,
+            chunks,
+            embeddings,
+            embedding_dimension,
+            check_cancelled,
+        )
+        .await
     }
 
     pub async fn delete_file(&self, file_id: i64) -> RagResult<()> {
@@ -292,9 +301,10 @@ impl RagStore {
 
     /// Inserts a file's chunks and their embeddings in a single transaction.
     /// The embedding shape contract (one vector per chunk, uniform length,
-    /// column width, project dimension) is enforced by the underlying
-    /// operation. For the atomic replacement of a file's whole index state
-    /// (file row upsert, stale-chunk delete, and insert together), use
+    /// column width, the supplied `embedding_dimension`, and the project's
+    /// recorded dimension) is enforced by the underlying operation. For the
+    /// atomic replacement of a file's whole index state (file row upsert,
+    /// stale-chunk delete, and insert together), use
     /// [`RagStore::replace_file_index`].
     ///
     /// # Errors
@@ -306,13 +316,27 @@ impl RagStore {
         &self,
         chunks: &[ChunkRow],
         embeddings: &[Vec<f32>],
+        embedding_dimension: usize,
     ) -> RagResult<()> {
         if !embeddings.is_empty() && !self.rag_enabled {
             return Err(RagError::VecDisabled(
                 "sqlite-vec extension not loaded".to_string(),
             ));
         }
-        insert_chunks_with_embeddings(self, chunks, embeddings).await
+        insert_chunks_with_embeddings(self, chunks, embeddings, embedding_dimension).await
+    }
+
+    /// Purges the project's whole index state (vectors, chunks, file rows,
+    /// corpus statistics) and records `embedding_dimension` as the space all
+    /// future vectors will belong to, in one transaction. Used by the
+    /// indexing pipeline before rebuilding a corpus in a different vector
+    /// space, so no intermediate state mixes dimensions.
+    pub async fn purge_project_index(
+        &self,
+        project_id: &str,
+        embedding_dimension: usize,
+    ) -> RagResult<()> {
+        purge_project_index(self, project_id, embedding_dimension).await
     }
 
     pub async fn get_file_chunks(&self, file_id: i64) -> RagResult<Vec<ChunkRecord>> {

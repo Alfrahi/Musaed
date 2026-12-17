@@ -282,6 +282,66 @@ fn mock_url(server: &mockito::ServerGuard) -> String {
     server.url().trim_end_matches('/').to_string()
 }
 
+/// Script for [`mock_embed_server_scripted`]: maps a request's input texts
+/// to the vector width the mock answers with.
+type DimensionScript = Arc<dyn Fn(&[String]) -> usize + Send + Sync>;
+
+/// Embed mock whose vector width is chosen per request by `dimension_for`,
+/// which receives the request's `input` texts. Deciding on the input (the
+/// dimension probe's `"test"`, document texts, or a query text) instead of
+/// the request number keeps the script stable no matter how many embedding
+/// batches a fixture produces. The returned counter tracks total requests
+/// so tests can assert deltas. Lets a test script a model whose output
+/// changes over time on a single base URL — the shape a proxy or a model
+/// update produces in production, and the only way stale query-cache
+/// entries (keyed by URL, model, and text) are reachable.
+async fn mock_embed_server_scripted(
+    dimension_for: DimensionScript,
+) -> (
+    mockito::ServerGuard,
+    mockito::Mock,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let mut server = mockito::Server::new_async().await;
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter_clone = counter.clone();
+    let mock = server
+        .mock("POST", "/api/embed")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body_from_request(move |req| {
+            counter_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let parsed: serde_json::Value = req
+                .utf8_lossy_body()
+                .ok()
+                .and_then(|b| serde_json::from_str(&b).ok())
+                .unwrap_or_else(|| serde_json::json!({"input": []}));
+            let input: Vec<String> = parsed["input"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|v| v.as_str().unwrap_or_default().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let dimension = dimension_for(&input);
+            let count = input.len().max(1);
+            let embeddings: Vec<Vec<f32>> = (0..count)
+                .map(|i| {
+                    let mut v = vec![0.0f32; dimension];
+                    v[i % dimension] = 1.0;
+                    v
+                })
+                .collect();
+            serde_json::json!({ "embeddings": embeddings })
+                .to_string()
+                .into_bytes()
+        })
+        .create_async()
+        .await;
+    (server, mock, counter)
+}
+
 /// Write `count` small text files into `dir`; returns their file names.
 fn create_text_files(dir: &Path, count: usize, prefix: &str) {
     for i in 0..count {
@@ -1655,5 +1715,1021 @@ async fn test_embedder_rejects_zero_length_batch_without_known_dimension() {
     assert!(
         err.is_transient(),
         "a zero-dimension response is a broken-server fault and must be retryable: {err}"
+    );
+}
+
+// ==================== 9. RECORDED DIMENSION VS DETECTED DIMENSION ====================
+
+/// A model that silently changes its output dimension under the same name
+/// must not be allowed to mix vector spaces: a non-forced run re-embeds only
+/// the files whose content hash changed, so committing the new dimension
+/// alongside the old vectors of hash-unchanged files would corrupt search
+/// with no error. The run must fail with a permanent, actionable error
+/// BEFORE mutating anything — including stale-file deletions — so the
+/// recorded dimension, every file row (with its original hash), and all
+/// chunks are left exactly as the successful run wrote them.
+#[tokio::test]
+async fn test_same_model_dimension_change_fails_run_and_preserves_index() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "dim-drift", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 3, "doc");
+
+    let (server, _mock) = mock_embed_server(768).await;
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial indexing with the original dimension must succeed");
+
+    let original_files: Vec<(String, String)> = {
+        let s = store.read().await;
+        s.get_project_files(&proj_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.relative_path.clone(), f.file_hash.clone()))
+            .collect()
+    };
+    assert_eq!(original_files.len(), 3);
+
+    // The model keeps its name but now emits narrower vectors. One file
+    // changes on disk and another disappears, so the failing run would —
+    // without the pre-flight guard — persist a new hash and commit a stale
+    // deletion before rejecting the dimension.
+    std::fs::write(
+        tmp.path().join("doc_0000.txt"),
+        "Rewritten content that changes the file hash for the second run.\n",
+    )
+    .expect("Failed to modify test file");
+    std::fs::remove_file(tmp.path().join("doc_0002.txt")).expect("Failed to remove test file");
+    let (server_512, _mock) = mock_embed_server(512).await;
+
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server_512),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+
+    let err = result.expect_err("a same-name dimension change must fail the run");
+    assert!(
+        !err.is_transient(),
+        "the model's dimension will not change on retry: {err}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("512") && message.contains("768"),
+        "the error must name both the detected and the recorded dimension: {message}"
+    );
+    assert!(
+        message.to_lowercase().contains("re-index"),
+        "the error must name re-indexing as the remedy: {message}"
+    );
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the failed run must surface as a project error"
+    );
+
+    // Nothing was mutated: the recorded dimension still reads the original
+    // value, all three file rows survive (the on-disk deletion was not
+    // committed), the modified file keeps its original hash, and every file's
+    // chunks are intact.
+    let s = store.read().await;
+    assert_eq!(
+        s.get_embedding_dimension(&proj_id).await.unwrap(),
+        768,
+        "the mismatch error must fire before the recorded dimension is overwritten"
+    );
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert_eq!(
+        files.len(),
+        3,
+        "the failed run must not commit stale-file deletions"
+    );
+    for (path, original_hash) in &original_files {
+        let stored = files
+            .iter()
+            .find(|f| &f.relative_path == path)
+            .unwrap_or_else(|| panic!("file row for {path} must survive the failed run"));
+        assert_eq!(
+            stored.file_hash, *original_hash,
+            "file {path} must keep its original hash"
+        );
+        assert!(
+            !s.get_file_chunks(stored.id.unwrap())
+                .await
+                .unwrap()
+                .is_empty(),
+            "existing chunks must survive the failed run"
+        );
+    }
+}
+
+/// The remedy named by the dimension-mismatch error must actually work, and
+/// it must work from the exact state a failed drifted run leaves behind: the
+/// failed run persists nothing (the modified file keeps its old hash, so a
+/// later non-forced pass would still see it as changed), and a forced
+/// re-index then re-embeds every file, rebuilding the whole corpus and the
+/// recorded dimension in the new vector space.
+#[tokio::test]
+async fn test_forced_reindex_rebuilds_index_after_dimension_change() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "dim-rebuild", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    let (server_768, _mock) = mock_embed_server(768).await;
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server_768),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial indexing with the original dimension must succeed");
+
+    let original_hash = {
+        let s = store.read().await;
+        s.get_project_files(&proj_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|f| f.relative_path == "doc_0000.txt")
+            .expect("doc_0000.txt must be indexed")
+            .file_hash
+    };
+
+    // The model keeps its name but now emits narrower vectors, and one file
+    // changes on disk. The drifted non-forced run must fail without
+    // persisting the new hash.
+    std::fs::write(
+        tmp.path().join("doc_0000.txt"),
+        "Rewritten content that changes the file hash for the second run.\n",
+    )
+    .expect("Failed to modify test file");
+    let (server_512, _mock) = mock_embed_server(512).await;
+    let drifted = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server_512),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+    assert!(
+        drifted.is_err(),
+        "the drifted non-forced run must fail before rebuilding"
+    );
+    {
+        let s = store.read().await;
+        let stored_hash = s
+            .get_project_files(&proj_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|f| f.relative_path == "doc_0000.txt")
+            .expect("doc_0000.txt row must survive the failed run")
+            .file_hash;
+        assert_eq!(
+            stored_hash, original_hash,
+            "the failed run must not persist the modified file's new hash"
+        );
+        assert_eq!(
+            s.get_embedding_dimension(&proj_id).await.unwrap(),
+            768,
+            "the failed run must not overwrite the recorded dimension"
+        );
+    }
+
+    // The forced re-index rebuilds the corpus in the new dimension.
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server_512),
+        true,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("a forced re-index rebuilds the corpus in the new dimension");
+
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+
+    let s = store.read().await;
+    assert_eq!(
+        s.get_embedding_dimension(&proj_id).await.unwrap(),
+        512,
+        "the forced run must record the new dimension"
+    );
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert_eq!(files.len(), 2, "every file must be re-indexed");
+    for file in &files {
+        assert!(
+            !s.get_file_chunks(file.id.unwrap())
+                .await
+                .unwrap()
+                .is_empty(),
+            "re-indexed files must carry chunks"
+        );
+    }
+
+    // The rebuilt corpus answers queries in the new vector space: the mock
+    // puts a 1.0 at index 0 of vector 0, so a 512-dim unit query matches it
+    // exactly.
+    let mut query = vec![0.0f32; 512];
+    query[0] = 1.0;
+    let results = s.search_similar(&proj_id, &query, 10, 0.0).await.unwrap();
+    assert!(
+        !results.is_empty(),
+        "rebuilt content must be searchable in the new vector space"
+    );
+}
+
+/// A fresh project's recorded dimension is a placeholder (768) until the
+/// first run detects the model's real output. With no chunks in the index
+/// there is no vector space to mix, so the first index must succeed and
+/// replace the placeholder with the detected dimension.
+#[tokio::test]
+async fn test_first_index_overwrites_placeholder_dimension_without_chunks() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "placeholder", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    // A never-indexed project records the placeholder and holds no chunks.
+    {
+        let s = store.read().await;
+        assert_eq!(s.get_embedding_dimension(&proj_id).await.unwrap(), 768);
+        assert_eq!(
+            s.get_project_stats(&proj_id).await.unwrap().chunk_count,
+            0,
+            "a fresh project must hold no chunks"
+        );
+    }
+
+    let (server, _mock) = mock_embed_server(512).await;
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("the first index must not trip the recorded-dimension guard");
+
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+    let s = store.read().await;
+    assert_eq!(
+        s.get_embedding_dimension(&proj_id).await.unwrap(),
+        512,
+        "the detected dimension must replace the placeholder"
+    );
+    assert_eq!(s.get_project_files(&proj_id).await.unwrap().len(), 2);
+}
+
+/// The read path must enforce the same rule as the write path: once the
+/// model's output dimension drifts from the recorded one, queries answered
+/// with the drifted model would score across mismatched spaces, so search
+/// must fail with the same actionable error — while the index stays fully
+/// usable with the model version it was built with.
+#[tokio::test]
+async fn test_search_rejects_dimension_drift_but_recorded_model_still_answers() {
+    use musaed_lib::rag::search::RagSearchEngine;
+
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "dim-search", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    let (server_768, _mock) = mock_embed_server(768).await;
+    let url_768 = mock_url(&server_768);
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url_768,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial indexing with the original dimension must succeed");
+
+    // Searching with the recorded model works.
+    let results = RagSearchEngine::search(
+        store.clone(),
+        &proj_id,
+        "drift rejection search probe",
+        &url_768,
+        "test-model",
+        None,
+        None,
+    )
+    .await
+    .expect("search with the recorded model must succeed");
+    assert!(!results.is_empty(), "indexed content must be searchable");
+
+    // The model drifts; the non-forced rebuild fails, leaving the index in
+    // the original space with the original recorded dimension.
+    let (server_512, _mock) = mock_embed_server(512).await;
+    let url_512 = mock_url(&server_512);
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url_512,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect_err("the drifted indexing run must fail");
+
+    // A query answered by the drifted model must be rejected, not silently
+    // scored against the wrong space.
+    let err = RagSearchEngine::search(
+        store.clone(),
+        &proj_id,
+        "drift rejection search probe",
+        &url_512,
+        "test-model",
+        None,
+        None,
+    )
+    .await
+    .expect_err("a drifted query must be rejected");
+    assert!(
+        !err.is_transient(),
+        "the model's dimension will not change on retry: {err}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("512") && message.contains("768"),
+        "the error must name both dimensions: {message}"
+    );
+    assert!(
+        message.to_lowercase().contains("re-index"),
+        "the error must name re-indexing as the remedy: {message}"
+    );
+
+    // The index is untouched, so the model version it was built with still
+    // answers.
+    let results = RagSearchEngine::search(
+        store.clone(),
+        &proj_id,
+        "a different query entirely",
+        &url_768,
+        "test-model",
+        None,
+        None,
+    )
+    .await
+    .expect("search with the recorded model must keep working");
+    assert!(!results.is_empty(), "the preserved index must stay usable");
+}
+
+/// A dimension-switching rebuild purges the index and records the new
+/// dimension before it writes, so a rebuild that dies partway (here: the
+/// store phase is blocked) leaves an EMPTY index whose recorded dimension
+/// already matches the model that will rebuild it — never a mixed corpus
+/// and never a recorded value that lies about the stored vectors. Search
+/// over the empty index answers honestly (no results) instead of silently
+/// scoring across spaces, and re-running the rebuild — even without force,
+/// since the purge also removed the tracked file rows — completes it.
+#[tokio::test]
+async fn test_failed_dimension_switching_rebuild_leaves_an_empty_consistent_index() {
+    use musaed_lib::rag::search::RagSearchEngine;
+
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "rebuild-fail", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    let (server_768, _mock) = mock_embed_server(768).await;
+    let url_768 = mock_url(&server_768);
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url_768,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial indexing with the original dimension must succeed");
+
+    // Block the store phase's chunk inserts so the forced rebuild dies after
+    // the preparation phase committed its purge, but before any per-file
+    // unit commits.
+    {
+        let s = store.write().await;
+        let conn = s.write_conn().await;
+        conn.execute_batch(
+            "CREATE TRIGGER block_chunk_inserts BEFORE INSERT ON chunks BEGIN
+                 SELECT RAISE(ABORT, 'chunk insertion blocked');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let (server_512, _mock) = mock_embed_server(512).await;
+    let url_512 = mock_url(&server_512);
+    let failed = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url_512,
+        true,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+    assert!(failed.is_err(), "the blocked rebuild must fail");
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the failed rebuild must surface as a project error"
+    );
+
+    // The purge committed: no file rows, no chunks, and the recorded
+    // dimension already names the space the rebuild will fill.
+    {
+        let s = store.read().await;
+        assert!(
+            s.get_project_files(&proj_id).await.unwrap().is_empty(),
+            "the purge must have removed every tracked file"
+        );
+        assert_eq!(
+            s.get_project_stats(&proj_id).await.unwrap().chunk_count,
+            0,
+            "the purge must have removed every chunk"
+        );
+        assert_eq!(
+            s.get_embedding_dimension(&proj_id).await.unwrap(),
+            512,
+            "the purge must record the dimension the rebuild will write"
+        );
+    }
+
+    // Search over the empty index answers honestly for either model:
+    // nothing is stored, so nothing can be silently scored across spaces.
+    for url in [&url_768, &url_512] {
+        let results = RagSearchEngine::search(
+            store.clone(),
+            &proj_id,
+            "rebuild recovery search probe",
+            url,
+            "test-model",
+            None,
+            None,
+        )
+        .await
+        .expect("search over an empty index must not error");
+        assert!(results.is_empty(), "an empty index must return no results");
+    }
+
+    // Re-running the rebuild completes it. The purge also removed the file
+    // rows, so the recovery works even without force.
+    {
+        let s = store.write().await;
+        let conn = s.write_conn().await;
+        conn.execute_batch("DROP TRIGGER block_chunk_inserts;")
+            .unwrap();
+    }
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url_512,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("the retry after a failed switching rebuild must succeed");
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+    {
+        let s = store.read().await;
+        assert_eq!(
+            s.get_embedding_dimension(&proj_id).await.unwrap(),
+            512,
+            "the completed rebuild must keep the recorded dimension"
+        );
+        assert_eq!(s.get_project_files(&proj_id).await.unwrap().len(), 2);
+    }
+    let results = RagSearchEngine::search(
+        store.clone(),
+        &proj_id,
+        "rebuild recovery search probe",
+        &url_512,
+        "test-model",
+        None,
+        None,
+    )
+    .await
+    .expect("the rebuilt index must answer the model that built it");
+    assert!(!results.is_empty());
+}
+
+/// An empty project directory is indistinguishable from a transiently
+/// unreadable or unmounted volume, so a run whose discovery yields nothing
+/// must not auto-purge a healthy index even when the model's dimension
+/// drifted: it fails with the re-index remedy and leaves the index intact.
+/// A forced run is the explicit way to rebuild (an empty directory yields an
+/// empty index in the new space).
+#[tokio::test]
+async fn test_empty_discovery_fails_safe_on_dimension_drift() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "wipe-dim", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    let (server_768, _mock) = mock_embed_server(768).await;
+    let url_768 = mock_url(&server_768);
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url_768,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial indexing with the original dimension must succeed");
+
+    std::fs::remove_file(tmp.path().join("doc_0000.txt")).unwrap();
+    std::fs::remove_file(tmp.path().join("doc_0001.txt")).unwrap();
+
+    let (server_512, _mock) = mock_embed_server(512).await;
+    let url_512 = mock_url(&server_512);
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url_512,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+
+    let err = result.expect_err("an empty discovery must not adopt a drifted dimension");
+    assert!(
+        !err.is_transient(),
+        "the model's dimension will not change on retry: {err}"
+    );
+    assert!(
+        err.to_string().contains("re-index"),
+        "the error must name re-indexing as the remedy: {err}"
+    );
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the failed run must surface as a project error"
+    );
+
+    // The index is untouched: the purge is a deliberate rebuild step, not a
+    // side effect of a suspicious discovery result.
+    {
+        let s = store.read().await;
+        assert_eq!(
+            s.get_embedding_dimension(&proj_id).await.unwrap(),
+            768,
+            "the failed run must not record the drifted dimension"
+        );
+        let files = s.get_project_files(&proj_id).await.unwrap();
+        assert_eq!(files.len(), 2, "tracked file rows must survive");
+        for file in &files {
+            assert!(
+                !s.get_file_chunks(file.id.unwrap())
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "existing chunks must survive"
+            );
+        }
+    }
+
+    // The explicit remedy still works: a forced run rebuilds in the new
+    // space (empty, since the directory has no files).
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url_512,
+        true,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("a forced run must rebuild in the probed space");
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+    let s = store.read().await;
+    assert_eq!(
+        s.get_embedding_dimension(&proj_id).await.unwrap(),
+        512,
+        "the forced rebuild must record the new dimension"
+    );
+    assert!(
+        s.get_project_files(&proj_id).await.unwrap().is_empty(),
+        "the directory has no files to index"
+    );
+}
+
+/// A run that replaces the whole corpus (every tracked file deleted, new
+/// files added) while the model's output dimension drifted must succeed
+/// without force: the purge removes the old space up front, so the new
+/// files are written against a freshly recorded, matching dimension — and
+/// no stale file rows or old vectors survive.
+#[tokio::test]
+async fn test_full_corpus_replacement_adopts_drifted_dimension_without_force() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "swap-dim", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    let (server_768, _mock) = mock_embed_server(768).await;
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server_768),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial indexing with the original dimension must succeed");
+
+    std::fs::remove_file(tmp.path().join("doc_0000.txt")).unwrap();
+    std::fs::remove_file(tmp.path().join("doc_0001.txt")).unwrap();
+    create_text_files(tmp.path(), 2, "new");
+
+    let (server_512, _mock) = mock_embed_server(512).await;
+    let url_512 = mock_url(&server_512);
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url_512,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("a full corpus replacement must adopt the drifted dimension");
+
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+    let s = store.read().await;
+    assert_eq!(
+        s.get_embedding_dimension(&proj_id).await.unwrap(),
+        512,
+        "the run must record the new dimension"
+    );
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert_eq!(files.len(), 2, "exactly the new files must be tracked");
+    assert!(
+        files.iter().all(|f| f.relative_path.starts_with("new_")),
+        "stale file rows must not survive the replacement: {files:?}"
+    );
+    for file in &files {
+        assert!(
+            !s.get_file_chunks(file.id.unwrap())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the new files must carry chunks and vectors"
+        );
+    }
+
+    // The rebuilt corpus answers queries in the new vector space: the mock
+    // puts a 1.0 at index 0 of vector 0, so a 512-dim unit query matches it
+    // exactly.
+    let mut query = vec![0.0f32; 512];
+    query[0] = 1.0;
+    let results = s.search_similar(&proj_id, &query, 10, 0.0).await.unwrap();
+    assert!(
+        !results.is_empty(),
+        "the replaced corpus must be searchable in the new space"
+    );
+}
+
+/// An index whose recorded dimension is 0 while chunks exist (legacy rows
+/// written before dimension tracking) has an unrecoverable vector space:
+/// the blobs are padded to the column width, so the true dimension cannot
+/// be read back. A non-forced run must not write into that unknown space,
+/// while a forced run purges and rebuilds it in the probed space.
+#[tokio::test]
+async fn test_unknown_legacy_dimension_requires_reindex_or_forced_purge() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "legacy-dim", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    let (server_768, _mock) = mock_embed_server(768).await;
+    let url_768 = mock_url(&server_768);
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url_768,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial indexing must succeed");
+
+    // Simulate a legacy row: chunks exist but no dimension was recorded.
+    {
+        let s = store.write().await;
+        s.set_embedding_dimension(&proj_id, 0).await.unwrap();
+    }
+
+    // A non-forced run must not write into the unknown space.
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url_768,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+    let err = result.expect_err("an unknown recorded dimension must fail a non-forced run");
+    assert!(
+        !err.is_transient(),
+        "the unknown space will not change on retry: {err}"
+    );
+    assert!(
+        err.to_string().contains("re-index"),
+        "the error must name re-indexing as the remedy: {err}"
+    );
+
+    // The index is untouched by the failed run, and searches over it are
+    // rejected with the same unknown-space remedy: the write path refuses
+    // the state, so the read path must not silently score across it either.
+    {
+        let s = store.read().await;
+        assert_eq!(s.get_project_files(&proj_id).await.unwrap().len(), 2);
+        assert_eq!(
+            s.get_embedding_dimension(&proj_id).await.unwrap(),
+            0,
+            "the failed run must not record a dimension it cannot verify"
+        );
+    }
+    {
+        use musaed_lib::rag::search::RagSearchEngine;
+        let err = RagSearchEngine::search(
+            store.clone(),
+            &proj_id,
+            "legacy unknown space query",
+            &url_768,
+            "test-model",
+            None,
+            None,
+        )
+        .await
+        .expect_err("a query against an unknown vector space must be rejected");
+        assert!(
+            !err.is_transient(),
+            "the unknown space will not change on retry: {err}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("older version") && message.contains("re-index"),
+            "the error must name the legacy cause and the remedy: {message}"
+        );
+    }
+
+    // A forced run purges the unknown space and rebuilds it.
+    let (server_512, _mock) = mock_embed_server(512).await;
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server_512),
+        true,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("a forced run must purge and rebuild the unknown space");
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+    let s = store.read().await;
+    assert_eq!(
+        s.get_embedding_dimension(&proj_id).await.unwrap(),
+        512,
+        "the rebuild must record the probed dimension"
+    );
+    assert_eq!(s.get_project_files(&proj_id).await.unwrap().len(), 2);
+}
+
+/// A query whose first embedding disagrees with the recorded dimension is
+/// re-embedded once with a cleared cache before rejection: when the model's
+/// fresh output agrees (the mismatch came from a stale cached vector or a
+/// transient flip), the search succeeds with the fresh vector.
+#[tokio::test]
+async fn test_search_reembeds_once_when_the_first_query_vector_disagrees_then_agrees() {
+    use musaed_lib::rag::search::RagSearchEngine;
+
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "retry-ok", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    // Document and probe embeddings answer 768 (the recorded dimension).
+    // The query text's FIRST embedding answers 512 — a stale or transient
+    // wrong-space vector — and every later embed of it answers the model's
+    // real output, 768.
+    let query_embeds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dimension_for: DimensionScript = {
+        let query_embeds = query_embeds.clone();
+        Arc::new(move |input: &[String]| {
+            if input.len() == 1 && input[0] == "self correcting query" {
+                if query_embeds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    512
+                } else {
+                    768
+                }
+            } else {
+                768
+            }
+        })
+    };
+    let (server, _mock, counter) = mock_embed_server_scripted(dimension_for).await;
+    let url = mock_url(&server);
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial indexing must succeed");
+    let after_index = counter.load(std::sync::atomic::Ordering::SeqCst);
+
+    let results = RagSearchEngine::search(
+        store.clone(),
+        &proj_id,
+        "self correcting query",
+        &url,
+        "test-model",
+        None,
+        None,
+    )
+    .await
+    .expect("a mismatched first embedding that self-corrects on re-embed must not fail the search");
+    assert!(!results.is_empty());
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::SeqCst),
+        after_index + 2,
+        "the search must embed once and re-embed exactly once after the cache clear"
+    );
+
+    // The corrected vector is cached: a repeat search answers without
+    // touching the server again.
+    let repeat = RagSearchEngine::search(
+        store.clone(),
+        &proj_id,
+        "self correcting query",
+        &url,
+        "test-model",
+        None,
+        None,
+    )
+    .await
+    .expect("a repeat search must be served from the corrected cache entry");
+    assert!(!repeat.is_empty());
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::SeqCst),
+        after_index + 2,
+        "no further round-trips after the corrected vector was cached"
+    );
+}
+
+/// When the model's output never agrees with the recorded dimension — no
+/// matter how often the query is embedded — the search fails with the same
+/// permanent, actionable error as the indexing guard, after exactly one
+/// re-embed attempt.
+#[tokio::test]
+async fn test_search_fails_with_actionable_error_when_the_model_output_never_matches() {
+    use musaed_lib::rag::search::RagSearchEngine;
+
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "retry-err", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    // Document and probe embeddings answer 768 (the recorded dimension);
+    // every embedding of the query text answers 512.
+    let dimension_for: DimensionScript = Arc::new(|input: &[String]| {
+        if input.len() == 1 && input[0] == "permanently drifted query" {
+            512
+        } else {
+            768
+        }
+    });
+    let (server, _mock, counter) = mock_embed_server_scripted(dimension_for).await;
+    let url = mock_url(&server);
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial indexing must succeed");
+    let after_index = counter.load(std::sync::atomic::Ordering::SeqCst);
+
+    let err = RagSearchEngine::search(
+        store.clone(),
+        &proj_id,
+        "permanently drifted query",
+        &url,
+        "test-model",
+        None,
+        None,
+    )
+    .await
+    .expect_err("a model that never matches the recorded dimension must fail the search");
+    assert!(
+        !err.is_transient(),
+        "the model's dimension will not change on retry: {err}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("512") && message.contains("768"),
+        "the error must name both dimensions: {message}"
+    );
+    assert!(
+        message.to_lowercase().contains("re-index"),
+        "the error must name re-indexing as the remedy: {message}"
+    );
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::SeqCst),
+        after_index + 2,
+        "the search must embed once and re-embed exactly once before failing"
     );
 }

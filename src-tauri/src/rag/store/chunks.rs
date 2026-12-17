@@ -8,15 +8,20 @@ use rusqlite::{params, OptionalExtension};
 
 /// Shape contract for a per-file embedding write, enforced inside the
 /// caller's transaction on every write path: exactly one vector per chunk,
-/// all the same length, no longer than the vector column width, and — when
-/// the project has a recorded embedding dimension — of exactly that
-/// dimension. The insert statements would otherwise zero-pad or truncate a
+/// all the same length, no longer than the vector column width, of exactly
+/// the `run_dimension` the calling indexing run probed, and matching the
+/// project's recorded embedding dimension. There is no exemption: a run
+/// that must write into a different space purges the project's index and
+/// records the new dimension before it writes (see the indexing pipeline's
+/// preparation phase), so every committed vector always shares the recorded
+/// space. The insert statements would otherwise zero-pad or truncate a
 /// mismatched vector, silently distorting vector search while the file
 /// appears fully indexed at its new hash.
 pub(super) fn validate_embedding_shape(
     tx: &rusqlite::Transaction<'_>,
     chunks: &[ChunkRow],
     embeddings: &[Vec<f32>],
+    run_dimension: usize,
 ) -> RagResult<()> {
     if chunks.len() != embeddings.len() {
         return Err(RagError::InvalidInput(format!(
@@ -57,10 +62,22 @@ pub(super) fn validate_embedding_shape(
         )));
     }
 
+    // The run's probed dimension is the space every vector it emits belongs
+    // to; a divergence here means the embed pool does not match the run's
+    // own probe, which no downstream consumer can interpret.
+    if first_len != run_dimension {
+        return Err(RagError::InvalidInput(format!(
+            "embedding dimension mismatch for project '{}' file {}: chunks carry {}-dimensional vectors but the indexing run probed {}",
+            chunks[0].project_id, chunks[0].file_id, first_len, run_dimension
+        )));
+    }
+
     // A recorded dimension of 0 means "not yet detected": the schema
     // default (legacy rows) and the reset applied when the embedding model
-    // changes both leave 0 until the next indexing pass detects the model's
-    // dimension. 0 skips only the recorded-dimension comparison.
+    // changes both leave 0 until an indexing pass detects the model's
+    // dimension. 0 skips only the recorded-dimension comparison; the
+    // pipeline's preparation phase purges and records a dimension before
+    // writing into a formerly unknown space.
     let stored_dimension: i64 = tx
         .query_row(
             "SELECT embedding_dimension FROM projects WHERE id = ?1",
@@ -149,10 +166,11 @@ pub(super) async fn insert_chunks_with_embeddings(
     store: &super::RagStore,
     chunks: &[ChunkRow],
     embeddings: &[Vec<f32>],
+    embedding_dimension: usize,
 ) -> RagResult<()> {
     let conn = store.write_conn().await;
     let tx = conn.unchecked_transaction()?;
-    insert_chunks_with_embeddings_in_tx(&tx, chunks, embeddings, &|| Ok(()))?;
+    insert_chunks_with_embeddings_in_tx(&tx, chunks, embeddings, embedding_dimension, &|| Ok(()))?;
     tx.commit()?;
     Ok(())
 }
@@ -168,9 +186,10 @@ pub(super) fn insert_chunks_with_embeddings_in_tx(
     tx: &rusqlite::Transaction<'_>,
     chunks: &[ChunkRow],
     embeddings: &[Vec<f32>],
+    embedding_dimension: usize,
     check_cancelled: &(dyn Fn() -> RagResult<()> + Send + Sync),
 ) -> RagResult<()> {
-    validate_embedding_shape(tx, chunks, embeddings)?;
+    validate_embedding_shape(tx, chunks, embeddings, embedding_dimension)?;
 
     {
         let mut chunk_stmt = tx.prepare(

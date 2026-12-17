@@ -757,7 +757,7 @@ async fn test_insert_chunks_with_embeddings_batch() {
     let embeddings = vec![e0, e1];
 
     store
-        .insert_chunks_with_embeddings(&chunks, &embeddings)
+        .insert_chunks_with_embeddings(&chunks, &embeddings, 768)
         .await
         .unwrap();
 
@@ -827,7 +827,7 @@ async fn test_replace_file_index_swaps_file_state_atomically() {
         })
         .collect();
     store
-        .insert_chunks_with_embeddings(&old_chunks, &old_embeddings)
+        .insert_chunks_with_embeddings(&old_chunks, &old_embeddings, 768)
         .await
         .unwrap();
 
@@ -851,7 +851,7 @@ async fn test_replace_file_index_swaps_file_state_atomically() {
     let mut new_embedding = vec![0.0f32; 768];
     new_embedding[5] = 1.0;
     store
-        .replace_file_index(&new_file, &[new_chunk], &[new_embedding], &|| Ok(()))
+        .replace_file_index(&new_file, &[new_chunk], &[new_embedding], 768, &|| Ok(()))
         .await
         .unwrap();
 
@@ -924,7 +924,7 @@ async fn test_replace_file_index_rejects_embedding_count_mismatch() {
     let mut old_embedding = vec![0.0f32; 768];
     old_embedding[1] = 1.0;
     store
-        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding])
+        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding], 768)
         .await
         .unwrap();
 
@@ -957,7 +957,7 @@ async fn test_replace_file_index_rejects_embedding_count_mismatch() {
     let mut short_embedding = vec![0.0f32; 768];
     short_embedding[2] = 1.0;
     let result = store
-        .replace_file_index(&new_file, &new_chunks, &[short_embedding], &|| Ok(()))
+        .replace_file_index(&new_file, &new_chunks, &[short_embedding], 768, &|| Ok(()))
         .await;
     let err = result.expect_err("count mismatch must be rejected");
     assert!(
@@ -1018,7 +1018,7 @@ async fn test_replace_file_index_rejects_mismatched_embedding_dimensions() {
     let mut old_embedding = vec![0.0f32; 768];
     old_embedding[1] = 1.0;
     store
-        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding])
+        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding], 768)
         .await
         .unwrap();
 
@@ -1052,7 +1052,9 @@ async fn test_replace_file_index_rejects_mismatched_embedding_dimensions() {
         },
     ];
     let result = store
-        .replace_file_index(&new_file, &[new_chunk(), new_chunk()], &mixed, &|| Ok(()))
+        .replace_file_index(&new_file, &[new_chunk(), new_chunk()], &mixed, 768, &|| {
+            Ok(())
+        })
         .await;
     assert!(
         result.is_err(),
@@ -1064,7 +1066,7 @@ async fn test_replace_file_index_rejects_mismatched_embedding_dimensions() {
     let mut short = vec![0.0f32; 512];
     short[2] = 1.0;
     let result = store
-        .replace_file_index(&new_file, &[new_chunk()], &[short], &|| Ok(()))
+        .replace_file_index(&new_file, &[new_chunk()], &[short], 768, &|| Ok(()))
         .await;
     assert!(
         result.is_err(),
@@ -1076,7 +1078,7 @@ async fn test_replace_file_index_rejects_mismatched_embedding_dimensions() {
     oversized[3] = 1.0;
     oversized.resize(2000, 0.0);
     let result = store
-        .replace_file_index(&new_file, &[new_chunk()], &[oversized], &|| Ok(()))
+        .replace_file_index(&new_file, &[new_chunk()], &[oversized], 768, &|| Ok(()))
         .await;
     assert!(
         result.is_err(),
@@ -1093,6 +1095,168 @@ async fn test_replace_file_index_rejects_mismatched_embedding_dimensions() {
     let chunks = store.get_file_chunks(file_id).await.unwrap();
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].content, "old chunk");
+}
+
+/// A dimension-switching rebuild never writes over the recorded dimension at
+/// the store level: the write path has no exemption, so uniform vectors that
+/// disagree with the recorded dimension are rejected even when they match the
+/// caller's probed dimension. The indexing pipeline handles a legitimate
+/// space change by purging the index and recording the new dimension before
+/// it writes (see the preparation phase), which makes every later write
+/// agree with the record.
+#[tokio::test]
+async fn test_replace_file_index_rejects_foreign_space_without_exemption() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("noflag", "NoFlag", "/tmp/noflag"))
+        .await
+        .unwrap();
+    store.set_embedding_dimension("noflag", 768).await.unwrap();
+
+    let file = FileRecord {
+        id: None,
+        project_id: "noflag".to_string(),
+        relative_path: "src/lib.rs".to_string(),
+        file_hash: "old-hash".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 1,
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let old_chunk = ChunkRow {
+        id: None,
+        project_id: "noflag".to_string(),
+        file_id,
+        chunk_index: 0,
+        content: "old chunk".to_string(),
+        chunk_type: "text".to_string(),
+        language: None,
+        start_line: 1,
+        end_line: 1,
+        metadata: serde_json::json!({}),
+    };
+    let mut old_embedding = vec![0.0f32; 768];
+    old_embedding[1] = 1.0;
+    store
+        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding], 768)
+        .await
+        .unwrap();
+
+    let new_file = FileRecord {
+        file_hash: "new-hash".to_string(),
+        file_size: 20,
+        chunk_count: 1,
+        ..file.clone()
+    };
+    let new_chunk = || RawChunk {
+        content: "rebuilt chunk".to_string(),
+        chunk_type: ChunkType::Text,
+        language: None,
+        start_line: 1,
+        end_line: 2,
+        metadata: serde_json::json!({}),
+    };
+    let mut foreign = vec![0.0f32; 512];
+    foreign[2] = 1.0;
+
+    let result = store
+        .replace_file_index(&new_file, &[new_chunk()], &[foreign], 512, &|| Ok(()))
+        .await;
+    assert!(
+        result.is_err(),
+        "a write into a foreign space must be rejected even when the caller names its own dimension"
+    );
+    let stored = store
+        .get_file_by_path("noflag", "src/lib.rs")
+        .await
+        .unwrap()
+        .expect("file row must survive the rejected write");
+    assert_eq!(
+        stored.file_hash, "old-hash",
+        "the rejected write must not commit its hash"
+    );
+    assert_eq!(
+        store.get_embedding_dimension("noflag").await.unwrap(),
+        768,
+        "the recorded dimension must be untouched by the rejected write"
+    );
+}
+
+/// The purge removes every trace of a project's index state in one
+/// transaction and records the dimension future vectors will belong to, so
+/// a dimension-switching rebuild can start from a clean, consistent space.
+#[tokio::test]
+async fn test_purge_project_index_removes_all_index_state_and_records_dimension() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("purge", "Purge", "/tmp/purge"))
+        .await
+        .unwrap();
+    store.set_embedding_dimension("purge", 768).await.unwrap();
+
+    let file = FileRecord {
+        id: None,
+        project_id: "purge".to_string(),
+        relative_path: "src/lib.rs".to_string(),
+        file_hash: "h".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 1,
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let chunk = ChunkRow {
+        id: None,
+        project_id: "purge".to_string(),
+        file_id,
+        chunk_index: 0,
+        content: "chunk with purgeable terms".to_string(),
+        chunk_type: "text".to_string(),
+        language: None,
+        start_line: 1,
+        end_line: 1,
+        metadata: serde_json::json!({}),
+    };
+    let mut embedding = vec![0.0f32; 768];
+    embedding[1] = 1.0;
+    store
+        .insert_chunks_with_embeddings(&[chunk], &[embedding], 768)
+        .await
+        .unwrap();
+    store
+        .update_project_stats("purge", 1, 1, 10, Some("2024-01-01"))
+        .await
+        .unwrap();
+
+    // Sanity: the state exists and is searchable before the purge.
+    let mut query = vec![0.0f32; 768];
+    query[1] = 1.0;
+    assert!(!store
+        .search_similar("purge", &query, 10, 0.0)
+        .await
+        .unwrap()
+        .is_empty());
+
+    store.purge_project_index("purge", 512).await.unwrap();
+
+    let stored = store.get_file_by_path("purge", "src/lib.rs").await.unwrap();
+    assert!(stored.is_none(), "file rows must be purged");
+    let chunks = store.get_file_chunks(file_id).await.unwrap();
+    assert!(chunks.is_empty(), "chunks must be purged");
+    assert!(
+        store
+            .search_similar("purge", &query, 10, 0.0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "vectors must be purged"
+    );
+    let stats = store.load_corpus_stats("purge").await.unwrap();
+    assert_eq!(stats.doc_count, 0, "corpus statistics must be purged");
+    assert_eq!(
+        store.get_embedding_dimension("purge").await.unwrap(),
+        512,
+        "the purge must record the dimension future vectors will use"
+    );
 }
 
 /// The standalone per-file insert path enforces the same embedding shape
@@ -1132,7 +1296,9 @@ async fn test_insert_chunks_with_embeddings_enforces_shape() {
     };
 
     // Fewer vectors than chunks.
-    let result = store.insert_chunks_with_embeddings(&[chunk(0)], &[]).await;
+    let result = store
+        .insert_chunks_with_embeddings(&[chunk(0)], &[], 768)
+        .await;
     assert!(
         result.is_err(),
         "missing vectors must be rejected, not skipped"
@@ -1140,21 +1306,23 @@ async fn test_insert_chunks_with_embeddings_enforces_shape() {
 
     // More vectors than chunks.
     let two = vec![vec![0.0f32; 768], vec![0.0f32; 768]];
-    let result = store.insert_chunks_with_embeddings(&[chunk(0)], &two).await;
+    let result = store
+        .insert_chunks_with_embeddings(&[chunk(0)], &two, 768)
+        .await;
     assert!(result.is_err(), "extra vectors must be rejected");
 
     // Right count, wrong length for the project's recorded dimension.
     let mut short = vec![0.0f32; 512];
     short[1] = 1.0;
     let result = store
-        .insert_chunks_with_embeddings(&[chunk(0)], &[short])
+        .insert_chunks_with_embeddings(&[chunk(0)], &[short], 768)
         .await;
     assert!(result.is_err(), "dimension drift must be rejected");
 
     // Longer than the vector column width would be silently truncated.
     let oversized = vec![0.0f32; 2000];
     let result = store
-        .insert_chunks_with_embeddings(&[chunk(0)], &[oversized])
+        .insert_chunks_with_embeddings(&[chunk(0)], &[oversized], 768)
         .await;
     assert!(
         result.is_err(),
@@ -1203,7 +1371,7 @@ async fn test_replace_file_index_cancellation_mid_insert_leaves_previous_state()
     let mut old_embedding = vec![0.0f32; 768];
     old_embedding[1] = 1.0;
     store
-        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding])
+        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding], 768)
         .await
         .unwrap();
 
@@ -1240,7 +1408,7 @@ async fn test_replace_file_index_cancellation_mid_insert_leaves_previous_state()
         }
     };
     let result = store
-        .replace_file_index(&new_file, &new_chunks, &new_embeddings, &check)
+        .replace_file_index(&new_file, &new_chunks, &new_embeddings, 768, &check)
         .await;
     assert!(
         matches!(result, Err(musaed_lib::rag::error::RagError::Cancelled(_))),
@@ -1297,7 +1465,7 @@ async fn test_replace_file_index_delete_failure_keeps_previous_state() {
     let mut old_embedding = vec![0.0f32; 768];
     old_embedding[1] = 1.0;
     store
-        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding])
+        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding], 768)
         .await
         .unwrap();
 
@@ -1330,9 +1498,13 @@ async fn test_replace_file_index_delete_failure_keeps_previous_state() {
     let mut new_embedding = vec![0.0f32; 768];
     new_embedding[2] = 1.0;
     let result = store
-        .replace_file_index(&new_file, &[new_chunk()], &[new_embedding.clone()], &|| {
-            Ok(())
-        })
+        .replace_file_index(
+            &new_file,
+            &[new_chunk()],
+            &[new_embedding.clone()],
+            768,
+            &|| Ok(()),
+        )
         .await;
     assert!(
         result.is_err(),
@@ -1367,7 +1539,7 @@ async fn test_replace_file_index_delete_failure_keeps_previous_state() {
             .unwrap();
     }
     store
-        .replace_file_index(&new_file, &[new_chunk()], &[new_embedding], &|| Ok(()))
+        .replace_file_index(&new_file, &[new_chunk()], &[new_embedding], 768, &|| Ok(()))
         .await
         .unwrap();
     let stored = store

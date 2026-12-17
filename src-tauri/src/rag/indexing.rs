@@ -66,7 +66,11 @@ impl<R: tauri::Runtime> PhaseContext<'_, R> {
 
 /// Output of the diff phase — files to index, files to delete, and cached
 /// file contents (avoid re-reading from disk during chunking). Also carries
-/// per-file diff counts so the completion event can report them honestly.
+/// per-file diff counts so the completion event can report them honestly,
+/// and whether the run removes every tracked file while discovery still saw
+/// the directory (so the stored corpus is genuinely replaced rather than
+/// incrementally updated — an empty listing is treated as an unreadable
+/// volume, not as a deletion of everything).
 struct DiffOutput {
     files_to_index: Vec<(String, u64, String)>,
     files_to_delete: Vec<i64>,
@@ -75,6 +79,7 @@ struct DiffOutput {
     files_modified: u64,
     files_unchanged: u64,
     skipped_read_failed: u64,
+    wipes_corpus: bool,
 }
 
 /// Output of the chunk phase — raw chunks grouped by file.
@@ -94,11 +99,17 @@ struct DiffStats {
     files_modified: u64,
     files_unchanged: u64,
     skipped_read_failed: u64,
+    tracked_files: usize,
 }
 
-/// Output of the embed phase — dense vectors for every chunk.
+/// Output of the embed phase — dense vectors for every chunk, plus the
+/// dimension the run validated them against. The store phase enforces the
+/// per-file shape contract against it; the recorded dimension is aligned
+/// with it before any write (preparation phase) and re-stated after the
+/// corpus commits.
 struct EmbedOutput {
     all_embeddings: Vec<Vec<f32>>,
+    dimension: usize,
 }
 
 // ====================== CONFIGURATION ======================
@@ -188,9 +199,10 @@ async fn run_pipeline<R: tauri::Runtime>(ctx: PhaseContext<'_, R>) -> RagResult<
     };
 
     let diff = phase_diff(&ctx, &discovered).await?;
+    let (embedder, embedding_dimension) = phase_prepare_embedding(&ctx, &diff).await?;
     phase_delete_stale(&ctx, &diff.files_to_delete).await?;
     let chunked = phase_chunk(&ctx, &diff).await?;
-    let embedded = phase_embed(&ctx, &chunked).await?;
+    let embedded = phase_embed(&ctx, embedder, embedding_dimension, &chunked).await?;
     let summary = crate::rag::types::IndexSummary {
         files_added: diff.files_added,
         files_modified: diff.files_modified,
@@ -312,6 +324,7 @@ async fn phase_diff<R: tauri::Runtime>(
                 out.files_to_delete.push(*file_id);
             }
         }
+        out.tracked_files = tracked_map.len();
 
         Ok(out)
     })
@@ -330,6 +343,16 @@ async fn phase_diff<R: tauri::Runtime>(
         ),
     );
 
+    // A full corpus replacement is only claimed when discovery actually saw
+    // the project directory: an empty listing can equally mean a transiently
+    // unreadable or unmounted root, and purging a healthy index over a
+    // drifted model on such a guess would destroy data fail-open. With a
+    // non-empty listing, every tracked file being gone means the user really
+    // removed the whole corpus, so the run may rebuild in its own space.
+    let wipes_corpus = !discovered.is_empty()
+        && diff_stats.tracked_files > 0
+        && diff_stats.files_to_delete.len() == diff_stats.tracked_files;
+
     Ok(DiffOutput {
         files_to_index: diff_stats.files_to_index,
         files_to_delete: diff_stats.files_to_delete,
@@ -338,6 +361,7 @@ async fn phase_diff<R: tauri::Runtime>(
         files_modified: diff_stats.files_modified,
         files_unchanged: diff_stats.files_unchanged,
         skipped_read_failed: diff_stats.skipped_read_failed,
+        wipes_corpus,
     })
 }
 
@@ -457,20 +481,48 @@ async fn phase_chunk<R: tauri::Runtime>(
 
 // ====================== PHASE 5: EMBED ======================
 
-/// Generate embeddings for all chunks via the Ollama embedder.
-/// Detects the embedding dimension on the first run and stores it.
-async fn phase_embed<R: tauri::Runtime>(
+/// Probe the embedding model and validate the detected dimension before the
+/// pipeline mutates any state.
+///
+/// This runs ahead of stale-file deletion so a rejected model costs the run
+/// nothing: no deletions, no hash writes, and no recorded-dimension change.
+/// Validation mirrors the write-time shape contract: zero-dimension output
+/// is a broken server (transient), an output wider than the vector column
+/// is an incompatible model (permanent), and a recorded dimension that
+/// differs from the probe means the run cannot write without mixing vector
+/// spaces.
+///
+/// When the index holds chunks whose space does not match the probe
+/// (recorded dimension differs, or is 0 — unknown, for legacy rows), only a
+/// run that rebuilds the corpus from scratch may proceed: a forced run
+/// re-embeds every file, and a run whose diff removes every tracked file
+/// deletes the whole stored corpus. Both purge the index and record the
+/// probed dimension up front, in one transaction, so no intermediate state
+/// ever holds vectors from two spaces and every later write is validated
+/// against the freshly recorded dimension. Any other run fails with the
+/// re-index remedy.
+///
+/// An empty index records the validated dimension immediately: there are no
+/// vectors the recorded value would have to describe, and every vector this
+/// run stores (if any) will carry it.
+///
+/// The (base URL, model) scope of the query-embedding cache is dropped when
+/// the run records a different space than the one previously recorded:
+/// cached vectors may predate a dimension change of the same model name,
+/// and serving one to the search path would defeat the recorded-dimension
+/// check there (or answer with a vector from the wrong space). A run that
+/// confirms the already-recorded space leaves the cache alone.
+async fn phase_prepare_embedding<R: tauri::Runtime>(
     ctx: &PhaseContext<'_, R>,
-    chunked: &ChunkOutput,
-) -> RagResult<EmbedOutput> {
+    diff: &DiffOutput,
+) -> RagResult<(OllamaEmbedder, usize)> {
+    ctx.check_cancelled()?;
+
     ctx.emit(
         IndexPhase::EmbeddingChunks,
         0,
-        chunked.total_chunks,
-        format!(
-            "Embedding {} chunks via {}...",
-            chunked.total_chunks, ctx.embedding_model
-        ),
+        1,
+        format!("Validating embedding model '{}'...", ctx.embedding_model),
     );
 
     let mut embedder = OllamaEmbedder::new(ctx.base_url, ctx.embedding_model);
@@ -481,6 +533,7 @@ async fn phase_embed<R: tauri::Runtime>(
             e, ctx.embedding_model
         )));
     }
+    ctx.check_cancelled()?;
 
     let dimension = embedder.dimension().unwrap_or(768);
     if dimension == 0 {
@@ -502,10 +555,72 @@ async fn phase_embed<R: tauri::Runtime>(
             ctx.embedding_model, dimension, MAX_EMBEDDING_DIMENSION
         )));
     }
+    let mut dimension_changed = false;
     {
-        let s = ctx.store.write().await;
-        s.set_embedding_dimension(ctx.project_id, dimension).await?;
+        let s = ctx.store.read().await;
+        let stats = s.get_project_stats(ctx.project_id).await?;
+        let recorded_dimension = stats.embedding_dimension;
+
+        if stats.chunk_count > 0 && recorded_dimension != dimension {
+            if ctx.force || diff.wipes_corpus {
+                // The whole corpus is rebuilt in the probed space: purge the
+                // old vectors, chunks, and file rows and record the new
+                // dimension in one transaction, so the store phase writes
+                // into a clean, matching space and a failure partway leaves
+                // an empty index instead of a mixed one.
+                drop(s);
+                let s = ctx.store.write().await;
+                s.purge_project_index(ctx.project_id, dimension).await?;
+                dimension_changed = true;
+            } else if recorded_dimension == 0 {
+                return Err(RagError::Config(format!(
+                    "the index of project '{}' was built by an older version and its vector space is unknown; re-index the project to rebuild it with model '{}'",
+                    ctx.project_id, ctx.embedding_model
+                )));
+            } else {
+                return Err(RagError::Config(format!(
+                    "embedding model '{}' now produces {}-dimensional vectors, but the project's index was built with {}-dimensional vectors; re-index the project to rebuild it in the new vector space",
+                    ctx.embedding_model, dimension, recorded_dimension
+                )));
+            }
+        } else if stats.chunk_count == 0 {
+            drop(s);
+            let s = ctx.store.write().await;
+            s.set_embedding_dimension(ctx.project_id, dimension).await?;
+            dimension_changed = recorded_dimension != dimension;
+        }
     }
+
+    // Only an actual change of the recorded space invalidates the (base
+    // URL, model) scope of the query-embedding cache: entries cached for the
+    // unchanged space are still valid, and dropping them on every run would
+    // cost a fresh Ollama round-trip per query after routine re-indexes. A
+    // failing run never reaches this point, so the cache of the still-
+    // recorded space stays usable for it.
+    if dimension_changed {
+        OllamaEmbedder::clear_query_cache_for(ctx.base_url, ctx.embedding_model);
+    }
+
+    Ok((embedder, dimension))
+}
+
+/// Generate embeddings for all chunks with the embedder prepared by
+/// [`phase_prepare_embedding`].
+async fn phase_embed<R: tauri::Runtime>(
+    ctx: &PhaseContext<'_, R>,
+    mut embedder: OllamaEmbedder,
+    embedding_dimension: usize,
+    chunked: &ChunkOutput,
+) -> RagResult<EmbedOutput> {
+    ctx.emit(
+        IndexPhase::EmbeddingChunks,
+        0,
+        chunked.total_chunks,
+        format!(
+            "Embedding {} chunks via {}...",
+            chunked.total_chunks, ctx.embedding_model
+        ),
+    );
 
     let all_chunk_texts: Vec<String> = chunked
         .all_raw_chunks
@@ -538,7 +653,10 @@ async fn phase_embed<R: tauri::Runtime>(
 
     ctx.check_cancelled()?;
 
-    Ok(EmbedOutput { all_embeddings })
+    Ok(EmbedOutput {
+        all_embeddings,
+        dimension: embedding_dimension,
+    })
 }
 
 // ====================== PHASE 6: STORE ======================
@@ -560,6 +678,15 @@ async fn phase_embed<R: tauri::Runtime>(
 /// problem — so the phase aborts before any file is written and is
 /// classified as a transient embedding failure, letting the indexing
 /// service's in-run retry simply re-embed.
+///
+/// Overlapping runs on one project are serialized at the service layer (one
+/// abort handle per project, cancelled-and-replaced on a new start). Should
+/// two runs still interleave, the per-file shape validation is the second
+/// line of defense: every file's vectors are checked inside its transaction
+/// against this run's probed dimension and the project's currently recorded
+/// dimension — which a dimension-switching run purges and re-records before
+/// it writes — so a stale run fails cleanly instead of committing into a
+/// foreign space.
 async fn phase_store<R: tauri::Runtime>(
     ctx: &PhaseContext<'_, R>,
     discovered: &[crate::rag::ignore::DiscoveredFile],
@@ -631,8 +758,19 @@ async fn phase_store<R: tauri::Runtime>(
             // not at all. A failure rolls the hash write back too, so the
             // next indexing pass still sees the file as changed and retries
             // it instead of skipping a hash-matched file with stale chunks.
+            // The embedding shape contract is checked inside the same
+            // transaction against this run's probed dimension and the
+            // project's recorded dimension — which the preparation phase
+            // aligned before any write — so a stale or interleaved run fails
+            // cleanly instead of committing into a foreign space.
             if let Err(e) = s
-                .replace_file_index(&file_record, chunks, embeddings, &|| ctx.check_cancelled())
+                .replace_file_index(
+                    &file_record,
+                    chunks,
+                    embeddings,
+                    embedded.dimension,
+                    &|| ctx.check_cancelled(),
+                )
                 .await
             {
                 // The propagated error is often a bare SQLite message; name
@@ -664,7 +802,14 @@ async fn phase_store<R: tauri::Runtime>(
         }
     }
 
-    // Final stats update under its own short-lived write guard.
+    // Final stats update under its own short-lived write guard. The
+    // recorded embedding dimension is re-stated ONLY when it reads as
+    // unknown (0): that means a model change wiped the index mid-run while
+    // this run kept committing its own probed space, and the record must
+    // describe those vectors again. Any other recorded value belongs either
+    // to this run (already aligned in the preparation phase) or to a newer
+    // superseding run that purged and recorded its own space — overwriting
+    // the latter from a superseded run would misdescribe its corpus.
     {
         let s = ctx.store.write().await;
         let file_count = discovered.len() as u64;
@@ -677,6 +822,10 @@ async fn phase_store<R: tauri::Runtime>(
             Some(&chrono::Utc::now().to_rfc3339()),
         )
         .await?;
+        if stats.embedding_dimension == 0 {
+            s.set_embedding_dimension(ctx.project_id, embedded.dimension)
+                .await?;
+        }
     }
 
     Ok(())

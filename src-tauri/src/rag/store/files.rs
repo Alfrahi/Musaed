@@ -67,14 +67,16 @@ fn upsert_file_in_tx(tx: &rusqlite::Transaction<'_>, file: &FileRecord) -> RagRe
 /// The stored chunk count is derived from `chunks` rather than taken from
 /// `file.chunk_count`, so the row always agrees with the rows committed in
 /// the same transaction. The full embedding-shape contract (one vector per
-/// chunk, uniform length, column width, project dimension) is enforced by
-/// the shared insert validation inside this same transaction, so a
-/// mismatching unit is rejected before anything commits.
+/// chunk, uniform length, column width, the calling run's probed dimension,
+/// and the project's recorded dimension) is enforced by the shared insert
+/// validation inside this same transaction, so a mismatching unit is
+/// rejected before anything commits.
 pub(super) async fn replace_file_index(
     store: &super::RagStore,
     file: &FileRecord,
     chunks: &[RawChunk],
     embeddings: &[Vec<f32>],
+    embedding_dimension: usize,
     check_cancelled: &(dyn Fn() -> RagResult<()> + Send + Sync),
 ) -> RagResult<()> {
     // Checked before the connection is taken so the cheapest rejection —
@@ -117,7 +119,13 @@ pub(super) async fn replace_file_index(
             metadata: chunk.metadata.clone(),
         })
         .collect();
-    insert_chunks_with_embeddings_in_tx(&tx, &chunk_rows, embeddings, check_cancelled)?;
+    insert_chunks_with_embeddings_in_tx(
+        &tx,
+        &chunk_rows,
+        embeddings,
+        embedding_dimension,
+        check_cancelled,
+    )?;
 
     tx.commit()?;
     Ok(())
@@ -348,6 +356,7 @@ mod tests {
             &store,
             std::slice::from_ref(&old_chunk),
             std::slice::from_ref(&embedding),
+            768,
         )
         .await
         .unwrap();

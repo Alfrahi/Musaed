@@ -5,7 +5,7 @@
 
 use crate::rag::bm25::BM25;
 use crate::rag::embedder::OllamaEmbedder;
-use crate::rag::error::RagResult;
+use crate::rag::error::{RagError, RagResult};
 use crate::rag::store::RagStore;
 use crate::rag::types::SearchResult;
 use std::sync::Arc;
@@ -50,6 +50,16 @@ fn hybrid_score(vector_score: f32, bm25_score: f32) -> f32 {
 
 // ====================== SEARCH ENGINE ======================
 
+/// The reason a query vector cannot share the project's vector space.
+enum DimensionConflict {
+    /// Chunks exist but no dimension is recorded (rows written before
+    /// dimension tracking): the stored space is unknowable, and the write
+    /// path refuses it for the same reason.
+    UnknownSpace,
+    /// A dimension is recorded and the query's width differs from it.
+    WidthMismatch { recorded: usize, actual: usize },
+}
+
 pub struct RagSearchEngine;
 
 impl RagSearchEngine {
@@ -77,7 +87,7 @@ impl RagSearchEngine {
         // Embed the query via Ollama (no store lock held across this network
         // call).
         let embedder = OllamaEmbedder::new(base_url, embedding_model);
-        let query_embedding = embedder.embed_query(query).await?;
+        let mut query_embedding = embedder.embed_query(query).await?;
 
         // Vector search in SQLite — brief read guard only for the vector
         // lookup; the BM25 rerank below runs on the owned candidate list
@@ -88,27 +98,74 @@ impl RagSearchEngine {
         // vector window are rescued into the hybrid pool here (RAG R1).
         let candidates = {
             let s = store.read().await;
-            let mut pool = s
-                .search_similar(project_id, &query_embedding, top_k * 2, threshold)
-                .await?;
 
-            match s.search_lexical(project_id, query, top_k * 2).await {
-                Ok(lexical) => {
-                    for hit in lexical {
-                        // Keep the strong vector score on overlap; lexical-only
-                        // candidates keep their FTS5 rank-derived score so the
-                        // rescue leg is not capped at 0.4·BM25norm (RAG R1).
-                        if !pool.iter().any(|c| c.chunk_id == hit.chunk_id) {
-                            pool.push(hit);
+            // The query and the stored vectors must come from the same
+            // space. Stored vectors always carry the project's recorded
+            // dimension — the indexing pipeline aligns the record before it
+            // writes, and validates every write against it — so a model
+            // that changed its output width under the same name would
+            // otherwise produce plausible-looking distances across
+            // mismatched spaces and silently degrade every ranking. This
+            // mirrors the indexing-side guard (same remedy), and only fires
+            // when the index actually holds chunks — an empty or
+            // never-indexed project has no space to mismatch. Both search
+            // entry points (search and context assembly) route through here.
+            match Self::query_dimension_conflict(&s, project_id, &query_embedding).await? {
+                // An unknown recorded space cannot be resolved by re-embedding
+                // the query — only a re-index can — so fail without the
+                // cache-clear retry.
+                Some(DimensionConflict::UnknownSpace) => {
+                    return Err(Self::dimension_conflict_error(
+                        project_id,
+                        embedding_model,
+                        &DimensionConflict::UnknownSpace,
+                    ))
+                }
+                // The query vector may be a cache entry from before the
+                // model's output changed (cache keys carry no dimension).
+                // Drop this scope's cached vectors and re-embed once — with
+                // the store guard released, since this is a network call —
+                // before rejecting, so a rolled-back model whose fresh
+                // output matches the recorded dimension still gets served.
+                Some(DimensionConflict::WidthMismatch { .. }) => {
+                    drop(s);
+                    OllamaEmbedder::clear_query_cache_for(base_url, embedding_model);
+                    query_embedding = embedder.embed_query(query).await?;
+
+                    let s = store.read().await;
+                    match Self::query_dimension_conflict(&s, project_id, &query_embedding).await? {
+                        Some(conflict) => {
+                            return Err(Self::dimension_conflict_error(
+                                project_id,
+                                embedding_model,
+                                &conflict,
+                            ))
+                        }
+                        None => {
+                            Self::gather_candidates(
+                                &s,
+                                project_id,
+                                query,
+                                &query_embedding,
+                                top_k,
+                                threshold,
+                            )
+                            .await?
                         }
                     }
                 }
-                Err(e) => {
-                    // Lexical leg is additive — vector-only search still works.
-                    tracing::warn!("RAG Search: lexical candidate lookup failed: {}", e);
+                None => {
+                    Self::gather_candidates(
+                        &s,
+                        project_id,
+                        query,
+                        &query_embedding,
+                        top_k,
+                        threshold,
+                    )
+                    .await?
                 }
             }
-            pool
         };
 
         tracing::debug!("RAG Search: found {} vector candidates", candidates.len());
@@ -185,6 +242,84 @@ impl RagSearchEngine {
 
         // Return top_k results
         Ok(reranked.into_iter().take(top_k).collect())
+    }
+
+    /// Returns the conflict that makes the query vector unable to share a
+    /// vector space with the project's stored vectors: chunks exist and
+    /// either no dimension is recorded for them (unknown legacy space) or
+    /// the recorded one differs from the query's width.
+    async fn query_dimension_conflict(
+        s: &RagStore,
+        project_id: &str,
+        query_embedding: &[f32],
+    ) -> RagResult<Option<DimensionConflict>> {
+        let stats = s.get_project_stats(project_id).await?;
+        if stats.chunk_count == 0 {
+            return Ok(None);
+        }
+        if stats.embedding_dimension == 0 {
+            return Ok(Some(DimensionConflict::UnknownSpace));
+        }
+        if stats.embedding_dimension != query_embedding.len() {
+            return Ok(Some(DimensionConflict::WidthMismatch {
+                recorded: stats.embedding_dimension,
+                actual: query_embedding.len(),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// The user-facing error for a query that cannot share the index's
+    /// vector space. Both variants are permanent: retrying cannot change
+    /// the recorded space, only a re-index can.
+    fn dimension_conflict_error(
+        project_id: &str,
+        embedding_model: &str,
+        conflict: &DimensionConflict,
+    ) -> RagError {
+        match conflict {
+            DimensionConflict::UnknownSpace => RagError::Config(format!(
+                "the index of project '{}' was built by an older version and its vector space is unknown; re-index the project to rebuild it with model '{}'",
+                project_id, embedding_model
+            )),
+            DimensionConflict::WidthMismatch { recorded, actual } => RagError::Config(format!(
+                "embedding model '{}' produces {}-dimensional query vectors, but the project's index was built with {}-dimensional vectors; re-index the project to rebuild it in the new vector space",
+                embedding_model, actual, recorded
+            )),
+        }
+    }
+
+    /// Pull the vector-leg candidates and the corpus-wide lexical rescue
+    /// candidates under one read-guard scope.
+    async fn gather_candidates(
+        s: &RagStore,
+        project_id: &str,
+        query: &str,
+        query_embedding: &[f32],
+        top_k: usize,
+        threshold: f32,
+    ) -> RagResult<Vec<SearchResult>> {
+        let mut pool = s
+            .search_similar(project_id, query_embedding, top_k * 2, threshold)
+            .await?;
+
+        match s.search_lexical(project_id, query, top_k * 2).await {
+            Ok(lexical) => {
+                for hit in lexical {
+                    // Keep the strong vector score on overlap; lexical-only
+                    // candidates keep their FTS5 rank-derived score so the
+                    // rescue leg is not capped at 0.4·BM25norm (RAG R1).
+                    if !pool.iter().any(|c| c.chunk_id == hit.chunk_id) {
+                        pool.push(hit);
+                    }
+                }
+            }
+            Err(e) => {
+                // Lexical leg is additive — vector-only search still works.
+                tracing::warn!("RAG Search: lexical candidate lookup failed: {}", e);
+            }
+        }
+        Ok(pool)
     }
 }
 

@@ -223,6 +223,55 @@ pub(super) async fn set_status(
     Ok(())
 }
 
+/// Delete every vector, chunk, file row, and corpus statistic for a project
+/// inside the caller's transaction. Vectors have no foreign key on chunks,
+/// so they must go first; file rows must go with the chunks or a later
+/// non-forced pass would see unchanged hashes and skip rebuilding them.
+/// Callers decide what else to reset (status, counters, recorded dimension).
+pub(super) fn purge_project_index_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: &str,
+) -> RagResult<()> {
+    tx.execute(
+        "DELETE FROM vec_chunks WHERE chunk_id IN (SELECT id FROM chunks WHERE project_id = ?1)",
+        rusqlite::params![project_id],
+    )?;
+    tx.execute(
+        "DELETE FROM chunks WHERE project_id = ?1",
+        rusqlite::params![project_id],
+    )?;
+    tx.execute(
+        "DELETE FROM files WHERE project_id = ?1",
+        rusqlite::params![project_id],
+    )?;
+    clear_project_stats(tx, project_id)?;
+    Ok(())
+}
+
+/// Purge a project's whole index state and record `embedding_dimension` as
+/// the space all future vectors will belong to, in one transaction.
+///
+/// Used when an indexing run rebuilds the corpus in a vector space that
+/// differs from the recorded one (a dimension change under the same model
+/// name, or a legacy index with no usable recorded dimension): purging up
+/// front means no intermediate state ever mixes vector spaces, and every
+/// later write is validated against the freshly recorded dimension.
+pub(super) async fn purge_project_index(
+    store: &super::RagStore,
+    id: &str,
+    embedding_dimension: usize,
+) -> RagResult<()> {
+    let conn = store.write_conn().await;
+    let tx = conn.unchecked_transaction()?;
+    purge_project_index_in_tx(&tx, id)?;
+    tx.execute(
+        "UPDATE projects SET embedding_dimension = ?1 WHERE id = ?2",
+        rusqlite::params![embedding_dimension as i64, id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Update the embedding model for a project.
 ///
 /// When the model actually changes, ALL index data for the project is wiped
@@ -252,23 +301,7 @@ pub(super) async fn update_embedding_model(
 
     let tx = conn.transaction()?;
 
-    // Wipe vectors (no FK on vec_chunks — must go first)
-    tx.execute(
-        "DELETE FROM vec_chunks WHERE chunk_id IN (SELECT id FROM chunks WHERE project_id = ?1)",
-        rusqlite::params![id],
-    )?;
-    // Chunk + file rows (the diff map must be emptied or a subsequent index
-    // would see unchanged hashes and store zero new chunks)
-    tx.execute(
-        "DELETE FROM chunks WHERE project_id = ?1",
-        rusqlite::params![id],
-    )?;
-    tx.execute(
-        "DELETE FROM files WHERE project_id = ?1",
-        rusqlite::params![id],
-    )?;
-    // Remove corpus stats for the wiped chunks.
-    clear_project_stats(&tx, id)?;
+    purge_project_index_in_tx(&tx, id)?;
     // Reset model + index state so a reindex is forced. embedding_dimension
     // goes back to 0 (= unknown) as well: the wiped vectors belonged to the
     // old model's space, and the recorded dimension is treated as

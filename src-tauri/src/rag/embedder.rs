@@ -83,6 +83,23 @@ pub struct OllamaEmbedder {
 }
 
 impl OllamaEmbedder {
+    /// Drop the cached query embeddings for one base URL and model.
+    ///
+    /// Cache entries are keyed by base URL, model name, and input text — the
+    /// key carries no notion of the model's output dimension, so entries
+    /// produced by one dimension of a model keep serving hits after the
+    /// model's output changes under the same name. Clearing the
+    /// (base URL, model) scope once that scope's current output has been
+    /// validated forces later query embeddings for it to be freshly
+    /// generated, without evicting the entries of other scopes.
+    pub fn clear_query_cache_for(base_url: &str, model: &str) {
+        let prefix = format!("{}\u{1f}{}\u{1f}", base_url, model);
+        query_embed_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|key, _| !key.starts_with(&prefix));
+    }
+
     pub fn new(base_url: &str, model: &str) -> Self {
         Self {
             base_url: base_url.to_string(),
@@ -427,5 +444,57 @@ mod tests {
         assert!(!needs_prefix("bge-m3"));
         assert!(!needs_prefix("mxbai-embed-large"));
         assert!(!needs_prefix("all-MiniLM-L6-v2"));
+    }
+
+    // A stand-in /api/embed that counts requests and answers every input
+    // with a fixed 8-dimensional vector.
+    #[tokio::test]
+    async fn cleared_query_cache_scope_forces_a_fresh_embedding_round_trip() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/api/embed")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |req| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let parsed: serde_json::Value = req
+                    .utf8_lossy_body()
+                    .ok()
+                    .and_then(|b| serde_json::from_str(&b).ok())
+                    .unwrap_or_else(|| serde_json::json!({"input": []}));
+                let count = parsed["input"]
+                    .as_array()
+                    .map(|a| a.len())
+                    .unwrap_or(1)
+                    .max(1);
+                let embeddings: Vec<Vec<f32>> = (0..count).map(|_| vec![0.5f32; 8]).collect();
+                serde_json::json!({ "embeddings": embeddings })
+                    .to_string()
+                    .into_bytes()
+            })
+            .create_async()
+            .await;
+
+        let url = server.url().trim_end_matches('/').to_string();
+        let embedder = OllamaEmbedder::new(&url, "test-model");
+        let first = embedder.embed_query("same text").await.unwrap();
+        // The identical repeat is answered from the cache.
+        let second = embedder.embed_query("same text").await.unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a repeated query must be served from the cache"
+        );
+
+        OllamaEmbedder::clear_query_cache_for(&url, "test-model");
+        let _ = embedder.embed_query("same text").await.unwrap();
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a cleared cache scope must force a fresh server round-trip"
+        );
     }
 }
