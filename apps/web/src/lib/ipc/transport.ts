@@ -1,55 +1,26 @@
 import { z } from 'zod';
 import {
-  type ApiResponse,
-  OllamaModelSchema,
-  OllamaHealthSchema,
-  ModelValidationSchema,
-  ModelNameSchema,
-  RequestIdSchema,
-  LanguageSchema,
-  IpcChatMessageSchema,
-  ChatOptionsSchema,
   LogEntrySchema,
   LogClearTokenSchema,
   VALIDATION_LIMITS,
-  RagProjectSchema,
-  ChunkRecordSchema,
-  FileRecordSchema,
   RAG_VALIDATION_LIMITS,
   MAX_FILE_PATH_LEN,
   sanitizeError,
   IpcError,
+  BackendErrorSchema,
   BackendErrorCode,
   COMMAND_VERSIONS,
-  MessageSchema,
   type CommandName,
   type CommandMap,
-  AssembledContextSchema,
-  ConversationSchema,
-  MessageSearchResultSchema,
   // Structured logging types
-  TraceEntryInputSchema,
-  TraceContextSchema,
   type TraceEntryInput,
   IPC_LATENCY_BUDGETS,
   type IpcCallStat,
   type IpcStats,
-  // Migration contracts
-  RunMigrationsRequestSchema,
-  RunMigrationsResponseSchema,
-  MigrationStatusSchema,
-  MigrationInfoSchema,
   // Context menu contracts
-  ContextMenuKindSchema,
-  ContextMenuResponseSchema,
   ContextMenuLabelsSchema,
-  // System tray contracts
-  BackgroundTasksResponseSchema,
+  // Menu bar contracts
   MenuBarLabelsSchema,
-  // Metrics contracts
-  MetricsSnapshotSchema,
-  // Dialog contracts
-  DialogKindSchema,
 } from '@musaed/contracts';
 import toast from 'react-hot-toast';
 import { translate, getActiveLanguage } from '@/lib/i18n';
@@ -57,6 +28,7 @@ import { config } from '@/lib/config';
 import { isValidOllamaUrl, sanitizeOllamaUrl } from '@/lib/url-allowlist';
 import { generateTraceId } from '@/lib/trace-id';
 import { checkIsTauri } from '@/lib/tauri-detection';
+import { utf8ByteLength } from '@/lib/utils';
 import {
   ipcStats,
   IPC_VIOLATION_HISTORY_MAX,
@@ -184,7 +156,11 @@ if (typeof window !== 'undefined') {
  *
  * All Tauri IPC must route through this file. The bridge provides:
  * - Type-safe command dispatch via CommandMap
- * - Input/output validation using Zod schemas
+ * - Structural input checks (field presence, primitive types, cheap length
+ *   bounds) that reject obvious garbage before the IPC boundary
+ * - Envelope-shape validation of responses; the `data` payload itself is
+ *   trusted from serde and the Rust command structs, which are the
+ *   authoritative validators for domain shapes, ranges, and semantics
  * - URL security validation for Ollama endpoints
  * - Error sanitization to prevent data leakage
  * - Contract registry guard (COMMAND_VERSIONS) — development-mode check that
@@ -194,67 +170,210 @@ if (typeof window !== 'undefined') {
  *   `packages/contracts/src/command-versions.ts` at CI time.
  */
 
-const voidSchema = z.preprocess((val) => (val === null ? undefined : val), z.void());
+/**
+ * Envelope shape returned by every Rust command (`ApiResponse<T>` in
+ * `src-tauri/src/payloads/envelope.rs`). The transport validates only this
+ * wrapper — `success`, the optional `data` payload, and the optional
+ * structured `error` — because serde and the Rust command structs already
+ * guarantee the shape of `data` itself.
+ */
+const IpcResponseEnvelopeSchema = z.object({
+  success: z.boolean(),
+  data: z.unknown().optional(),
+  error: BackendErrorSchema.nullish(),
+});
+
+type IpcResponseEnvelope = z.infer<typeof IpcResponseEnvelopeSchema>;
+
+// ============================================================================
+// Structural input checks
+// ============================================================================
 
 /**
- * Maps command names to Zod schemas that validate the input arguments.
- * Entries are undefined when no validation is needed (e.g., empty object args).
+ * Structural gate for a chat message in the model-request payload. Only
+ * field presence, primitive types, and cheap length bounds are checked
+ * here; role vocabulary and content/image limits are enforced by the
+ * backend (`validate_chat_message` + serde deserialization).
+ */
+const StructuralChatMessageSchema = z.object({
+  role: z.string().min(1),
+  content: z
+    .string()
+    .refine(
+      (s) => utf8ByteLength(s) <= VALIDATION_LIMITS.MAX_MESSAGE_CONTENT_LEN,
+      'Message content exceeds size limit'
+    ),
+  images: z
+    .array(z.string().max(VALIDATION_LIMITS.MAX_IMAGE_B64_LEN))
+    .max(VALIDATION_LIMITS.MAX_IMAGES_PER_MESSAGE)
+    .optional(),
+});
+
+/**
+ * Structural gate for the sampling-options bag. The backend owns the
+ * allowed ranges for every parameter (`validate_chat_options`).
+ */
+const StructuralChatOptionsSchema = z.object({
+  temperature: z.number().optional(),
+  topK: z.number().int().optional(),
+  topP: z.number().optional(),
+  numPredict: z.number().int().optional(),
+  numCtx: z.number().int().optional(),
+  stop: z
+    .array(z.string().max(VALIDATION_LIMITS.MAX_STOP_SEQUENCE_LEN))
+    .max(VALIDATION_LIMITS.MAX_STOP_SEQUENCES)
+    .optional(),
+});
+
+/**
+ * Structural gate for a persisted chat message. Only the serde-required
+ * core is checked (id/role/content/timestamp); optional metadata fields
+ * pass through to the backend, whose `validate_message` owns their
+ * constraints. The content cap is measured in UTF-8 bytes like the
+ * backend's limit, so oversized payloads are blocked before IPC
+ * serialization regardless of script; the persistence wrapper reports a
+ * locally blocked save as a failure, so the user still sees the same
+ * save-failed feedback the backend rejection path produces.
+ */
+const StructuralMessageSchema = z.object({
+  id: z.string().min(1),
+  role: z.string().min(1),
+  content: z
+    .string()
+    .refine(
+      (s) => utf8ByteLength(s) <= VALIDATION_LIMITS.MAX_MESSAGE_CONTENT_LEN,
+      'Message content exceeds size limit'
+    ),
+  timestamp: z.number(),
+});
+
+/**
+ * Structural gate for a conversation payload. Field names and requiredness
+ * mirror the backend `Conversation` serde struct; ranges, id formats, and
+ * per-message constraints are the backend's job (`validate_conversation`).
+ */
+const StructuralConversationSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  model: z.string(),
+  settings: z.object({
+    temperature: z.number(),
+    topK: z.number().int(),
+    topP: z.number(),
+    numPredict: z.number().int(),
+    numCtx: z.number().int(),
+    stop: z.array(z.string()),
+    systemPrompt: z.string(),
+    ollamaUrl: z.string(),
+    language: z.string(),
+    theme: z.string(),
+    hasDetectedLanguage: z.boolean(),
+    enterToSend: z.boolean(),
+    chatRetentionDays: z.number().int(),
+    enableLatex: z.boolean(),
+    enableMermaid: z.boolean(),
+    density: z.number(),
+    sidebarWidth: z.number().int(),
+    sidebarCollapsed: z.boolean(),
+    showTokenIndicator: z.boolean(),
+    closeToTray: z.boolean(),
+  }),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  messages: z.array(StructuralMessageSchema).max(VALIDATION_LIMITS.MAX_MESSAGES_COUNT),
+});
+
+/**
+ * Structural gate for a trace entry. The backend re-validates the UUID
+ * trace-id format, lengths, and context-field constraints
+ * (`validate_trace_input`).
+ */
+const StructuralTraceInputSchema = z.object({
+  traceId: z.string().min(1),
+  feature: z.string().min(1),
+  action: z.string().min(1),
+  level: z.string().min(1),
+  message: z.string().max(VALIDATION_LIMITS.MAX_TRACE_MESSAGE_LEN),
+});
+
+/**
+ * Model-name gate shared by the commands that address a model. The backend
+ * owns the character-set rule (`is_valid_model_name`); locally only
+ * presence and a cheap length bound are enforced.
+ */
+const StructuralModelNameSchema = z.string().min(1).max(VALIDATION_LIMITS.MAX_MODEL_NAME_LEN);
+
+/**
+ * Maps command names to structural Zod checks for the input arguments.
+ *
+ * These are pass/fail gates only: they pin field presence, primitive types,
+ * and cheap length bounds so obviously malformed payloads are rejected
+ * before the IPC boundary with a translated toast. Range, format, and
+ * semantic validation stays with the backend (generated limits +
+ * per-domain validators), which also re-checks everything structurally
+ * rejected here. The original arguments — already type-checked against
+ * `CommandMap` at the facade layer — are forwarded verbatim; the parsed
+ * result is never substituted.
+ *
+ * Entries are `undefined` when a command takes no user-facing arguments.
  */
 const CommandInputSchemas: {
-  [K in keyof CommandMap]: z.ZodType<CommandMap[K]['args']> | undefined;
+  [K in keyof CommandMap]: z.ZodTypeAny | undefined;
 } = {
   cmd_ollama_get_models: undefined,
   cmd_ollama_chat: z.object({
     baseUrl: z.string(),
-    model: ModelNameSchema,
+    model: StructuralModelNameSchema,
     messages: z
-      .array(IpcChatMessageSchema)
+      .array(StructuralChatMessageSchema)
       .max(VALIDATION_LIMITS.MAX_MESSAGES_COUNT, 'Too many messages'),
-    options: ChatOptionsSchema,
-    requestId: RequestIdSchema,
+    options: StructuralChatOptionsSchema,
+    requestId: z.string().min(1).max(VALIDATION_LIMITS.MAX_REQUEST_ID_LEN),
   }),
-  cmd_ollama_abort_chat: z.object({ requestId: RequestIdSchema }),
-  cmd_ollama_delete_model: z.object({ baseUrl: z.string(), name: ModelNameSchema }),
-  cmd_ollama_pull_model: z.object({ baseUrl: z.string(), name: ModelNameSchema }),
-  cmd_ollama_abort_pull: z.object({ name: ModelNameSchema }),
+  cmd_ollama_abort_chat: z.object({
+    requestId: z.string().min(1).max(VALIDATION_LIMITS.MAX_REQUEST_ID_LEN),
+  }),
+  cmd_ollama_delete_model: z.object({ baseUrl: z.string(), name: StructuralModelNameSchema }),
+  cmd_ollama_pull_model: z.object({ baseUrl: z.string(), name: StructuralModelNameSchema }),
+  cmd_ollama_abort_pull: z.object({ name: StructuralModelNameSchema }),
   cmd_ollama_check_health: undefined,
   cmd_ollama_verify_service: undefined,
-  cmd_ollama_validate_model: z.object({ baseUrl: z.string(), name: ModelNameSchema }),
+  cmd_ollama_validate_model: z.object({ baseUrl: z.string(), name: StructuralModelNameSchema }),
   cmd_ollama_generate_title: z.object({
     baseUrl: z.string(),
-    model: ModelNameSchema,
+    model: StructuralModelNameSchema,
     userMessage: z
       .string()
       .max(VALIDATION_LIMITS.MAX_TITLE_INPUT_LEN, 'userMessage exceeds size limit'),
     assistantMessage: z
       .string()
       .max(VALIDATION_LIMITS.MAX_TITLE_INPUT_LEN, 'assistantMessage exceeds size limit'),
-    language: LanguageSchema,
+    language: z.string().min(1),
   }),
   cmd_logs_append: z.object({ entry: LogEntrySchema }),
   cmd_logs_request_clear_token: undefined,
   cmd_logs_clear: z.object({ token: LogClearTokenSchema }),
 
   // Tracing command input schemas
-  cmd_trace_append: z.object({ input: TraceEntryInputSchema }),
+  cmd_trace_append: z.object({ input: StructuralTraceInputSchema }),
   cmd_trace_start: z.object({
-    traceId: z.string().uuid('Invalid traceId format'),
+    traceId: z.string().min(1),
     feature: z.string().min(1).max(VALIDATION_LIMITS.MAX_FEATURE_NAME_LEN),
     action: z.string().min(1).max(VALIDATION_LIMITS.MAX_ACTION_NAME_LEN),
   }),
   cmd_trace_complete: z.object({
-    traceId: z.string().uuid('Invalid traceId format'),
-    status: z.enum(['success', 'error', 'cancelled', 'timeout']),
+    traceId: z.string().min(1),
+    status: z.string().min(1),
     message: z.string().optional(),
     context: z.record(z.string(), z.unknown()).optional(),
   }),
-  cmd_trace_get_context: z.object({ traceId: z.string().uuid('Invalid traceId format') }),
+  cmd_trace_get_context: z.object({ traceId: z.string().min(1) }),
 
   // Dialog command input schemas
   cmd_dialog_ask: z.object({
     title: z.string().min(1).max(VALIDATION_LIMITS.MAX_TITLE_INPUT_LEN),
     message: z.string().min(1).max(VALIDATION_LIMITS.MAX_MESSAGE_CONTENT_LEN),
-    kind: DialogKindSchema.optional(),
+    kind: z.string().optional(),
   }),
 
   // Opener command input schemas
@@ -332,7 +451,7 @@ const CommandInputSchemas: {
   cmd_rag_add_project: z.object({
     name: z.string().min(1).max(RAG_VALIDATION_LIMITS.MAX_PROJECT_NAME_LEN),
     path: z.string().min(1).max(RAG_VALIDATION_LIMITS.MAX_PROJECT_PATH_LEN),
-    embeddingModel: ModelNameSchema,
+    embeddingModel: StructuralModelNameSchema,
     ignorePatterns: z
       .array(z.string().max(RAG_VALIDATION_LIMITS.MAX_IGNORE_PATTERN_LEN))
       .max(RAG_VALIDATION_LIMITS.MAX_IGNORE_PATTERNS),
@@ -370,33 +489,24 @@ const CommandInputSchemas: {
   }),
   cmd_rag_set_embedding_model: z.object({
     projectId: z.string().min(1),
-    modelName: ModelNameSchema,
+    modelName: StructuralModelNameSchema,
   }),
   cmd_rag_assemble_context: z.object({
     projectId: z.string().min(1),
     query: z.string().min(1).max(RAG_VALIDATION_LIMITS.MAX_SEARCH_QUERY_LEN),
-    topK: z
-      .number()
-      .int()
-      .min(RAG_VALIDATION_LIMITS.MIN_TOP_K)
-      .max(RAG_VALIDATION_LIMITS.MAX_TOP_K)
-      .optional(),
-    threshold: z
-      .number()
-      .min(RAG_VALIDATION_LIMITS.MIN_THRESHOLD)
-      .max(RAG_VALIDATION_LIMITS.MAX_THRESHOLD)
-      .optional(),
-    maxChars: z.number().int().min(1).max(RAG_VALIDATION_LIMITS.MAX_RAG_CONTEXT_CHARS).optional(),
+    topK: z.number().int().optional(),
+    threshold: z.number().optional(),
+    maxChars: z.number().int().optional(),
     baseUrl: z.string().optional(),
   }),
   cmd_conversations_list: undefined,
   cmd_conversation_get: z.object({ id: z.string().min(1) }),
   cmd_conversation_create: z.object({
-    conversation: ConversationSchema,
+    conversation: StructuralConversationSchema,
   }),
   cmd_message_append: z.object({
     conversationId: z.string().min(1),
-    message: MessageSchema,
+    message: StructuralMessageSchema,
   }),
   cmd_message_delete: z.object({
     conversationId: z.string().min(1),
@@ -411,34 +521,40 @@ const CommandInputSchemas: {
   }),
   cmd_conversation_search: z.object({
     query: z.string().min(1).max(VALIDATION_LIMITS.MAX_SEARCH_QUERY_LEN),
-    limit: z.number().int().min(1).max(100),
+    limit: z.number().int(),
   }),
 
-  // Migration input schemas
-  cmd_run_migrations: RunMigrationsRequestSchema,
+  // Migration input schemas — the backend parses the target and rejects
+  // unsupported databases (`parse_target`).
+  cmd_run_migrations: z.object({
+    target: z.string().min(1),
+    targetVersion: z.number().int().optional(),
+    allowRollback: z.boolean(),
+  }),
   cmd_rollback_migrations: z.object({
-    target: z.enum(['conversations', 'rag']),
-    toVersion: z.number().int().min(0),
+    target: z.string().min(1),
+    toVersion: z.number().int(),
   }),
   cmd_get_migration_status: z.object({
-    target: z.enum(['conversations', 'rag']),
+    target: z.string().min(1),
   }),
   cmd_list_migrations: z.object({
-    target: z.enum(['conversations', 'rag']),
+    target: z.string().min(1),
   }),
 
   // Context menu input schema — validates the request from the frontend
   // before it reaches the Rust command adapter. Fields match the Rust
-  // `cmd_context_menu_show` signature exactly (kind, labels, x, y).
+  // `cmd_context_menu_show` signature exactly (kind, labels, x, y); the
+  // backend's serde enums reject unsupported kinds.
   cmd_context_menu_show: z.object({
-    kind: ContextMenuKindSchema,
+    kind: z.string().min(1),
     labels: ContextMenuLabelsSchema,
-    x: z.number().finite(),
-    y: z.number().finite(),
+    x: z.number(),
+    y: z.number(),
   }),
 
   // App metadata — no user-facing args; the Rust command reads only the
-  // Tauri-injected AppHandle. Return is validated as a non-empty string.
+  // Tauri-injected AppHandle.
   cmd_get_app_version: undefined,
 
   // System tray — no user-facing args; reads the three abort-handle maps.
@@ -452,101 +568,69 @@ const CommandInputSchemas: {
 };
 
 /**
- * Maps command names to Zod schemas that validate the return values.
- * Entries are undefined when no validation is needed (e.g., void).
+ * Return-value checks that guard genuinely local concerns.
+ *
+ * Response payloads are trusted from serde and the Rust command structs
+ * (validated against this frontend's `CommandMap` by
+ * `pnpm validate:contracts --strict`), so the transport only checks the
+ * response envelope. The entries below stay because their commands return
+ * `data: null` for a meaningful local outcome — a dismissed file dialog or
+ * a missing store key — and the local flow must keep receiving `null`
+ * instead of the void-success `true` normalization.
+ *
+ * The required half of the type below is derived from `CommandMap`: every
+ * command whose return type includes `null` must keep an entry here, so a
+ * future nullable-return command cannot silently acquire the `true`
+ * normalization. TypeScript enforces this at type-check time.
  */
-const CommandReturnSchemas: {
-  [K in keyof CommandMap]: z.ZodType<CommandMap[K]['return']> | undefined;
+type CommandReturnSchemaMap = {
+  [K in keyof CommandMap]?: z.ZodType<CommandMap[K]['return']> | undefined;
+};
+
+type NullableReturnCommands = {
+  [K in keyof CommandMap]: null extends CommandMap[K]['return'] ? K : never;
+}[keyof CommandMap];
+
+const CommandReturnSchemas: CommandReturnSchemaMap & {
+  [K in NullableReturnCommands]: z.ZodType<CommandMap[K]['return']>;
 } = {
-  cmd_ollama_get_models: z.array(OllamaModelSchema),
-  cmd_ollama_chat: z.boolean(),
-  cmd_ollama_abort_chat: voidSchema,
-  cmd_ollama_delete_model: z.boolean(),
-  cmd_ollama_pull_model: voidSchema,
-  cmd_ollama_abort_pull: voidSchema,
-  cmd_ollama_check_health: OllamaHealthSchema,
-  cmd_ollama_verify_service: z.string(),
-  cmd_ollama_validate_model: ModelValidationSchema,
-  cmd_ollama_generate_title: z.string(),
-  cmd_logs_append: voidSchema,
-  cmd_logs_request_clear_token: z.string(),
-  cmd_logs_clear: voidSchema,
-
-  // Tracing command return schemas
-  cmd_trace_append: voidSchema,
-  cmd_trace_start: TraceContextSchema,
-  cmd_trace_complete: voidSchema,
-  cmd_trace_get_context: TraceContextSchema,
-
-  // Dialog command return schemas
-  cmd_dialog_ask: z.boolean(),
-
-  // Opener command return schemas
-  cmd_opener_open_url: z.boolean(),
-
-  // File dialog command return schemas
+  // File dialog commands — `null` means the user dismissed the dialog.
   cmd_dialog_open_file: z.array(z.string()).nullable(),
   cmd_dialog_save_file: z.string().nullable(),
 
-  // Store command return schemas
-  cmd_store_load: z.boolean(),
+  // Store lookup — `null` means the key does not exist.
   cmd_store_get: z.unknown().nullable(),
-  cmd_store_set: z.boolean(),
-  cmd_store_save: z.boolean(),
-  cmd_store_delete: z.boolean(),
+};
 
-  // Filesystem command return schemas
-  cmd_fs_read_text_file: z.string(),
-  cmd_fs_read_file: z.string(),
-  cmd_fs_write_text_file: z.boolean(),
+/**
+ * Commands declared `void` in the contract map. Only these get the
+ * void-success normalization on the response path; typed commands keep a
+ * `null` payload as `null` so callers fall into their designed
+ * not-found/failure handling. The record's keys are type-exact: a
+ * void-return command missing here, or a typed command listed here,
+ * fails type-check.
+ */
+type VoidReturnCommands = {
+  [K in keyof CommandMap]: CommandMap[K]['return'] extends void ? K : never;
+}[keyof CommandMap];
 
-  // RAG command return schemas
-  cmd_rag_add_project: RagProjectSchema,
-  cmd_rag_remove_project: z.boolean(),
-  cmd_rag_update_project: RagProjectSchema,
-  cmd_rag_list_projects: z.array(RagProjectSchema),
-  cmd_rag_index_project: z.boolean(),
-  cmd_rag_abort_index: z.boolean(),
-  cmd_rag_reindex_project: z.boolean(),
-  cmd_rag_retry_index_project: z.boolean(),
-  cmd_rag_get_file_chunks: z.array(ChunkRecordSchema),
-  cmd_rag_list_files: z.array(FileRecordSchema),
-  cmd_rag_set_embedding_model: z.boolean(),
-  cmd_rag_assemble_context: AssembledContextSchema,
-  cmd_conversations_list: z.array(ConversationSchema),
-  cmd_conversation_get: ConversationSchema,
-  cmd_conversation_create: z.string(),
-  cmd_message_append: voidSchema,
-  cmd_message_delete: voidSchema,
-  cmd_conversation_delete: voidSchema,
-  cmd_conversations_clear: voidSchema,
-  cmd_conversation_update: voidSchema,
-  cmd_conversation_search: z.array(MessageSearchResultSchema),
-
-  // Migration return schemas
-  cmd_run_migrations: RunMigrationsResponseSchema,
-  cmd_rollback_migrations: RunMigrationsResponseSchema,
-  cmd_get_migration_status: MigrationStatusSchema,
-  cmd_list_migrations: z.array(MigrationInfoSchema),
-
-  // Context menu return schema
-  cmd_context_menu_show: ContextMenuResponseSchema,
-
-  // App metadata return schema — non-empty version string from tauri.conf.json.
-  cmd_get_app_version: z.string().min(1),
-
-  // System tray return schema — active background task list + hasActiveTasks flag.
-  cmd_tray_get_background_status: BackgroundTasksResponseSchema,
-
-  // Menu bar return schema — boolean success flag.
-  cmd_menu_rebuild: z.boolean(),
-
-  // Metrics return schema — rolling latency snapshot.
-  cmd_metrics_snapshot: MetricsSnapshotSchema,
+const VOID_RETURN_COMMANDS: { [K in VoidReturnCommands]: true } = {
+  cmd_ollama_abort_chat: true,
+  cmd_ollama_pull_model: true,
+  cmd_ollama_abort_pull: true,
+  cmd_logs_append: true,
+  cmd_logs_clear: true,
+  cmd_trace_append: true,
+  cmd_trace_complete: true,
+  cmd_message_append: true,
+  cmd_message_delete: true,
+  cmd_conversation_delete: true,
+  cmd_conversations_clear: true,
+  cmd_conversation_update: true,
 };
 
 // ============================================================================
-// URL Security — delegated to url-allowlist.ts (Finding 12)
+// URL Security — Ollama base-url allowlist (see url-allowlist.ts)
 // ============================================================================
 
 const IPC_TIMEOUT_MULTIPLIER = 3;
@@ -598,11 +682,11 @@ function invalidResponseError(command: string, raw: unknown): IpcError {
 
 async function awaitIpcResponse<K extends keyof CommandMap>(
   command: K,
-  invokePromise: Promise<ApiResponse<CommandMap[K]['return']>>,
+  invokePromise: Promise<unknown>,
   callStart: number,
   budgetMs: number
-): Promise<ApiResponse<CommandMap[K]['return']>> {
-  let response: ApiResponse<CommandMap[K]['return']>;
+): Promise<IpcResponseEnvelope> {
+  let response: unknown;
   try {
     response = await Promise.race([invokePromise, createIpcTimeout(command, budgetMs)]);
   } catch (parseErr) {
@@ -615,11 +699,12 @@ async function awaitIpcResponse<K extends keyof CommandMap>(
     }
     throw parseErr;
   }
-  if (response === null || typeof response !== 'object') {
+  const envelope = IpcResponseEnvelopeSchema.safeParse(response);
+  if (!envelope.success) {
     recordIpcLatency(command, Math.round(performance.now() - callStart), budgetMs);
     throw invalidResponseError(command, response);
   }
-  return response;
+  return envelope.data;
 }
 
 export async function callInternal<K extends keyof CommandMap>(
@@ -672,33 +757,41 @@ export async function callInternal<K extends keyof CommandMap>(
 
   try {
     const { invoke: tauriInvoke } = await import('@tauri-apps/api/core');
-    const invokePromise = tauriInvoke<ApiResponse<CommandMap[K]['return']>>(command, args);
+    const invokePromise = tauriInvoke<unknown>(command, args);
     const response = await awaitIpcResponse(command, invokePromise, callStart, budgetMs);
 
     const schema = CommandReturnSchemas[command];
     const latencyMs = Math.round(performance.now() - callStart);
 
-    if (response?.success) {
-      if (!schema) {
+    if (response.success) {
+      if (schema) {
+        const result = schema.safeParse(response.data);
+        if (!result.success) {
+          console.error(`[IPC] Response validation failed for "${command}"`, result.error.issues);
+          throw new IpcError({
+            code: BackendErrorCode.InvalidResponse,
+            message: `Invalid response shape from backend for "${command}"`,
+            requestId: undefined,
+            context: undefined,
+            isRetryable: false,
+          });
+        }
         recordIpcLatency(command, latencyMs, budgetMs);
+        return result.data;
+      }
+      // Serde + the Rust command structs own the payload shape; forward it
+      // untouched. Void-style commands arrive as `data: null` and normalize
+      // to `true` so truthiness checks in callers keep working; on typed
+      // commands a null payload stays null, so a malformed response falls
+      // into the caller's failure handling instead of a lying `true`.
+      recordIpcLatency(command, latencyMs, budgetMs);
+      if (command in VOID_RETURN_COMMANDS) {
         return response.data ?? true;
       }
-      const result = schema.safeParse(response.data);
-      if (!result.success) {
-        console.error(`[IPC] Response validation failed for "${command}"`, result.error.issues);
-        throw new IpcError({
-          code: BackendErrorCode.InvalidResponse,
-          message: `Invalid response shape from backend for "${command}"`,
-          requestId: undefined,
-          context: undefined,
-          isRetryable: false,
-        });
-      }
-      recordIpcLatency(command, latencyMs, budgetMs);
-      return result.data;
+      return response.data;
     }
 
-    if (response?.error) {
+    if (response.error) {
       recordIpcLatency(command, latencyMs, budgetMs);
       const sanitized = sanitizeError(response.error);
       // Callers that need to react to the specific failure (e.g. the chat

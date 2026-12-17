@@ -57,66 +57,114 @@ pub fn validation_error<T>(code: &'static str, message: impl Into<String>) -> Ap
     }
 }
 
+// ====================== SHARED SAMPLING-PARAM RANGE CHECKS ======================
+//
+// Single-field range validators shared by every entry point that receives
+// sampling parameters: the chat-options payload ([`validate_chat_options`])
+// and the persisted settings struct
+// ([`crate::conversation::validation`]). Keeping the checks in one place
+// guarantees both surfaces reject identical values with identical messages.
+
+/// Validates a temperature value against [`TEMPERATURE_RANGE`].
+pub fn validate_temperature(value: f64) -> Result<(), String> {
+    // RangeInclusive::contains rejects NaN, so a non-finite value cannot
+    // slip through both comparisons being false.
+    if !(TEMPERATURE_RANGE.0 as f64..=TEMPERATURE_RANGE.1 as f64).contains(&value) {
+        return Err(format!(
+            "temperature must be between {} and {}, got {}",
+            TEMPERATURE_RANGE.0, TEMPERATURE_RANGE.1, value
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a top_k value against [`TOP_K_RANGE`].
+pub fn validate_top_k(value: i64) -> Result<(), String> {
+    if value < TOP_K_RANGE.0 as i64 || value > TOP_K_RANGE.1 as i64 {
+        return Err(format!(
+            "top_k must be between {} and {}, got {}",
+            TOP_K_RANGE.0, TOP_K_RANGE.1, value
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a top_p value against [`TOP_P_RANGE`].
+pub fn validate_top_p(value: f64) -> Result<(), String> {
+    if !(TOP_P_RANGE.0 as f64..=TOP_P_RANGE.1 as f64).contains(&value) {
+        return Err(format!(
+            "top_p must be between {} and {}, got {}",
+            TOP_P_RANGE.0, TOP_P_RANGE.1, value
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a num_predict value against [`NUM_PREDICT_RANGE`].
+pub fn validate_num_predict(value: i32) -> Result<(), String> {
+    if value < NUM_PREDICT_RANGE.0 || value > NUM_PREDICT_RANGE.1 {
+        return Err(format!(
+            "num_predict must be between {} and {}, got {}",
+            NUM_PREDICT_RANGE.0, NUM_PREDICT_RANGE.1, value
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a num_ctx value against [`NUM_CTX_RANGE`]. Accepts `i64` so
+/// both the signed settings field and the unsigned option field fit.
+pub fn validate_num_ctx(value: i64) -> Result<(), String> {
+    if value < NUM_CTX_RANGE.0 as i64 || value > NUM_CTX_RANGE.1 as i64 {
+        return Err(format!(
+            "num_ctx must be between {} and {}, got {}",
+            NUM_CTX_RANGE.0, NUM_CTX_RANGE.1, value
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a stop-sequence list against [`MAX_STOP_SEQUENCES`] and
+/// [`MAX_STOP_SEQUENCE_LEN`].
+pub fn validate_stop_sequences(stops: &[String]) -> Result<(), String> {
+    if stops.len() > MAX_STOP_SEQUENCES {
+        return Err(format!(
+            "stop sequences must not exceed {}, got {}",
+            MAX_STOP_SEQUENCES,
+            stops.len()
+        ));
+    }
+    for s in stops {
+        if s.len() > MAX_STOP_SEQUENCE_LEN {
+            return Err(format!(
+                "each stop sequence must be at most {} bytes, got {}",
+                MAX_STOP_SEQUENCE_LEN,
+                s.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates all fields of [`ChatOptions`](crate::payloads::ChatOptions).
 /// Returns `Ok(())` if all present fields are within range, or a descriptive error.
 pub fn validate_chat_options(opts: &crate::payloads::ChatOptions) -> Result<(), String> {
     if let Some(t) = opts.temperature {
-        if t < TEMPERATURE_RANGE.0 || t > TEMPERATURE_RANGE.1 {
-            return Err(format!(
-                "temperature must be between {} and {}, got {}",
-                TEMPERATURE_RANGE.0, TEMPERATURE_RANGE.1, t
-            ));
-        }
+        validate_temperature(t as f64)?;
     }
     if let Some(k) = opts.top_k {
-        if k < TOP_K_RANGE.0 || k > TOP_K_RANGE.1 {
-            return Err(format!(
-                "top_k must be between {} and {}, got {}",
-                TOP_K_RANGE.0, TOP_K_RANGE.1, k
-            ));
-        }
+        validate_top_k(k as i64)?;
     }
     if let Some(p) = opts.top_p {
-        if p < TOP_P_RANGE.0 || p > TOP_P_RANGE.1 {
-            return Err(format!(
-                "top_p must be between {} and {}, got {}",
-                TOP_P_RANGE.0, TOP_P_RANGE.1, p
-            ));
-        }
+        validate_top_p(p as f64)?;
     }
     if let Some(n) = opts.num_predict {
-        if n < NUM_PREDICT_RANGE.0 || n > NUM_PREDICT_RANGE.1 {
-            return Err(format!(
-                "num_predict must be between {} and {}, got {}",
-                NUM_PREDICT_RANGE.0, NUM_PREDICT_RANGE.1, n
-            ));
-        }
+        validate_num_predict(n)?;
     }
     if let Some(n) = opts.num_ctx {
-        if n < NUM_CTX_RANGE.0 || n > NUM_CTX_RANGE.1 {
-            return Err(format!(
-                "num_ctx must be between {} and {}, got {}",
-                NUM_CTX_RANGE.0, NUM_CTX_RANGE.1, n
-            ));
-        }
+        validate_num_ctx(n as i64)?;
     }
     if let Some(ref stops) = opts.stop {
-        if stops.len() > MAX_STOP_SEQUENCES {
-            return Err(format!(
-                "stop sequences must not exceed {}, got {}",
-                MAX_STOP_SEQUENCES,
-                stops.len()
-            ));
-        }
-        for s in stops {
-            if s.len() > MAX_STOP_SEQUENCE_LEN {
-                return Err(format!(
-                    "each stop sequence must be at most {} bytes, got {}",
-                    MAX_STOP_SEQUENCE_LEN,
-                    s.len()
-                ));
-            }
-        }
+        validate_stop_sequences(stops)?;
     }
     Ok(())
 }
@@ -297,6 +345,40 @@ mod tests {
         assert!(!is_valid_language("fr"));
         assert!(!is_valid_language(""));
         assert!(!is_valid_language("EN"));
+    }
+
+    // --- shared sampling-param range helpers ---
+
+    #[test]
+    fn sampling_range_helpers_accept_boundaries() {
+        assert!(validate_temperature(TEMPERATURE_RANGE.0 as f64).is_ok());
+        assert!(validate_temperature(TEMPERATURE_RANGE.1 as f64).is_ok());
+        assert!(validate_top_k(TOP_K_RANGE.0 as i64).is_ok());
+        assert!(validate_top_k(TOP_K_RANGE.1 as i64).is_ok());
+        assert!(validate_top_p(TOP_P_RANGE.0 as f64).is_ok());
+        assert!(validate_top_p(TOP_P_RANGE.1 as f64).is_ok());
+        assert!(validate_num_predict(NUM_PREDICT_RANGE.0).is_ok());
+        assert!(validate_num_predict(NUM_PREDICT_RANGE.1).is_ok());
+        assert!(validate_num_ctx(NUM_CTX_RANGE.0 as i64).is_ok());
+        assert!(validate_num_ctx(NUM_CTX_RANGE.1 as i64).is_ok());
+        assert!(validate_stop_sequences(&[]).is_ok());
+        assert!(validate_stop_sequences(&["x".repeat(MAX_STOP_SEQUENCE_LEN)]).is_ok());
+    }
+
+    #[test]
+    fn sampling_range_helpers_reject_out_of_range_and_non_finite() {
+        assert!(validate_temperature(TEMPERATURE_RANGE.1 as f64 + 0.1).is_err());
+        assert!(validate_temperature(f64::NAN).is_err());
+        assert!(validate_top_k((TOP_K_RANGE.0 as i64) - 1).is_err());
+        assert!(validate_top_k((TOP_K_RANGE.1 as i64) + 1).is_err());
+        assert!(validate_top_p(TOP_P_RANGE.1 as f64 + 0.1).is_err());
+        assert!(validate_top_p(f64::NAN).is_err());
+        assert!(validate_num_predict(NUM_PREDICT_RANGE.0 - 1).is_err());
+        assert!(validate_num_predict(NUM_PREDICT_RANGE.1 + 1).is_err());
+        // A negative num_ctx from the signed settings field is rejected.
+        assert!(validate_num_ctx(-1).is_err());
+        assert!(validate_num_ctx(NUM_CTX_RANGE.1 as i64 + 1).is_err());
+        assert!(validate_stop_sequences(&["x".repeat(MAX_STOP_SEQUENCE_LEN + 1)]).is_err());
     }
 
     // --- validate_chat_options ---

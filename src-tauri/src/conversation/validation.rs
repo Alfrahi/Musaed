@@ -1,9 +1,11 @@
 //! Input validation for conversation-domain IPC commands (STANDARDS §6/§16).
 //!
-//! Backend defense-in-depth mirroring the client-side Zod schemas in
-//! `apps/web/src/lib/ipc.ts`. Limits come from [`crate::generated_validation`]
-//! (generated from `packages/contracts/src/validation-limits.ts`) so Rust and
-//! TypeScript share one source of truth.
+//! The backend is the authoritative validator for conversation payloads:
+//! every command re-checks field ranges, formats, and semantics here after
+//! serde deserialization. The browser transport only runs cheap structural
+//! checks. Limits come from [`crate::generated_validation`] (generated from
+//! `packages/contracts/src/validation-limits.ts`) so Rust and TypeScript
+//! share one source of truth.
 
 use super::models::{ChatSettings, Conversation, Message};
 use crate::error_codes;
@@ -11,7 +13,9 @@ use crate::generated_validation::*;
 use crate::ollama_url::parse_ollama_base_url;
 use crate::payloads::ApiResponse;
 use crate::validation::{
-    is_valid_model_name, is_valid_request_id, is_valid_role, validation_error,
+    is_valid_model_name, is_valid_request_id, is_valid_role, validate_num_ctx,
+    validate_num_predict, validate_stop_sequences, validate_temperature, validate_top_k,
+    validate_top_p, validation_error,
 };
 
 /// Upper bound for persisted entity ids (conversation / message). Generous
@@ -149,54 +153,14 @@ pub fn validate_message(msg: &Message) -> Result<(), String> {
 }
 
 fn validate_settings(settings: &ChatSettings) -> Result<(), String> {
-    if !(TEMPERATURE_RANGE.0 as f64..=TEMPERATURE_RANGE.1 as f64).contains(&settings.temperature) {
-        return Err(format!(
-            "temperature must be between {} and {}",
-            TEMPERATURE_RANGE.0, TEMPERATURE_RANGE.1
-        ));
-    }
-    if settings.top_k < TOP_K_RANGE.0 as i32 || settings.top_k > TOP_K_RANGE.1 as i32 {
-        return Err(format!(
-            "top_k must be between {} and {}",
-            TOP_K_RANGE.0, TOP_K_RANGE.1
-        ));
-    }
-    if !(TOP_P_RANGE.0 as f64..=TOP_P_RANGE.1 as f64).contains(&settings.top_p) {
-        return Err(format!(
-            "top_p must be between {} and {}",
-            TOP_P_RANGE.0, TOP_P_RANGE.1
-        ));
-    }
-    if settings.num_predict < NUM_PREDICT_RANGE.0 || settings.num_predict > NUM_PREDICT_RANGE.1 {
-        return Err(format!(
-            "num_predict must be between {} and {}",
-            NUM_PREDICT_RANGE.0, NUM_PREDICT_RANGE.1
-        ));
-    }
-    if settings.num_ctx < 0
-        || (settings.num_ctx as u32) < NUM_CTX_RANGE.0
-        || (settings.num_ctx as u32) > NUM_CTX_RANGE.1
-    {
-        return Err(format!(
-            "num_ctx must be between {} and {}",
-            NUM_CTX_RANGE.0, NUM_CTX_RANGE.1
-        ));
-    }
-    if settings.stop.len() > MAX_STOP_SEQUENCES {
-        return Err(format!(
-            "stop sequences must not exceed {}, got {}",
-            MAX_STOP_SEQUENCES,
-            settings.stop.len()
-        ));
-    }
-    for seq in &settings.stop {
-        if seq.len() > MAX_STOP_SEQUENCE_LEN {
-            return Err(format!(
-                "each stop sequence must be at most {} bytes",
-                MAX_STOP_SEQUENCE_LEN
-            ));
-        }
-    }
+    // Sampling ranges go through the shared single-field validators so the
+    // chat-options payload and the persisted settings enforce one policy.
+    validate_temperature(settings.temperature)?;
+    validate_top_k(settings.top_k as i64)?;
+    validate_top_p(settings.top_p)?;
+    validate_num_predict(settings.num_predict)?;
+    validate_num_ctx(settings.num_ctx as i64)?;
+    validate_stop_sequences(&settings.stop)?;
     if settings.system_prompt.len() > MAX_MESSAGE_CONTENT_LEN {
         return Err(format!(
             "system prompt exceeds {} bytes",

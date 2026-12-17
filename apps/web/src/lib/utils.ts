@@ -55,3 +55,15 @@ export function contentHash(str: string): string {
   }
   return hash.toString(16);
 }
+
+const textEncoder = new TextEncoder();
+
+/**
+ * UTF-8 byte length of a string. The backend measures content limits in
+ * bytes (`str::len`); JS `.length` counts UTF-16 code units, which
+ * under-counts multi-byte scripts such as Arabic, so local content gates
+ * must measure the same unit to agree with the backend's boundary.
+ */
+export function utf8ByteLength(str: string): number {
+  return textEncoder.encode(str).length;
+}

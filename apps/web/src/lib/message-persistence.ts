@@ -1,6 +1,6 @@
 'use client';
 
-import type { Message } from '@musaed/contracts';
+import { BackendErrorCode, IpcError, type Message } from '@musaed/contracts';
 import { conversationApi } from '@/lib/ipc';
 import { logger } from '@/lib/logger';
 
@@ -55,10 +55,45 @@ async function persistWithRetry(
   retryCount: number = 0
 ): Promise<PersistenceResult> {
   try {
-    await conversationApi.appendMessage(conversationId, message);
+    const result = await conversationApi.appendMessage(conversationId, message);
+    // `appendMessage` opts into `throwOnError`, so backend-reported write
+    // failures reject and land in the retry path below. A resolved `null`
+    // means the transport blocked the call locally (structural input gate,
+    // URL guard, or missing Tauri bridge) — that is a failed save and must
+    // surface through the same failure reporting instead of counting as
+    // persisted. Retrying cannot help: the local gate rejects the identical
+    // payload deterministically.
+    if (result === null) {
+      logger.error('Message persistence blocked before the backend call', {
+        conversationId,
+        messageId: message.id,
+        role: message.role,
+      });
+      return {
+        success: false,
+        error: 'message save blocked by local validation',
+        retries: retryCount,
+      };
+    }
     return { success: true, retries: retryCount };
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : String(err);
+
+    // The backend classifies every deterministic payload rejection (content
+    // over the persisted-size limit, invalid role, ...) as INVALID_INPUT.
+    // Like a local transport block, retrying the identical payload cannot
+    // succeed, so surface the failure immediately instead of burning the
+    // retry budget. Transient failures keep the full retry loop.
+    if (err instanceof IpcError && err.code === BackendErrorCode.InvalidInput) {
+      logger.error('Message persistence rejected as invalid input', {
+        conversationId,
+        messageId: message.id,
+        role: message.role,
+        error: errorMessage,
+      });
+      return { success: false, error: errorMessage, retries: retryCount };
+    }
+
     const willRetry = retryCount < MAX_RETRIES;
 
     logger.warn('Message persistence attempt failed', {
@@ -117,11 +152,13 @@ export async function persistMessage(
       retries: result.retries,
     });
   } else {
-    logger.error('Message persistence exhausted all retries', {
+    logger.error('Message persistence failed', {
       conversationId,
       messageId: message.id,
       role: message.role,
       contentLength: message.content.length,
+      retries: result.retries,
+      error: result.error,
     });
   }
 

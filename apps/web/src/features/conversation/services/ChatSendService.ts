@@ -23,6 +23,7 @@ import { useUIStore } from '@/store/ui-store';
 import { selectResolvedParams } from '@/store/model-params-store';
 import { flushAndStop, stopStream } from '@/store/coordination';
 import { translate } from '@/lib/i18n';
+import { utf8ByteLength } from '@/lib/utils';
 import {
   isConversationStreaming,
   isStreamRegistered,
@@ -501,7 +502,11 @@ export class ChatSendService {
 
     const fullPrompt = buildPromptWithContext(trimmedInput, files, t);
 
-    if (fullPrompt.length > VALIDATION_LIMITS.MAX_MESSAGE_CONTENT_LEN) {
+    // Byte-measured like the backend's content limit (UTF-16 `.length`
+    // under-counts multi-byte scripts such as Arabic), so the specific
+    // too-long toast fires exactly where the transport/backend would
+    // reject.
+    if (utf8ByteLength(fullPrompt) > VALIDATION_LIMITS.MAX_MESSAGE_CONTENT_LEN) {
       toast.error(
         t('chat.messageTooLong', {
           limit: Math.round(VALIDATION_LIMITS.MAX_MESSAGE_CONTENT_LEN / 1024),
