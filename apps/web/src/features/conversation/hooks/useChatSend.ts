@@ -10,7 +10,6 @@ import { useModelContextWindow } from '@/features/library';
 import { useTranslation } from '@/lib/i18n';
 import { type FileAttachment } from './useAttachmentUtils';
 import { useChatRag, type ChatRagSource } from './useChatRag';
-import { useChatStream } from './useChatStream';
 import { ChatSendService } from '../services/ChatSendService';
 
 export type { ChatRagSource };
@@ -39,7 +38,13 @@ export type { ChatRagSource };
  */
 export function useChatSend(): {
   /** Resolves to true when the send attempt started (input was consumed). */
-  sendMessage: (input: string, images?: string[], files?: FileAttachment[]) => Promise<boolean>;
+  sendMessage: (
+    input: string,
+    images?: string[],
+    files?: FileAttachment[],
+    /** Replace a prior turn with this send — see ChatSendService. */
+    replacesMessageIds?: string[]
+  ) => Promise<boolean>;
   editAndResend: (editedMessageId: string, newContent: string, images?: string[]) => Promise<void>;
 } {
   const language = useSettingsStore((s) => s.globalSettings.language);
@@ -58,7 +63,6 @@ export function useChatSend(): {
   );
 
   const { assembleChatRag } = useChatRag();
-  const { handleStreamError } = useChatStream();
   const { contextWindow, defaultParams } = useModelContextWindow();
 
   const service = useMemo(
@@ -66,7 +70,6 @@ export function useChatSend(): {
       new ChatSendService({
         t,
         assembleChatRag,
-        handleStreamError,
         // The coordination function is registered directly; a stable
         // module-level import, so it stays out of the dependency list.
         initiateStreaming: coordinateStartStream,
@@ -74,11 +77,12 @@ export function useChatSend(): {
         defaultParams,
         paramsStop,
       }),
-    [t, assembleChatRag, handleStreamError, contextWindow, defaultParams, paramsStop]
+    [t, assembleChatRag, contextWindow, defaultParams, paramsStop]
   );
 
   return {
-    sendMessage: (input, images, files) => service.sendMessage({ input, images, files }),
+    sendMessage: (input, images, files, replacesMessageIds) =>
+      service.sendMessage({ input, images, files, replacesMessageIds }),
     editAndResend: (editedMessageId, newContent, images) =>
       service.editAndResend({ editedMessageId, newContent, images }),
   };

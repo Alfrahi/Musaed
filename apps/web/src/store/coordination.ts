@@ -24,11 +24,12 @@ import { drainPendingTokenBatch } from '@/lib/token-coalescer';
  *
  * `stopStream` is the single owner of the stream teardown policy: it flushes
  * buffered tokens into the message store, applies the terminal-state marker,
- * and — for the abort/error terminal states — persists the final assistant
- * message to the backend through the retrying append wrapper. (Conversation
- * and message rows themselves are persisted by the Rust backend; this module
- * only drives the assistant-reply write at stream resolution.) See the
- * persistence policy documented on {@link stopStream}.
+ * and persists the final assistant message to the backend through the
+ * retrying append wrapper for every terminal state that keeps content
+ * (complete, abort, error). (Conversation and message rows themselves are
+ * persisted by the Rust backend; this module only drives the assistant-reply
+ * write at stream resolution.) See the persistence policy documented on
+ * {@link stopStream}.
  */
 
 /** Reason a stream is being stopped. Determines flush/marker behavior. */
@@ -59,11 +60,17 @@ export function coordinateStartStream(conversationId: string, requestId: string)
  * before `clearStream` ran. The message store's last assistant message
  * is the accumulator; each `flushAndStop` call appends the next delta.
  * Switching to `replace: true` here would drop the first batch of tokens
- * the second time `flushAndStop` runs (e.g. when `handleStreamError` calls
- * `flushAndStop` and then `stopStream('error')` flushes again, or when any
- * user-stop path races a `done: true` token). The "should flush
+ * the second time `flushAndStop` runs (e.g. when the send pipeline's
+ * stream-failure handler calls `flushAndStop` and then `stopStream('error')`
+ * flushes again, or when any user-stop path races a `done: true` token). The "should flush
  * late-arriving tokens even when already flushed" test in
  * `streaming-store.test.ts` pins this contract at the store level.
+ *
+ * The append TARGET is this stream's own assistant message — the
+ * conversation's last message only while it carries this stream's request id
+ * (see the implementation). When that placeholder is missing or superseded,
+ * the flushed delta is discarded rather than appended onto an unrelated
+ * message.
  *
  * **Abort race guard**: When `expectedRequestId` is provided,
  * the function first checks whether the stream currently registered for
@@ -100,16 +107,30 @@ export function flushAndStop(conversationId: string, expectedRequestId?: string)
   const result = streamingStore.flushToConversation(conversationId);
 
   if (result) {
-    // Use atomic update to avoid stale closure race condition
-    // where messages added during flush would be lost
-    useMessageStore.getState().updateLastMessage(conversationId, {
-      content: result.content,
-      ...result.metrics,
-      done: true,
-    });
+    // Target the flushed delta at THIS stream's own assistant message — the
+    // conversation's last message ONLY while it is an assistant carrying this
+    // stream's request id. The send pipeline registers the stream before
+    // adding the turn's placeholder, and the user can delete the placeholder
+    // while the stream is in flight; in both cases the last message is not
+    // this stream's reply, and appending the delta there would corrupt an
+    // unrelated message (the user's prompt or a newer turn's reply). The
+    // buffered tokens belong to the missing or superseded placeholder, so
+    // they are discarded instead.
+    const targetRequestId = expectedRequestId ?? streamingStore.activeStreams[conversationId];
+    const msgs = useMessageStore.getState().messages[conversationId];
+    const lastMsg = msgs?.[msgs.length - 1];
+    if (lastMsg && lastMsg.role === 'assistant' && lastMsg.requestId === targetRequestId) {
+      // Use atomic update to avoid stale closure race condition
+      // where messages added during flush would be lost
+      useMessageStore.getState().updateLastMessage(conversationId, {
+        content: result.content,
+        ...result.metrics,
+        done: true,
+      });
 
-    // Mark as flushed to prevent duplicate flushes (race condition guard)
-    streamingStore.markFlushed(conversationId);
+      // Mark as flushed to prevent duplicate flushes (race condition guard)
+      streamingStore.markFlushed(conversationId);
+    }
 
     traceStoreMutation({
       feature: 'streaming',
@@ -138,13 +159,12 @@ export function flushAndStop(conversationId: string, expectedRequestId?: string)
  *   message doesn't carry the flag forward; `error`/`batch-end` leave it
  *   as the caller set it.
  * - `persist`: whether `stopStream` itself writes the final assistant message
- *   to the backend through the retrying append wrapper. `abort` and `error`
- *   persist here because no other code path runs for those terminal states —
- *   skipping it would lose the partial reply on restart. `complete` does NOT
- *   persist here: the done-event handler persists the same message right
- *   after `stopStream` returns, and the append command upserts by message id,
- *   so keeping a single writer per terminal state avoids a redundant IPC
- *   round-trip without risking divergence. `batch-end` discards buffered
+ *   to the backend through the retrying append wrapper. `complete`, `abort`,
+ *   and `error` all persist here, which makes this module the single writer
+ *   of assistant content for every terminal stream state — no event handler
+ *   or send-pipeline path persists assistant replies. The append command
+ *   upserts by message id, so the write is an idempotent overwrite when a
+ *   late duplicate resolution re-runs it. `batch-end` discards buffered
  *   content (orphan cleanup) and has no meaningful content to persist.
  *
  * Centralizing these as data (instead of scattered `if reason === ...` blocks)
@@ -156,7 +176,7 @@ export const STOP_TRANSITIONS: Record<
   StopReason,
   { flush: boolean; stoppedMarker: boolean | null; persist: boolean }
 > = {
-  complete: { flush: true, stoppedMarker: false, persist: false },
+  complete: { flush: true, stoppedMarker: false, persist: true },
   abort: { flush: true, stoppedMarker: true, persist: true },
   error: { flush: true, stoppedMarker: null, persist: true },
   'batch-end': { flush: false, stoppedMarker: null, persist: false },
@@ -182,9 +202,9 @@ function findStreamAssistantMessage(conversationId: string, requestId: string): 
 
 /**
  * Resolves the assistant message of the turn owned by `requestId` after the
- * conversation's stream ended in a non-completion terminal state (user stop
- * or backend error): normalizes the in-memory message to its terminal state
- * and — unless `persist` is false — writes it to the backend.
+ * conversation's stream reached a terminal state (natural completion, user
+ * stop, or backend error): normalizes the in-memory message to its terminal
+ * state and — unless `persist` is false — writes it to the backend.
  *
  * Targets ONLY the assistant message carrying that requestId — never "the
  * last message" — because the stream is registered before the turn's
@@ -193,8 +213,8 @@ function findStreamAssistantMessage(conversationId: string, requestId: string): 
  * persisted) reply. When no matching placeholder exists yet, there is
  * nothing to resolve.
  *
- * Abort/error are terminal: the stream can never deliver more tokens, but
- * `done` is only set by the flush path when it produced content. The
+ * Every terminal state is final: the stream can never deliver more tokens,
+ * but `done` is only set by the flush path when it produced content. The
  * in-memory message is therefore normalized to `done: true` so the live UI
  * does not render the turn as permanently streaming. The `stopped` flag
  * travels with the payload but is a session-only UI marker — the backend
@@ -213,12 +233,12 @@ function findStreamAssistantMessage(conversationId: string, requestId: string): 
  * a blank row would come back after a restart as an unexplained empty
  * bubble.
  *
- * The backend write is fire-and-forget: callers cannot await durability
- * (consistent with the completion path, which persists the same way after
- * `stopStream` returns). The append command upserts by message id, so a
- * later completion overwriting this partial is safe. Failures after the
- * wrapper's retries surface as the same translated toast the completion
- * path shows, with the same log fields.
+ * The backend write is fire-and-forget: callers cannot await durability.
+ * The append command upserts by message id, so re-persisting the same
+ * message id (e.g. a duplicate resolution racing this one) is an idempotent
+ * overwrite. Failures after the wrapper's retries surface as the same
+ * translated toast every persistence call site shows, with the same log
+ * fields.
  */
 function resolveTerminalAssistantMessage(
   conversationId: string,
@@ -278,7 +298,7 @@ function resolveTerminalAssistantMessage(
  *
  * | reason       | flushes | `stopped` on this turn's reply | clears `isStreaming` | persists reply |
  * | ------------ | :----: | :----------------------------: | :------------------: | :------------: |
- * | `'complete'` |   ✓    |       `false`           |         ✓            |  via caller    |
+ * | `'complete'` |   ✓    |       `false`           |         ✓            |      ✓         |
  * | `'abort'`    |   ✓    |       `true`            |         ✓            |      ✓         |
  * | `'error'`    |   ✓    |       (untouched)       |         ✓            |      ✓         |
  * | `'batch-end'`|   ✗    |       (untouched)       |         ✓            |      ✗         |
@@ -287,17 +307,16 @@ function resolveTerminalAssistantMessage(
  * assistant content persisted to the backend, not just in the in-memory
  * message store.
  *
- * - `'abort'` / `'error'`: `stopStream` itself persists this stream's
- *   assistant message (see {@link resolveTerminalAssistantMessage}) after the
- *   flush and `stopped`-marker updates, normalizing it to `done: true`. These
- *   terminal states have no other code path that would persist, so without
- *   this the partial reply is lost on restart. Destructive callers (delete /
- *   clear-all) pass `options.skipPersist` to keep the in-memory terminal
- *   normalization without writing rows for a conversation they are removing.
- * - `'complete'`: the done-event handler persists the same message right
- *   after `stopStream` returns. It is kept as the single writer for this
- *   state; the append command upserts by message id, so persistence running
- *   before or after teardown is safe either way.
+ * - `'complete'` / `'abort'` / `'error'`: `stopStream` itself persists this
+ *   stream's assistant message (see {@link resolveTerminalAssistantMessage})
+ *   after the flush and `stopped`-marker updates, normalizing it to
+ *   `done: true`. This makes the coordinator the single writer of assistant
+ *   content — no event handler or send-pipeline path persists assistant
+ *   replies, so no terminal state can leave content unpersisted. The append
+ *   command upserts by message id, so the write is idempotent across
+ *   duplicate resolutions. Destructive callers (delete / clear-all) pass
+ *   `options.skipPersist` to keep the in-memory terminal normalization
+ *   without writing rows for a conversation they are removing.
  * - `'batch-end'`: no flush and no persist — buffered content is deliberately
  *   discarded (orphan cleanup).
  *
@@ -310,10 +329,10 @@ function resolveTerminalAssistantMessage(
  *
  * All persistence is fire-and-forget: `stopStream` returns without waiting
  * for the backend write (retrying internally), so callers have no durability
- * acknowledgment — the same contract as the completion path. If the backend
- * write exhausts its retries on the abort/error paths, the user sees the
- * same translated "message save failed" toast the completion path shows, and
- * the failure is logged with the same fields.
+ * acknowledgment. If the backend write exhausts its retries on any of the
+ * persisting terminal states, the user sees the same translated "message
+ * save failed" toast the persistence call sites show, and the failure is
+ * logged with the same fields.
  *
  * **Flush + race guard**: For `'complete'`, `'abort'`, and `'error'`, the
  * function first calls {@link flushAndStop} so buffered tokens are persisted
@@ -413,13 +432,14 @@ export function stopStream(
     }
   }
 
-  // Terminal-state persistence: on abort/error the turn's assistant message
-  // is now final (flushed content + marker applied), so write it to the
-  // backend. Runs after the marker update so the payload reflects the final
-  // in-memory state; what survives a restart is the content and the terminal
-  // `done` flag (the `stopped` marker is a session-only UI flag the backend
-  // schema does not store). `skipPersist` overrides the write for destructive
-  // flows (delete / clear-all) where the conversation itself is being removed.
+  // Terminal-state persistence: the turn's assistant message is now final
+  // (flushed content + marker applied), so write it to the backend for every
+  // terminal state that persists (complete/abort/error). Runs after the
+  // marker update so the payload reflects the final in-memory state; what
+  // survives a restart is the content and the terminal `done` flag (the
+  // `stopped` marker is a session-only UI flag the backend schema does not
+  // store). `skipPersist` overrides the write for destructive flows (delete /
+  // clear-all) where the conversation itself is being removed.
   if (transition.persist) {
     resolveTerminalAssistantMessage(conversationId, activeRequestId, !options?.skipPersist);
   }

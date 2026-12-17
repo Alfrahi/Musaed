@@ -48,6 +48,16 @@ const messageStoreActions = vi.hoisted(() => ({
       [conversationId]: msgs.filter((m) => m.id !== messageId),
     };
   }),
+  // Mirrors the real batch removal (used by the turn-replacement resend).
+  removeMessages: vi.fn((conversationId: string, messageIds: string[]) => {
+    const msgs = messageStoreState.messages[conversationId];
+    if (!msgs || messageIds.length === 0) return;
+    const ids = new Set(messageIds);
+    messageStoreState.messages = {
+      ...messageStoreState.messages,
+      [conversationId]: msgs.filter((m) => !ids.has(m.id)),
+    };
+  }),
   // Mirrors the real append/replace semantics: content is appended unless
   // `replace` is set.
   updateLastMessage: vi.fn((conversationId: string, update: Partial<Message>, replace = false) => {
@@ -109,6 +119,7 @@ const mockPersistMessage = vi.hoisted(() =>
   vi.fn().mockResolvedValue({ success: true, retries: 0 })
 );
 const mockStopStream = vi.hoisted(() => vi.fn());
+const mockFlushAndStop = vi.hoisted(() => vi.fn());
 const mockToastError = vi.hoisted(() => vi.fn());
 const mockToastNotify = vi.hoisted(() => vi.fn());
 const mockLogger = vi.hoisted(() => ({ error: vi.fn(), warn: vi.fn() }));
@@ -149,11 +160,16 @@ vi.mock('@/store/model-params-store', () => ({
 
 vi.mock('@/store/coordination', () => ({
   stopStream: (...args: unknown[]) => mockStopStream(...(args as [string, string, string?])),
+  flushAndStop: (...args: unknown[]) => mockFlushAndStop(...(args as [string])),
 }));
 
+// The ui-store error setter emits a store-mutation trace via traceApi; the
+// real ui-store is used for the stream-failure assertions below, so the
+// trace edge must be inert.
 vi.mock('@/lib/ipc', () => ({
   chatApi: mockChatApi,
   conversationApi: mockConversationApi,
+  traceApi: { append: vi.fn().mockResolvedValue(undefined) },
 }));
 
 vi.mock('@/lib/message-persistence', () => ({
@@ -181,6 +197,9 @@ import { ALREADY_STREAMING_TOAST_ID } from './streaming-guard';
 // Real streaming store (not mocked): the send-during-stream guard test seeds
 // an active stream through the production store implementation.
 import { useStreamingStore } from '@/store/streaming-store';
+// Real ui-store (not mocked): the stream-failure handler surfaces errors
+// through it; assertions read the resulting state.
+import { useUIStore } from '@/store/ui-store';
 
 // The teardown double applies the same store effect the real coordination
 // teardown produces (registration removal), so initiation and teardown
@@ -202,7 +221,6 @@ const mockT = vi.fn((key: string, values?: Record<string, string | number | bool
 });
 
 const mockAssembleChatRag = vi.fn().mockResolvedValue({ ragSources: undefined });
-const mockHandleStreamError = vi.fn();
 // Production wires this to coordinateStartStream, which registers the stream
 // in the real streaming store; the send pipeline's cancellation checks read
 // that registration after each await, so the double must do the same.
@@ -219,14 +237,12 @@ function createService(
     paramsStop: string[];
     t: typeof mockT;
     assembleChatRag: typeof mockAssembleChatRag;
-    handleStreamError: typeof mockHandleStreamError;
     initiateStreaming: typeof mockInitiateStreaming;
   }>
 ) {
   return new ChatSendService({
     t: overrides?.t ?? mockT,
     assembleChatRag: overrides?.assembleChatRag ?? mockAssembleChatRag,
-    handleStreamError: overrides?.handleStreamError ?? mockHandleStreamError,
     initiateStreaming: overrides?.initiateStreaming ?? mockInitiateStreaming,
     contextWindow: overrides?.contextWindow ?? 4096,
     defaultParams: overrides?.defaultParams ?? DEFAULT_MODEL_PARAMS,
@@ -246,6 +262,7 @@ beforeEach(() => {
     pendingMetrics: {},
     flushedStreams: new Set(),
   });
+  useUIStore.setState({ errorMessage: null });
   messageStoreState.messages = { conv1: [] };
   conversationStoreState.currentConversationId = 'conv1';
   conversationStoreState.conversations = {
@@ -294,7 +311,8 @@ describe('ChatSendService.sendMessage', () => {
     // With no system prompt and no history, the payload is a single user message.
     expect(payload.messages).toEqual([{ role: 'user', content: 'hello' }]);
     expect(mockPersistMessage).toHaveBeenCalled();
-    expect(mockHandleStreamError).not.toHaveBeenCalled();
+    expect(useUIStore.getState().errorMessage).toBeNull();
+    expect(mockToastError).not.toHaveBeenCalled();
   });
 
   it('injects file attachments into the prompt', async () => {
@@ -875,15 +893,27 @@ describe('ChatSendService.sendMessage', () => {
     ]);
   });
 
-  it('routes chatApi failures to handleStreamError', async () => {
+  // A chat failure whose stream is still registered is a stream failure:
+  // buffered tokens are flushed, the turn's assistant message is marked with
+  // the translated error (resolved by requestId), the teardown routes through
+  // the single coordination entry point with the 'error' reason, and the user
+  // is told.
+  it("marks this turn's assistant message with the error and tears the stream down when chatApi fails", async () => {
     mockChatApi.chat.mockRejectedValue(new Error('API failure'));
     const service = createService();
 
     await service.sendMessage({ input: 'hello' });
 
-    expect(mockHandleStreamError).toHaveBeenCalledTimes(1);
-    expect(mockHandleStreamError.mock.calls[0][0]).toBeInstanceOf(Error);
-    expect(mockHandleStreamError.mock.calls[0][1]).toBe('conv1');
+    expect(mockFlushAndStop).toHaveBeenCalledWith('conv1');
+    const [, assistantMsg] = messageStoreActions.addMessages.mock.calls[0][1];
+    expect(messageStoreActions.updateMessage).toHaveBeenCalledWith('conv1', assistantMsg.id, {
+      content: '\n\n[chat.errorPrefix: API failure]',
+      done: true,
+      error: { code: 'STREAM_FAILED', message: 'API failure' },
+    });
+    expect(mockStopStream).toHaveBeenCalledWith('conv1', 'error');
+    expect(useUIStore.getState().errorMessage).toBe('API failure');
+    expect(mockToastError).toHaveBeenCalledWith('API failure');
   });
 
   it('reports the send as started when chatApi.chat returns non-true (connection failure)', async () => {
@@ -892,11 +922,87 @@ describe('ChatSendService.sendMessage', () => {
 
     // The turn (user + assistant messages) was already created when the chat
     // call went out, so the attempt counts as started even though the call
-    // itself failed and the stream-error handler takes over.
+    // itself failed and the stream-failure handler takes over.
     await expect(service.sendMessage({ input: 'hello' })).resolves.toBe(true);
 
-    expect(mockHandleStreamError).toHaveBeenCalledTimes(1);
-    expect(mockHandleStreamError.mock.calls[0][0]).toBeInstanceOf(Error);
+    const [, assistantMsg] = messageStoreActions.addMessages.mock.calls[0][1];
+    expect(messageStoreActions.updateMessage).toHaveBeenCalledWith(
+      'conv1',
+      assistantMsg.id,
+      expect.objectContaining({
+        done: true,
+        error: expect.objectContaining({ code: 'STREAM_FAILED' }),
+      })
+    );
+    expect(mockStopStream).toHaveBeenCalledWith('conv1', 'error');
+  });
+
+  // The stream-failure handler drops cancellation-flavored errors silently:
+  // a deliberately stopped generation must not produce a "stream failed"
+  // toast or an error marker on the message.
+  it('stays silent for cancellation-flavored chat failures', async () => {
+    mockChatApi.chat.mockRejectedValue(new Error('Stream cancelled by request'));
+    const service = createService();
+
+    await service.sendMessage({ input: 'hello' });
+
+    expect(mockFlushAndStop).not.toHaveBeenCalled();
+    expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
+    expect(mockStopStream).not.toHaveBeenCalled();
+    expect(useUIStore.getState().errorMessage).toBeNull();
+    expect(mockToastError).not.toHaveBeenCalled();
+  });
+
+  // Ollama's "runner process has terminated" failure means the requested
+  // context size most likely does not fit in memory; the surfaced error must
+  // carry the hint so the user knows to lower numCtx.
+  it('appends the context-size hint when the model runner terminated', async () => {
+    mockChatApi.chat.mockRejectedValue(new Error('Ollama: runner process has terminated'));
+    const service = createService();
+
+    await service.sendMessage({ input: 'hello' });
+
+    const [, assistantMsg] = messageStoreActions.addMessages.mock.calls[0][1];
+    expect(messageStoreActions.updateMessage).toHaveBeenCalledWith('conv1', assistantMsg.id, {
+      content: '\n\n[chat.errorPrefix: Ollama: runner process has terminated. chat.modelLoadHint]',
+      done: true,
+      error: {
+        code: 'STREAM_FAILED',
+        message: 'Ollama: runner process has terminated. chat.modelLoadHint',
+      },
+    });
+    expect(useUIStore.getState().errorMessage).toBe(
+      'Ollama: runner process has terminated. chat.modelLoadHint'
+    );
+  });
+
+  // The error marker targets THIS stream's assistant placeholder (resolved by
+  // requestId, like the coordination layer's terminal writes). A per-message
+  // delete during the in-flight chat removes the placeholder while the
+  // registration is intact — neither the flushed buffer nor the error marker
+  // may land on an unrelated message such as the user's prompt (the
+  // coordination layer's flush discards an orphaned buffer; see its tests).
+  it('does not stamp the error onto an unrelated message when the placeholder was deleted mid-flight', async () => {
+    mockChatApi.chat.mockImplementation(async () => {
+      // The user deletes the still-empty placeholder while the request is in
+      // flight; the stream registration stays intact, so this is not a
+      // cancellation.
+      const [, assistantMsg] = messageStoreActions.addMessages.mock.calls[0][1];
+      messageStoreActions.removeMessage('conv1', assistantMsg.id);
+      throw new Error('boom');
+    });
+    const service = createService();
+
+    await service.sendMessage({ input: 'hello' });
+
+    // No write touches the conversation's messages: no error marker…
+    expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
+    // …and no last-message append for the flushed buffer.
+    expect(messageStoreActions.updateLastMessage).not.toHaveBeenCalled();
+    // Teardown and user feedback still run for the failed stream.
+    expect(mockStopStream).toHaveBeenCalledWith('conv1', 'error');
+    expect(useUIStore.getState().errorMessage).toBe('boom');
+    expect(mockToastError).toHaveBeenCalledWith('boom');
   });
 
   it('continues the send when RAG assembly returns undefined sources', async () => {
@@ -1034,7 +1140,8 @@ describe('ChatSendService.sendMessage', () => {
     expect(messageStoreActions.addMessages).not.toHaveBeenCalled();
     expect(mockChatApi.chat).not.toHaveBeenCalled();
     expect(mockStopStream).not.toHaveBeenCalled();
-    expect(mockHandleStreamError).not.toHaveBeenCalled();
+    expect(useUIStore.getState().errorMessage).toBeNull();
+    expect(mockToastError).not.toHaveBeenCalled();
   });
 
   // A stop while the chat request itself is in flight leaves no local
@@ -1057,7 +1164,8 @@ describe('ChatSendService.sendMessage', () => {
     await expect(pending).resolves.toBe(true);
 
     expect(mockChatApi.abort).toHaveBeenCalledWith(issuedRequestId);
-    expect(mockHandleStreamError).not.toHaveBeenCalled();
+    expect(mockFlushAndStop).not.toHaveBeenCalled();
+    expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
     expect(mockToastError).not.toHaveBeenCalled();
     expect(mockStopStream).not.toHaveBeenCalled();
   });
@@ -1077,7 +1185,8 @@ describe('ChatSendService.sendMessage', () => {
       'Failed to abort the backend request after cancellation',
       expect.objectContaining({ requestId: expect.any(String) })
     );
-    expect(mockHandleStreamError).not.toHaveBeenCalled();
+    expect(mockFlushAndStop).not.toHaveBeenCalled();
+    expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
   });
 
   // The common production race: the chat call REJECTS after a mid-flight
@@ -1098,7 +1207,8 @@ describe('ChatSendService.sendMessage', () => {
     await expect(pending).resolves.toBe(true);
 
     expect(mockChatApi.abort).toHaveBeenCalledWith(issuedRequestId);
-    expect(mockHandleStreamError).not.toHaveBeenCalled();
+    expect(mockFlushAndStop).not.toHaveBeenCalled();
+    expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
     expect(mockToastError).not.toHaveBeenCalled();
   });
 
@@ -1185,6 +1295,255 @@ describe('ChatSendService.sendMessage', () => {
     );
     const payload = mockChatApi.chat.mock.calls[0][0];
     expect(payload.messages[payload.messages.length - 1].content).toBe('hello');
+  });
+  // ---------------------------------------------------------------------------
+  // Turn replacement (retry/continue/regenerate)
+  // ---------------------------------------------------------------------------
+  // The replaced messages are handed to the pipeline as ids and removed ONLY
+  // after every admission check has passed and the cancellation window has
+  // closed — a rejected or cancelled attempt must never destroy the turn it
+  // was going to replace.
+  describe('turn replacement (replacesMessageIds)', () => {
+    /** Seed one completed earlier turn plus the trailing (replaced) turn. */
+    function seedWithTrailingTurn(): void {
+      messageStoreState.messages = {
+        conv1: [
+          { id: 'u0', role: 'user', content: 'earlier question', timestamp: 1, requestId: 'req-0' },
+          {
+            id: 'a0',
+            role: 'assistant',
+            content: 'earlier answer',
+            timestamp: 2,
+            model: 'llama3',
+            requestId: 'req-0',
+            done: true,
+          },
+          {
+            id: 'u-old',
+            role: 'user',
+            content: 'failed question',
+            timestamp: 3,
+            requestId: 'req-old',
+          },
+          {
+            id: 'a-old',
+            role: 'assistant',
+            content: 'failed answer',
+            timestamp: 4,
+            model: 'llama3',
+            requestId: 'req-old',
+            done: true,
+            error: { code: 'STREAM_FAILED', message: 'boom' },
+          },
+        ],
+      };
+    }
+
+    it('removes the replaced messages after admission and excludes them from the model context', async () => {
+      seedWithTrailingTurn();
+      const service = createService();
+
+      await service.sendMessage({
+        input: 'retry please',
+        replacesMessageIds: ['u-old', 'a-old'],
+      });
+
+      // The replaced pair is gone from the store; the earlier turns remain,
+      // followed by the freshly created replacement turn.
+      const ids = messageStoreState.messages['conv1'].map((m) => m.id);
+      expect(ids.slice(0, 2)).toEqual(['u0', 'a0']);
+      expect(ids).toHaveLength(4);
+      // One backend delete per replaced row.
+      expect(mockConversationApi.deleteMessage).toHaveBeenCalledTimes(2);
+      expect(mockConversationApi.deleteMessage).toHaveBeenCalledWith('conv1', 'u-old');
+      expect(mockConversationApi.deleteMessage).toHaveBeenCalledWith('conv1', 'a-old');
+
+      // The replacement turn was appended after the remaining history…
+      expect(messageStoreActions.addMessages).toHaveBeenCalledWith(
+        'conv1',
+        expect.arrayContaining([expect.objectContaining({ role: 'assistant', content: '' })])
+      );
+      // …and the model context holds the earlier turn and the resent prompt
+      // exactly once — the replaced pair appears zero times.
+      const payload = mockChatApi.chat.mock.calls[0][0];
+      expect(payload.messages).toEqual([
+        { role: 'user', content: 'earlier question' },
+        { role: 'assistant', content: 'earlier answer' },
+        { role: 'user', content: 'retry please' },
+      ]);
+    });
+
+    it('keeps the replaced turn when no model is selected', async () => {
+      seedWithTrailingTurn();
+      modelStoreState.selectedModel = '';
+      const service = createService();
+
+      await service.sendMessage({ input: 'hello', replacesMessageIds: ['u-old', 'a-old'] });
+
+      expect(messageStoreState.messages['conv1']).toHaveLength(4);
+      expect(mockConversationApi.deleteMessage).not.toHaveBeenCalled();
+      expect(mockChatApi.chat).not.toHaveBeenCalled();
+    });
+
+    it('keeps the replaced turn when the message exceeds the max content length', async () => {
+      seedWithTrailingTurn();
+      const service = createService();
+
+      await service.sendMessage({
+        input: 'x'.repeat(300000),
+        replacesMessageIds: ['u-old', 'a-old'],
+      });
+
+      expect(messageStoreState.messages['conv1']).toHaveLength(4);
+      expect(mockConversationApi.deleteMessage).not.toHaveBeenCalled();
+      expect(mockChatApi.chat).not.toHaveBeenCalled();
+    });
+
+    it('keeps the replaced turn when the images fail the attachment limits', async () => {
+      seedWithTrailingTurn();
+      const service = createService();
+      // A length that is a valid multiple of four, so the value passes the
+      // base64 shape check and reaches the size limit instead of being
+      // dropped as malformed.
+      const oversized =
+        'data:image/png;base64,' + 'A'.repeat(VALIDATION_LIMITS.MAX_IMAGE_B64_LEN + 4);
+
+      await service.sendMessage({
+        input: 'hello',
+        images: [oversized],
+        replacesMessageIds: ['u-old', 'a-old'],
+      });
+
+      expect(messageStoreState.messages['conv1']).toHaveLength(4);
+      expect(mockConversationApi.deleteMessage).not.toHaveBeenCalled();
+      expect(mockChatApi.chat).not.toHaveBeenCalled();
+    });
+
+    it('keeps the replaced turn when the stream is stopped during RAG assembly', async () => {
+      seedWithTrailingTurn();
+      let resolveRag: (value: { ragSources?: undefined }) => void = () => {};
+      mockAssembleChatRag.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveRag = resolve;
+          })
+      );
+      const service = createService();
+      const pending = service.sendMessage({
+        input: 'hello',
+        replacesMessageIds: ['u-old', 'a-old'],
+      });
+
+      // The user stops mid-assembly: the removal must not have been committed.
+      useStreamingStore.getState().stopStream('conv1');
+      resolveRag({});
+
+      await expect(pending).resolves.toBe(false);
+      expect(messageStoreState.messages['conv1']).toHaveLength(4);
+      expect(mockConversationApi.deleteMessage).not.toHaveBeenCalled();
+      expect(mockChatApi.chat).not.toHaveBeenCalled();
+    });
+
+    it('abandons the replacement when the acted-on turn is no longer trailing at commit time', async () => {
+      // The affordances render from a render-time snapshot; if a newer turn
+      // landed between the click and the pipeline's commit point, replacing
+      // the acted-on (now mid-conversation) pair would reorder the
+      // conversation. The attempt is abandoned instead: nothing is removed,
+      // nothing is sent.
+      messageStoreState.messages = {
+        conv1: [
+          { id: 'u0', role: 'user', content: 'earlier question', timestamp: 1, requestId: 'req-0' },
+          {
+            id: 'a0',
+            role: 'assistant',
+            content: 'earlier answer',
+            timestamp: 2,
+            model: 'llama3',
+            requestId: 'req-0',
+            done: true,
+          },
+          {
+            id: 'u-old',
+            role: 'user',
+            content: 'failed question',
+            timestamp: 3,
+            requestId: 'req-old',
+          },
+          {
+            id: 'a-old',
+            role: 'assistant',
+            content: 'failed answer',
+            timestamp: 4,
+            model: 'llama3',
+            requestId: 'req-old',
+            done: true,
+          },
+          {
+            id: 'u-new',
+            role: 'user',
+            content: 'newer question',
+            timestamp: 5,
+            requestId: 'req-new',
+          },
+          {
+            id: 'a-new',
+            role: 'assistant',
+            content: 'newer answer',
+            timestamp: 6,
+            model: 'llama3',
+            requestId: 'req-new',
+            done: true,
+          },
+        ],
+      };
+
+      const service = createService();
+      await expect(
+        service.sendMessage({
+          input: 'retry please',
+          replacesMessageIds: ['u-old', 'a-old'],
+        })
+      ).resolves.toBe(false);
+
+      // Nothing was removed, nothing was sent, and the stale attempt's stream
+      // registration was torn down as orphan cleanup.
+      expect(messageStoreState.messages['conv1']).toHaveLength(6);
+      expect(mockConversationApi.deleteMessage).not.toHaveBeenCalled();
+      expect(mockChatApi.chat).not.toHaveBeenCalled();
+      expect(messageStoreActions.addMessages).not.toHaveBeenCalled();
+      expect(mockStopStream).toHaveBeenCalledWith('conv1', 'batch-end', expect.any(String));
+    });
+
+    it('removes only the listed messages when the caller passes a subset', async () => {
+      seedWithTrailingTurn();
+      const service = createService();
+
+      await service.sendMessage({ input: 'hello', replacesMessageIds: ['a-old'] });
+
+      const ids = messageStoreState.messages['conv1'].map((m) => m.id);
+      expect(ids.slice(0, 3)).toEqual(['u0', 'a0', 'u-old']);
+      expect(ids).toHaveLength(5); // remaining messages + the replacement turn
+      expect(mockConversationApi.deleteMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('logs a failing backend delete and keeps the resend alive', async () => {
+      seedWithTrailingTurn();
+      mockConversationApi.deleteMessage.mockRejectedValueOnce(new Error('backend gone'));
+      const service = createService();
+
+      await service.sendMessage({ input: 'hello', replacesMessageIds: ['u-old', 'a-old'] });
+
+      // The store removal is not rolled back by a backend failure, and the
+      // deletion error is logged instead of escaping into the caller.
+      const ids = messageStoreState.messages['conv1'].map((m) => m.id);
+      expect(ids.slice(0, 2)).toEqual(['u0', 'a0']);
+      expect(ids).toHaveLength(4);
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        'Failed to delete replaced message from backend',
+        expect.objectContaining({ conversationId: 'conv1', messageId: 'u-old' })
+      );
+      expect(mockChatApi.chat).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

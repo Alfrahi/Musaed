@@ -11,9 +11,6 @@ import { mockAllDependencies } from './shared/mocks';
 // Mock the sibling hooks so the facade's compose boundary is tested in
 // isolation.
 const chatRagMock = vi.hoisted(() => ({ assembleChatRag: vi.fn() }));
-const chatStreamMock = vi.hoisted(() => ({
-  handleStreamError: vi.fn(),
-}));
 
 // Mock ChatSendService to intercept the delegation. The mock must be a
 // constructor (callable with `new`) that returns the service mock object.
@@ -23,7 +20,6 @@ const serviceMock = vi.hoisted(() => ({
 }));
 
 vi.mock('./useChatRag', () => ({ useChatRag: () => chatRagMock }));
-vi.mock('./useChatStream', () => ({ useChatStream: () => chatStreamMock }));
 vi.mock('../services/ChatSendService', () => ({
   ChatSendService: vi.fn().mockImplementation(function () {
     return serviceMock;
@@ -57,7 +53,6 @@ describe('useChatSend (facade)', () => {
     const deps = mockFn.mock.calls[0][0];
     expect(deps).toHaveProperty('t');
     expect(deps).toHaveProperty('assembleChatRag', chatRagMock.assembleChatRag);
-    expect(deps).toHaveProperty('handleStreamError', chatStreamMock.handleStreamError);
     expect(deps).toHaveProperty('initiateStreaming');
     expect(deps).toHaveProperty('contextWindow');
     expect(deps).toHaveProperty('defaultParams');
@@ -79,6 +74,21 @@ describe('useChatSend (facade)', () => {
       input: 'hello',
       images: ['img1'],
       files: [{ name: 'f.txt', content: 'body', size: 4, type: 'text/plain' }],
+    });
+  });
+
+  it('delegates the replaced-message ids for turn replacement', async () => {
+    const { result } = renderHook(() => useChatSend());
+
+    await act(async () => {
+      await result.current.sendMessage('retry', [], undefined, ['u-old', 'a-old']);
+    });
+
+    expect(serviceMock.sendMessage).toHaveBeenCalledWith({
+      input: 'retry',
+      images: [],
+      files: undefined,
+      replacesMessageIds: ['u-old', 'a-old'],
     });
   });
 

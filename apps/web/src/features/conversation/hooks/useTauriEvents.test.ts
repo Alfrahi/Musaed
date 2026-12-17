@@ -83,10 +83,6 @@ vi.mock('./useAutoTitle', () => ({
   triggerAutoTitle: vi.fn(),
 }));
 
-vi.mock('@/lib/message-persistence', () => ({
-  persistMessage: vi.fn().mockResolvedValue({ success: true, retries: 0 }),
-}));
-
 vi.mock('@/lib/logger', () => ({
   logger: { error: vi.fn() },
 }));

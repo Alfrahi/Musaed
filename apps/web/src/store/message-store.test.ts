@@ -79,11 +79,11 @@ describe('useMessageStore', () => {
   // default) — switching to `replace: true` would drop the first batch of
   // tokens when a second flush handles late-arriving tokens.
   //
-  // `handleStreamError` in useChatStream.ts also relies on the append mode:
-  // it calls `flushAndStop` (appends buffered partial tokens), then a manual
-  // `updateLastMessage({ content: '\n\n[Error: …]', … }, false)` to append
-  // the error prefix to whatever partial tokens were already written. Both
-  // paths assume append is the default.
+  // The send pipeline's stream-failure handler (ChatSendService) also relies
+  // on the append mode: it calls `flushAndStop` (appends buffered partial
+  // tokens), then a targeted `updateMessage` appending the error prefix after
+  // whatever partial tokens the flush already wrote. Both paths assume append
+  // semantics.
   describe('updateLastMessage', () => {
     it('appends update.content to the last message when replace is omitted', () => {
       const conv = 'conv-1';
@@ -258,6 +258,45 @@ describe('useMessageStore', () => {
 
     it('is a no-op when the conversation has no messages in the store', () => {
       useMessageStore.getState().removeMessage('nonexistent', 'm1');
+      expect(useMessageStore.getState().messages['nonexistent']).toBeUndefined();
+    });
+  });
+
+  // Batch variant of removeMessage: the turn-replacement resend deletes a
+  // whole user+assistant pair in ONE mutation, so observers never see the
+  // conversation half-deleted between the two removals.
+  describe('removeMessages', () => {
+    it('removes every listed id in one update', () => {
+      const conv = 'conv-1';
+      useMessageStore
+        .getState()
+        .setMessages(conv, [makeMessage('m1'), makeMessage('m2'), makeMessage('m3')]);
+      useMessageStore.getState().removeMessages(conv, ['m1', 'm3']);
+
+      const result = useMessageStore.getState().messages[conv];
+      expect(result).toHaveLength(1);
+      expect(result[0].id).toBe('m2');
+    });
+
+    it('ignores ids that do not exist and removes the ones that do', () => {
+      const conv = 'conv-1';
+      useMessageStore.getState().setMessages(conv, [makeMessage('m1'), makeMessage('m2')]);
+      useMessageStore.getState().removeMessages(conv, ['m2', 'nonexistent']);
+
+      const result = useMessageStore.getState().messages[conv];
+      expect(result.map((m) => m.id)).toEqual(['m1']);
+    });
+
+    it('is a no-op for an empty id list', () => {
+      const conv = 'conv-1';
+      useMessageStore.getState().setMessages(conv, [makeMessage('m1')]);
+      useMessageStore.getState().removeMessages(conv, []);
+
+      expect(useMessageStore.getState().messages[conv]).toHaveLength(1);
+    });
+
+    it('is a no-op when the conversation has no messages in the store', () => {
+      useMessageStore.getState().removeMessages('nonexistent', ['m1']);
       expect(useMessageStore.getState().messages['nonexistent']).toBeUndefined();
     });
   });

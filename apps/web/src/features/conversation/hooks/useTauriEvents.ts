@@ -10,7 +10,6 @@ import { translate } from '@/lib/i18n';
 import { stopStream } from '@/store/coordination';
 import { useMessageStore } from '@/store/message-store';
 import { triggerAutoTitle } from './useAutoTitle';
-import { persistMessage } from '@/lib/message-persistence';
 import {
   sanitizeError,
   BackendErrorSchema,
@@ -73,45 +72,16 @@ const handleToken = (payload: OllamaToken) => {
   // On stream completion, flush remaining content + metrics and clean up.
   // Uses reason 'complete' (not 'abort') so the assistant message is NOT
   // marked `stopped:true` — that flag is reserved for user-initiated aborts.
-  // This also ensures metrics are flushed onto the message for
-  // TokenContextBar visualization.
+  // The coordinator also persists the completed reply to the backend through
+  // the retrying append wrapper, so the handler never writes message content
+  // itself.
   if (payload.done) {
     stopStream(convId, 'complete');
 
-    // Persist the completed assistant message to Rust backend with retry logic.
-    // Guard against the conversation being deleted between stream start and
-    // completion: `messages[convId]` may be undefined if the
-    // user deleted the conversation while the stream was still in flight.
+    // Auto-generate title only if the conversation still exists: the message
+    // store holds nothing for a conversation deleted while the stream was
+    // still in flight.
     const msgs = useMessageStore.getState().messages[convId];
-    const lastMsg = msgs?.[msgs.length - 1];
-    if (lastMsg && lastMsg.role === 'assistant') {
-      persistMessage(convId, lastMsg)
-        .then((result) => {
-          if (!result.success) {
-            const lang = useSettingsStore.getState().globalSettings.language;
-            toast.error(translate('error.messageSaveFailed', lang));
-            logger.error('Message persistence failed after retries', {
-              conversationId: convId,
-              messageId: lastMsg.id,
-              role: lastMsg.role,
-              retries: result.retries,
-              error: result.error,
-            });
-          }
-        })
-        .catch((err: unknown) => {
-          // The wrapper resolves retryable failures into its result; a
-          // rejection means an unexpected crash. Log and swallow so event
-          // handling never ends in an unhandled promise rejection.
-          logger.error('Message persistence failed unexpectedly', {
-            conversationId: convId,
-            messageId: lastMsg.id,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        });
-    }
-
-    // Auto-generate title only if the conversation still exists
     if (msgs?.length) {
       triggerAutoTitle(convId);
     }

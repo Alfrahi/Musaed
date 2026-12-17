@@ -8,6 +8,7 @@ import { useMessageStore } from '@/store/message-store';
 import { useStreamingStore } from '@/store/streaming-store';
 import { useSettingsStore } from '@/store/settings-store';
 import { useModelStore } from '@/store/model-store';
+import { conversationApi } from '@/lib/ipc';
 import { DEFAULT_SETTINGS } from '@musaed/contracts';
 
 vi.mock('@/lib/i18n', async () => {
@@ -89,7 +90,10 @@ describe('ChatWindow', () => {
     });
     useMessageStore.setState({ messages: {} });
     useUIStore.setState({ isHydrated: true, isOllamaConnected: true });
-    useModelStore.setState({ models: [{ name: 'llama3.2', size: 2000000000 }] });
+    useModelStore.setState({
+      models: [{ name: 'llama3.2', size: 2000000000 }],
+      selectedModel: 'llama3.2',
+    });
     useSettingsStore.setState({
       globalSettings: {
         temperature: 0.7,
@@ -217,7 +221,10 @@ describe('ChatWindow', () => {
   });
 
   describe('Error handling', () => {
-    it('renders error fallback when a message has an error and retries on button click', async () => {
+    // Retrying after an error REPLACES the failed turn: the previous
+    // user+assistant pair is removed from the conversation and the backend
+    // before the question is re-sent, instead of accumulating a duplicate.
+    it('renders error fallback when a message has an error and retry replaces the failed turn', async () => {
       useUIStore.setState({ isHydrated: true });
       useConversationStore.setState({
         currentConversationId: 'test-id',
@@ -252,16 +259,193 @@ describe('ChatWindow', () => {
         },
       });
 
+      const deleteSpy = vi.spyOn(conversationApi, 'deleteMessage').mockResolvedValue(undefined);
       const { sendMessage } = (await import('../hooks/useChatSend')).useChatSend();
       render(<ChatWindow />);
 
       // Error description should be displayed
       expect(screen.getByText('Stream failed')).toBeInTheDocument();
-      // Retry button should be present and trigger sendMessage with last user content
+      // Retry button should be present and re-send the last user content,
+      // handing the failed turn's pair to the send pipeline for replacement.
       const retryBtn = screen.getByText('fallback.retry');
       expect(retryBtn).toBeInTheDocument();
       retryBtn.click();
-      expect(sendMessage).toHaveBeenCalledWith('User query', []);
+      expect(sendMessage).toHaveBeenCalledWith('User query', [], undefined, ['msg-1', 'msg-2']);
+
+      // The UI layer mutates nothing itself: the store keeps every message and
+      // the backend delete is the pipeline's job (asserted there).
+      expect(useMessageStore.getState().messages['test-id']).toHaveLength(2);
+      expect(deleteSpy).not.toHaveBeenCalled();
+      deleteSpy.mockRestore();
+    });
+
+    // Continue on a stopped reply behaves like retry: the stopped turn's
+    // pair is replaced, not duplicated.
+    it('continuing a stopped reply replaces the stopped turn', async () => {
+      useUIStore.setState({ isHydrated: true });
+      useConversationStore.setState({
+        currentConversationId: 'test-id',
+        conversations: {
+          'test-id': {
+            id: 'test-id',
+            title: 'Stopped Test',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            model: 'llama3.2',
+            settings: DEFAULT_SETTINGS,
+          },
+        },
+      });
+      useMessageStore.setState({
+        messages: {
+          'test-id': [
+            {
+              id: 'msg-1',
+              role: 'user',
+              content: 'Stopped query',
+              timestamp: Date.now(),
+            },
+            {
+              id: 'msg-2',
+              role: 'assistant',
+              content: 'Partial answer',
+              timestamp: Date.now(),
+              stopped: true,
+              done: true,
+            },
+          ],
+        },
+      });
+
+      const deleteSpy = vi.spyOn(conversationApi, 'deleteMessage').mockResolvedValue(undefined);
+      const { sendMessage } = (await import('../hooks/useChatSend')).useChatSend();
+      render(<ChatWindow />);
+
+      const continueBtn = screen.getByText('chat.continue');
+      expect(continueBtn).toBeInTheDocument();
+      continueBtn.click();
+      expect(sendMessage).toHaveBeenCalledWith('Stopped query', [], undefined, ['msg-1', 'msg-2']);
+
+      // The UI layer mutates nothing itself (see the retry test above).
+      expect(useMessageStore.getState().messages['test-id']).toHaveLength(2);
+      expect(deleteSpy).not.toHaveBeenCalled();
+      deleteSpy.mockRestore();
+    });
+
+    // The retry affordance replaces the trailing turn, so it must not surface
+    // for an error on an earlier turn: old errors stay on their messages after
+    // newer turns succeed, and retrying one would replace the newer
+    // (successful) turn instead of the failed one.
+    it('does not offer retry for an error on an earlier, superseded turn', async () => {
+      useUIStore.setState({ isHydrated: true });
+      useConversationStore.setState({
+        currentConversationId: 'test-id',
+        conversations: {
+          'test-id': {
+            id: 'test-id',
+            title: 'Stale Error Test',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            model: 'llama3.2',
+            settings: DEFAULT_SETTINGS,
+          },
+        },
+      });
+      useMessageStore.setState({
+        messages: {
+          'test-id': [
+            {
+              id: 'msg-1',
+              role: 'user',
+              content: 'First query',
+              timestamp: Date.now(),
+            },
+            {
+              id: 'msg-2',
+              role: 'assistant',
+              content: 'Old failure',
+              timestamp: Date.now(),
+              error: { code: 'STREAM_ERR', message: 'Old failure' },
+            },
+            {
+              id: 'msg-3',
+              role: 'user',
+              content: 'Second query',
+              timestamp: Date.now(),
+            },
+            {
+              id: 'msg-4',
+              role: 'assistant',
+              content: 'Fresh answer',
+              timestamp: Date.now(),
+            },
+          ],
+        },
+      });
+
+      render(<ChatWindow />);
+
+      expect(screen.queryByText('fallback.retry')).not.toBeInTheDocument();
+    });
+
+    // Continue/regenerate replace the trailing turn, so both affordances are
+    // offered only on the last assistant bubble — an earlier turn can never be
+    // targeted, deleted, or reordered by them.
+    it('offers continue and regenerate only on the last assistant bubble', async () => {
+      useUIStore.setState({ isHydrated: true });
+      useConversationStore.setState({
+        currentConversationId: 'test-id',
+        conversations: {
+          'test-id': {
+            id: 'test-id',
+            title: 'Affordance Test',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            model: 'llama3.2',
+            settings: DEFAULT_SETTINGS,
+          },
+        },
+      });
+      useMessageStore.setState({
+        messages: {
+          'test-id': [
+            {
+              id: 'msg-1',
+              role: 'user',
+              content: 'First query',
+              timestamp: Date.now(),
+            },
+            {
+              id: 'msg-2',
+              role: 'assistant',
+              content: 'First answer',
+              timestamp: Date.now(),
+              stopped: true,
+              done: true,
+            },
+            {
+              id: 'msg-3',
+              role: 'user',
+              content: 'Second query',
+              timestamp: Date.now(),
+            },
+            {
+              id: 'msg-4',
+              role: 'assistant',
+              content: 'Second answer',
+              timestamp: Date.now(),
+            },
+          ],
+        },
+      });
+
+      render(<ChatWindow />);
+
+      // The first reply is stopped, but it is not the trailing turn: no
+      // continue affordance may render for it.
+      expect(screen.queryByText('chat.continue')).not.toBeInTheDocument();
+      // Regenerate renders for the trailing reply only.
+      expect(screen.getAllByRole('button', { name: 'chat.regenerate' })).toHaveLength(1);
     });
   });
 

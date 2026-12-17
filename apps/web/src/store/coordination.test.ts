@@ -39,6 +39,7 @@ vi.mock('@/lib/i18n', () => ({
 import {
   registerHydrationCoordination,
   abortActiveStream,
+  flushAndStop,
   stopStream,
   STOP_TRANSITIONS,
 } from './coordination';
@@ -336,6 +337,106 @@ describe('abortActiveStream', () => {
     );
     expect(useStreamingStore.getState().activeStreams['conv-2']).toBeUndefined();
     teardownSpy.mockRestore();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// flushAndStop — placeholder targeting
+// ---------------------------------------------------------------------------
+// The flushed delta belongs to THIS stream's assistant message. It is
+// appended only while the conversation's last message is that placeholder
+// (assistant + matching requestId); otherwise the delta is discarded instead
+// of being appended onto an unrelated message.
+describe('flushAndStop — placeholder targeting', () => {
+  beforeEach(() => {
+    useUIStore.setState({ isStreaming: true });
+  });
+
+  // A per-message delete during an in-flight stream removes the turn's
+  // assistant placeholder while the registration stays intact. The buffered
+  // tokens belong to the deleted reply — they must be discarded rather than
+  // appended onto the conversation's last message (the user's prompt).
+  it('discards the flushed buffer when the placeholder was deleted mid-stream', () => {
+    useStreamingStore.setState({
+      liveContent: { 'conv-1': { content: 'orphaned tokens' } },
+      pendingMetrics: {},
+      activeStreams: { 'conv-1': 'req-1' },
+      flushedStreams: new Set<string>(),
+    });
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [{ id: 'msg-1', role: 'user', content: 'hi', timestamp: 1, requestId: 'req-1' }],
+      },
+    });
+
+    flushAndStop('conv-1');
+
+    const msgs = useMessageStore.getState().messages['conv-1'];
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0].content).toBe('hi');
+    expect(msgs[0].done).toBeUndefined();
+  });
+
+  // A newer stream's reply must never inherit an older stream's flushed
+  // tokens: the append target is the stream's own placeholder only.
+  it('discards the flushed buffer when the last message belongs to a different stream', () => {
+    useStreamingStore.setState({
+      liveContent: { 'conv-1': { content: 'stale tokens' } },
+      pendingMetrics: {},
+      activeStreams: { 'conv-1': 'req-1' },
+      flushedStreams: new Set<string>(),
+    });
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [
+          { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1 },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: 'newer reply',
+            timestamp: 2,
+            requestId: 'req-2',
+            done: false,
+          },
+        ],
+      },
+    });
+
+    flushAndStop('conv-1');
+
+    const msgs = useMessageStore.getState().messages['conv-1'];
+    expect(msgs[1].content).toBe('newer reply');
+    expect(msgs[1].done).toBe(false);
+  });
+
+  it('still appends onto the placeholder when it is the last message and carries the stream requestId', () => {
+    useStreamingStore.setState({
+      liveContent: { 'conv-1': { content: 'hello' } },
+      pendingMetrics: {},
+      activeStreams: { 'conv-1': 'req-1' },
+      flushedStreams: new Set<string>(),
+    });
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [
+          { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1 },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: 'partial',
+            timestamp: 2,
+            requestId: 'req-1',
+            done: false,
+          },
+        ],
+      },
+    });
+
+    flushAndStop('conv-1');
+
+    const msgs = useMessageStore.getState().messages['conv-1'];
+    expect(msgs[1].content).toBe('partialhello');
+    expect(msgs[1].done).toBe(true);
   });
 });
 
@@ -696,10 +797,10 @@ describe('stopStream — double-stop resolution guard', () => {
     // Reproduces the bug race where both error paths fire for the same
     // failure (e.g. Ollama crashes mid-stream): the backend `ollama-error`
     // event triggers handleError → stopStream('error', reqId), and the
-    // chatApi.chat promise rejection triggers handleStreamError →
-    // stopStream('error'). The resolution guard must make the second call
-    // a no-op so buffered tokens flushed by the first call are not
-    // double-applied and `stopped` is never set.
+    // chatApi.chat promise rejection triggers the send pipeline's
+    // stream-failure handler → stopStream('error'). The resolution guard
+    // must make the second call a no-op so buffered tokens flushed by the
+    // first call are not double-applied and `stopped` is never set.
     stopStream('conv-1', 'error', 'req-1');
     expect(useStreamingStore.getState().activeStreams['conv-1']).toBeUndefined();
 
@@ -726,8 +827,9 @@ describe('stopStream — double-stop resolution guard', () => {
 // user-initiated aborts — a backend error is not a user stop), removes the
 // stream, and clears `isStreaming` when no streams remain. The error
 // prefix / `error` marker on the message is the caller's responsibility
-// (see useChatStream.handleStreamError), which is why `stopStream` only
-// touches `done` via the flush and leaves `stopped` untouched.
+// (see the send pipeline's stream-failure handler), which is why
+// `stopStream` only touches `done` via the flush and leaves `stopped`
+// untouched.
 describe('stopStream — error', () => {
   beforeEach(() => {
     useStreamingStore.setState({
@@ -929,7 +1031,7 @@ describe('STOP_TRANSITIONS', () => {
     expect(STOP_TRANSITIONS.complete).toEqual({
       flush: true,
       stoppedMarker: false,
-      persist: false,
+      persist: true,
     });
     expect(STOP_TRANSITIONS.abort).toEqual({ flush: true, stoppedMarker: true, persist: true });
     expect(STOP_TRANSITIONS.error).toEqual({ flush: true, stoppedMarker: null, persist: true });
@@ -945,13 +1047,11 @@ describe('STOP_TRANSITIONS', () => {
 // stopStream — terminal-state persistence
 // ---------------------------------------------------------------------------
 // Every terminal stream state must leave the assistant content persisted to
-// the backend, not only in the in-memory message store. The abort/error
-// resolutions write the final assistant message through the same retrying
-// append wrapper the completion path uses (the append command upserts by
-// message id, so a later completion safely overwrites the partial). Natural
-// completion keeps its single writer — the done-event handler, which persists
-// right after `stopStream` returns — so `stopStream('complete')` must NOT
-// persist here.
+// the backend, not only in the in-memory message store. All three content-
+// bearing resolutions (complete/abort/error) write the final assistant
+// message through the same retrying append wrapper, making the coordinator
+// the single writer of assistant content (the append command upserts by
+// message id, so duplicate resolutions are idempotent overwrites).
 describe('stopStream — terminal-state persistence', () => {
   beforeEach(() => {
     // Other describes above also drive abort/error teardowns through the same
@@ -1016,16 +1116,90 @@ describe('stopStream — terminal-state persistence', () => {
     expect(persisted.stopped).toBeUndefined();
   });
 
-  it('does not persist on complete — the done-event handler is the single writer there', () => {
+  it('persists the completed message on complete without the stop marker', () => {
+    // Natural completion persists through the same coordinator path as
+    // abort/error: one writer for every terminal state. The payload carries
+    // the flushed content, the terminal done flag, and `stopped: false`
+    // (the marker `complete` explicitly resets).
     stopStream('conv-1', 'complete');
 
-    expect(mockPersistMessage).not.toHaveBeenCalled();
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      'conv-1',
+      expect.objectContaining({
+        id: 'msg-2',
+        role: 'assistant',
+        content: 'partialhello',
+        done: true,
+        stopped: false,
+      })
+    );
   });
 
   it('does not persist on batch-end — buffered content is deliberately discarded', () => {
     stopStream('conv-1', 'batch-end');
 
     expect(mockPersistMessage).not.toHaveBeenCalled();
+  });
+
+  it('skips persistence for an empty, error-less completed turn but still normalizes it', () => {
+    // A done event with no tokens leaves an empty placeholder. There is
+    // nothing the user saw worth restoring, so no row is written — a blank
+    // row would come back after a restart as an unexplained empty bubble.
+    // The turn is still normalized to done:true so the live UI does not
+    // render it as in-flight.
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [
+          { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1, requestId: 'req-1' },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: '',
+            timestamp: 2,
+            done: false,
+            requestId: 'req-1',
+          },
+        ],
+      },
+    });
+    useStreamingStore.setState({ liveContent: {}, pendingMetrics: {} });
+
+    stopStream('conv-1', 'complete');
+
+    expect(mockPersistMessage).not.toHaveBeenCalled();
+    const msgs = useMessageStore.getState().messages['conv-1'];
+    expect(msgs[msgs.length - 1].done).toBe(true);
+    expect(msgs[msgs.length - 1].stopped).toBe(false);
+  });
+
+  it('does not persist or mark the previous turn reply on complete when this turn has no placeholder yet', () => {
+    // Same pre-stream-window guard as abort: the completed write must not
+    // land on the previous turn's reply when this stream's placeholder was
+    // never added (e.g. the conversation was deleted mid-stream).
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [
+          { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1, requestId: 'req-old' },
+          {
+            id: 'msg-old',
+            role: 'assistant',
+            content: 'previous completed reply',
+            timestamp: 2,
+            done: true,
+            requestId: 'req-old',
+            stopped: false,
+          },
+        ],
+      },
+    });
+    useStreamingStore.setState({ liveContent: {} });
+
+    stopStream('conv-1', 'complete', 'req-1');
+
+    expect(mockPersistMessage).not.toHaveBeenCalled();
+    const msgs = useMessageStore.getState().messages['conv-1'];
+    expect(msgs[msgs.length - 1].stopped).toBe(false);
   });
 
   it('skips persistence when the conversation was deleted mid-stream', () => {

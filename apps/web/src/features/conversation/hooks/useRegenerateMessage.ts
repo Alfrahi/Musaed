@@ -1,13 +1,14 @@
 'use client';
 
 import { useCallback } from 'react';
-import { useUIStore } from '@/store/ui-store';
 import type { Message } from '@musaed/contracts';
+import { resendReplacingTrailingTurn } from '../utils/turn-replacement';
 
 /**
- * Returns a `regenerateMessage` callback that finds the last user message
- * before the given assistant message and re-invokes `sendMessage` with its
- * content. Used by the context menu on assistant bubbles.
+ * Returns a `regenerateMessage` callback that re-invokes `sendMessage` with
+ * the trailing turn's question, REPLACING the trailing user+assistant pair
+ * instead of appending a duplicate of it. Used by the context menu on
+ * assistant bubbles — which renders it only on the last assistant message.
  */
 export function useRegenerateMessage(
   currentConversationId: string | null,
@@ -18,12 +19,12 @@ export function useRegenerateMessage(
     (assistantMsgId: string) => {
       if (!currentConversationId) return;
       const assistantIdx = messages.findIndex((m) => m.id === assistantMsgId);
-      if (assistantIdx === -1) return;
-      // Walk backward from the assistant message to find the preceding user message
-      const lastUser = messages.slice(0, assistantIdx).findLast((m) => m.role === 'user');
-      if (!lastUser) return;
-      useUIStore.getState().setErrorMessage(null);
-      void sendMessage(lastUser.content, lastUser.images ?? []);
+      // Replacement is trailing-turn-only: a stale call for a message that is
+      // no longer the conversation's last (a newer turn landed after this
+      // bubble rendered) must be a no-op, so an earlier turn is never deleted
+      // or reordered by a regenerate.
+      if (assistantIdx === -1 || assistantIdx !== messages.length - 1) return;
+      resendReplacingTrailingTurn(messages, sendMessage);
     },
     [currentConversationId, messages, sendMessage]
   );

@@ -19,8 +19,9 @@ import {
 import toast from 'react-hot-toast';
 import { useMessageStore } from '@/store/message-store';
 import { useSettingsStore } from '@/store/settings-store';
+import { useUIStore } from '@/store/ui-store';
 import { selectResolvedParams } from '@/store/model-params-store';
-import { stopStream } from '@/store/coordination';
+import { flushAndStop, stopStream } from '@/store/coordination';
 import { translate } from '@/lib/i18n';
 import {
   isConversationStreaming,
@@ -47,29 +48,18 @@ type AssembleChatRag = (
   ragTokenCount?: number;
 }>;
 
-/** Callback signature for stream error handling (injected from useChatStream hook). */
-type HandleStreamError = (
-  err: unknown,
-  conversationId: string,
-  requestId: string,
-  updateLastMessage: (id: string, update: Partial<Message>, replace: boolean) => void,
-  t: TranslationFn
-) => void;
-
 /** Callback signature for stream initiation (wired to the coordination layer). */
 type InitiateStreaming = (conversationId: string, requestId: string) => void;
 
 /** Dependencies injected into ChatSendService. All store access is via
  *  `.getState()` so the service reads fresh values at call time — no stale
- *  closures. React hooks (useChatRag, useChatStream) contribute their
- *  capabilities as plain function injections. */
+ *  closures. The useChatRag hook contributes its capability as a plain
+ *  function injection. */
 export interface ChatSendServiceDeps {
   /** Translation function for user-visible toasts and error messages. */
   t: TranslationFn;
   /** Resolve RAG context for a query; best-effort (failures are swallowed). */
   assembleChatRag: AssembleChatRag;
-  /** Handle a stream error: flush buffer, mark message, show toast. */
-  handleStreamError: HandleStreamError;
   /** Register a new stream in the coordination layer. */
   initiateStreaming: InitiateStreaming;
   /** Per-model context window size (from Ollama `/api/show`). */
@@ -88,6 +78,17 @@ export interface SendMessageParams {
   images?: string[];
   /** Text files attached to the message (content injected into the prompt). */
   files?: FileAttachment[];
+  /**
+   * Replace a prior turn with this send (retry/continue/regenerate): the
+   * listed messages — the acted-on turn's user message and the assistant
+   * reply that followed it — are removed from the message store and the
+   * backend. The removal is committed inside the pipeline, AFTER every
+   * admission check has passed and the cancellation window has closed,
+   * immediately before the replacement turn is created — so a rejected,
+   * cancelled, or failed pre-stream attempt never destroys the turn it was
+   * going to replace.
+   */
+  replacesMessageIds?: string[];
 }
 
 /** Parameters for `ChatSendService.editAndResend`. */
@@ -217,6 +218,9 @@ function buildChatPayload(
  * terminal stream state (complete, abort, error), so this pipeline never
  * writes assistant content to the backend.
  *
+ * Stream-failure handling also lives here (flush, error marker, teardown via
+ * `stopStream('error')`, user feedback) — see {@link handleStreamFailure}.
+ *
  * This service is framework-agnostic — it holds no React references and
  * reads all store state through the {@link readSendState} accessor, which
  * resolves every value from `getState()` at the point of use, so no read can
@@ -285,6 +289,67 @@ export class ChatSendService {
     }
     notifyAlreadyStreaming(this.deps.t('chat.alreadyStreaming'));
     return true;
+  }
+
+  /**
+   * Stream-failure handling for a chat request that failed while its stream
+   * registration was still intact (the caller's cancellation checks already
+   * filtered attempts whose registration was torn down by a stop path).
+   *
+   * Flushes buffered tokens — append mode, so the error prefix lands after
+   * whatever partial content is already on the assistant message — marks the
+   * message with the translated error, then routes the shutdown through
+   * `stopStream('error')` so the streaming store and the global `isStreaming`
+   * flag are cleaned up by the single coordination entry point. The
+   * `stopped` marker is never set: this is a failure, not a user-initiated
+   * stop.
+   *
+   * Ollama's "runner process has terminated" means the model crashed at
+   * load/eval time — most commonly the requested context size does not fit
+   * in memory. A hint is appended so the user knows to lower numCtx instead
+   * of retrying the same doomed request.
+   *
+   * Cancellation-flavored errors (the backend reports "aborted",
+   * "cancelled", "Stream cancelled", …) are dropped silently: the generation
+   * was stopped deliberately, and a "stream failed" toast for it would be
+   * wrong.
+   */
+  private handleStreamFailure(err: unknown, conversationId: string, requestId: string): void {
+    const t = this.deps.t;
+    const msg = err instanceof Error ? err.message : String(err);
+    const displayMsg = msg.includes('runner process has terminated')
+      ? `${msg}. ${t('chat.modelLoadHint')}`
+      : msg;
+    const lower = msg.toLowerCase();
+    if (['aborted', 'cancelled', 'canceled', 'cancel'].some((term) => lower.includes(term))) {
+      return;
+    }
+    logger.error('Chat error', { error: msg, requestId });
+    // Flush any buffered tokens before appending the error message — this
+    // mutates the assistant message in-place so the error prefix can be
+    // appended to whatever partial tokens are already showing.
+    flushAndStop(conversationId);
+    // Target the error marker at THIS stream's assistant message, resolved by
+    // requestId exactly like the coordination layer's terminal writes — never
+    // blindly at the conversation's last message. A per-message delete during
+    // the in-flight chat removes the placeholder while the registration is
+    // still intact; a blind last-message append would then stamp the error
+    // onto an unrelated message (e.g. the user's prompt). The flush above is
+    // requestId-targeted for the same reason and discards its buffer when the
+    // placeholder is gone. When there is nothing to mark, the teardown and
+    // user feedback below still run.
+    const msgs = useMessageStore.getState().messages[conversationId];
+    const placeholder = msgs?.[msgs.length - 1];
+    if (placeholder && placeholder.role === 'assistant' && placeholder.requestId === requestId) {
+      useMessageStore.getState().updateMessage(conversationId, placeholder.id, {
+        content: `${placeholder.content}\n\n[${t('chat.errorPrefix')}: ${displayMsg}]`,
+        done: true,
+        error: { code: 'STREAM_FAILED', message: displayMsg },
+      });
+    }
+    stopStream(conversationId, 'error');
+    useUIStore.getState().setErrorMessage(displayMsg);
+    toast.error(displayMsg);
   }
 
   /**
@@ -370,6 +435,34 @@ export class ChatSendService {
   }
 
   /**
+   * Remove the messages a retry/continue/regenerate send replaces (the acted-
+   * on turn's user message and the reply that followed it) from the message
+   * store and the backend. Runs only after the send is admitted and past the
+   * cancellation window — see {@link SendMessageParams.replacesMessageIds}.
+   * Unknown ids are ignored (the store action filters by id), so a caller
+   * working from a stale message list can never remove anything else.
+   *
+   * Backend deletions are fire-and-forget — the same policy as
+   * {@link deleteFollowingAssistantMessage}: failures are logged and never
+   * block the send; the fresh turn is on its way regardless, and the stale
+   * rows are reconciled by the next hydration.
+   */
+  private removeReplacedMessages(conversationId: string, messageIds: string[]): void {
+    // One store mutation for the whole turn: the conversation never renders
+    // in a half-deleted state between the user and reply removals.
+    useMessageStore.getState().removeMessages(conversationId, messageIds);
+    for (const messageId of messageIds) {
+      conversationApi.deleteMessage(conversationId, messageId).catch((err) => {
+        logger.error('Failed to delete replaced message from backend', {
+          error: err instanceof Error ? err.message : String(err),
+          conversationId,
+          messageId,
+        });
+      });
+    }
+  }
+
+  /**
    * Send a new chat message.
    *
    * Validates preconditions (rejecting re-entry while the conversation is
@@ -385,8 +478,8 @@ export class ChatSendService {
    * decide whether their local input was consumed.
    */
   async sendMessage(params: SendMessageParams): Promise<boolean> {
-    const { t, assembleChatRag, handleStreamError, initiateStreaming } = this.deps;
-    const { input, images = [], files = [] } = params;
+    const { t, assembleChatRag, initiateStreaming } = this.deps;
+    const { input, images = [], files = [], replacesMessageIds } = params;
 
     const trimmedInput = input.trim();
     const hasAttachments = images.length > 0 || files.length > 0;
@@ -459,6 +552,26 @@ export class ChatSendService {
       // typed input for a retry.
       if (this.sendCancelled(currentConversationId, requestId)) return false;
 
+      // Turn replacement (retry/continue/regenerate) is committed here: after
+      // admission, past the cancellation window, and immediately before the
+      // replacement turn is created (see
+      // {@link SendMessageParams.replacesMessageIds}).
+      if (replacesMessageIds?.length) {
+        // Commit only while the acted-on turn is still the conversation's
+        // trailing one. The affordances render from a render-time snapshot;
+        // if a newer turn landed between the click and this point, the
+        // replacement premise is stale — removing the acted-on pair would
+        // reorder the conversation — so the attempt is abandoned instead.
+        // The affordances have re-rendered for the current state by now.
+        const currentMessages = this.currentMessages(currentConversationId);
+        const lastCapturedId = replacesMessageIds[replacesMessageIds.length - 1];
+        if (currentMessages[currentMessages.length - 1]?.id !== lastCapturedId) {
+          stopStream(currentConversationId, 'batch-end', requestId);
+          return false;
+        }
+        this.removeReplacedMessages(currentConversationId, replacesMessageIds);
+      }
+
       // The await above gave the user time to change model or settings, so
       // the turn is built from state read NOW: the model stamped on the
       // assistant placeholder, the prompt shipped to the backend, and the
@@ -492,7 +605,6 @@ export class ChatSendService {
         assembledContext,
         ragTokenCount,
         t,
-        handleStreamError,
       });
       return true;
     } catch (err) {
@@ -516,7 +628,7 @@ export class ChatSendService {
    * the in-flight stream is still writing to.
    */
   async editAndResend(params: EditAndResendParams): Promise<void> {
-    const { t, assembleChatRag, handleStreamError, initiateStreaming } = this.deps;
+    const { t, assembleChatRag, initiateStreaming } = this.deps;
     const { editedMessageId, newContent, images = [] } = params;
 
     // Pre-flight validation via the point-of-use accessor (one synchronous
@@ -649,7 +761,6 @@ export class ChatSendService {
         assembledContext,
         ragTokenCount,
         t,
-        handleStreamError,
       });
     } catch (err) {
       stopStream(currentConversationId, 'batch-end', requestId);
@@ -692,7 +803,6 @@ export class ChatSendService {
     assembledContext?: string;
     ragTokenCount?: number;
     t: TranslationFn;
-    handleStreamError: HandleStreamError;
   }): Promise<void> {
     const {
       conversationId,
@@ -778,18 +888,12 @@ export class ChatSendService {
       // A stop while the call was in flight can also surface as a
       // rejection (backend cancellation report, IPC timeout). The stop
       // path owns the user feedback in that case — stay silent instead of
-      // delegating to the stream-error handler.
+      // running the stream-failure handler.
       if (this.sendCancelled(conversationId, requestId)) {
         this.cancelIssuedChatRequest(requestId);
         return;
       }
-      params.handleStreamError(
-        err,
-        conversationId,
-        requestId,
-        (id, update, replace) => useMessageStore.getState().updateLastMessage(id, update, replace),
-        t
-      );
+      this.handleStreamFailure(err, conversationId, requestId);
     }
   }
 }

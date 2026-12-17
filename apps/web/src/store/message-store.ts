@@ -17,6 +17,7 @@ export interface MessageState {
   updateLastMessage: (conversationId: string, update: Partial<Message>, replace?: boolean) => void;
   updateMessage: (conversationId: string, messageId: string, patch: Partial<Message>) => void;
   removeMessage: (conversationId: string, messageId: string) => void;
+  removeMessages: (conversationId: string, messageIds: string[]) => void;
   clearMessages: (conversationId: string) => void;
   clearAllMessages: () => void;
 }
@@ -105,6 +106,26 @@ export const useMessageStore = createWithEqualityFn<MessageState>()(
           messages: {
             ...state.messages,
             [conversationId]: msgs.filter((m) => m.id !== messageId),
+          },
+        };
+      }),
+
+    // Batch variant of removeMessage: deletes every listed id in ONE state
+    // update so observers (re-render subscriptions, live-content merging)
+    // never see the conversation partially torn down mid-removal. Unknown
+    // ids are ignored; a no-op removal returns the same state reference so
+    // subscribers do not re-render.
+    removeMessages: (conversationId, messageIds) =>
+      set((state) => {
+        const msgs = state.messages[conversationId];
+        if (!msgs || messageIds.length === 0) return state;
+        const ids = new Set(messageIds);
+        const remaining = msgs.filter((m) => !ids.has(m.id));
+        if (remaining.length === msgs.length) return state;
+        return {
+          messages: {
+            ...state.messages,
+            [conversationId]: remaining,
           },
         };
       }),

@@ -17,6 +17,7 @@ import ChatWindowSkeleton from './ChatWindowSkeleton';
 import EmptyState, { type OnboardingState } from './EmptyState';
 import { useChatSend } from '../hooks/useChatSend';
 import { useRegenerateMessage } from '../hooks/useRegenerateMessage';
+import { resendReplacingTrailingTurn } from '../utils/turn-replacement';
 import { useTranslation, type TranslationKey } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { conversationApi } from '@/lib/ipc';
@@ -88,24 +89,28 @@ function useMessageBubbleActions(
   // while the conversation is already streaming) is surfaced to the user by
   // the pipeline's shared deduped toast, so the boolean result needs no
   // handling here.
-  const handleRetry = useCallback(() => {
+  //
+  // Both actions replace the TRAILING turn: the acted-on pair's ids are
+  // handed to the send pipeline, which commits the removal only after its
+  // admission checks pass (see ChatSendService) — and the affordances render
+  // only on the last assistant bubble (see useMessageItemRenderer), so a
+  // retry can never delete a newer, successful turn.
+  //
+  // For a stopped reply, "continue" deliberately re-generates the turn from
+  // its question, replacing the partial answer: the result is one clean turn
+  // for the question instead of the previous duplicate-question-plus-second-
+  // answer behavior. The partial's text is not carried into the regenerated
+  // turn.
+  const resendLastTurn = useCallback(() => {
     if (!currentConversationId) return;
-    const lastUser = messages.findLast((m) => m.role === 'user');
-    if (!lastUser) return;
-    useUIStore.getState().setErrorMessage(null);
-    void sendMessage(lastUser.content, lastUser.images ?? []);
+    resendReplacingTrailingTurn(messages, sendMessage);
   }, [currentConversationId, messages, sendMessage]);
 
-  const handleContinue = useCallback(
-    (_msgId: string) => {
-      if (!currentConversationId) return;
-      const lastUser = messages.findLast((m) => m.role === 'user');
-      if (!lastUser) return;
-      useUIStore.getState().setErrorMessage(null);
-      void sendMessage(lastUser.content, lastUser.images ?? []);
-    },
-    [currentConversationId, messages, sendMessage]
-  );
+  const handleRetry = resendLastTurn;
+
+  // The continue affordance renders only on the trailing turn; `_msgId` is
+  // the clicked bubble's id (the last assistant message by contract).
+  const handleContinue = useCallback((_msgId: string) => resendLastTurn(), [resendLastTurn]);
 
   const handleEditMessage = useCallback(
     (msgId: string, newContent: string) => {
@@ -260,18 +265,23 @@ const useMessageItemRenderer = (
       // Merge the live stream buffer into the last message only. Every other
       // message renders from the stable stored object, so memoized bubbles
       // skip re-render during streaming.
+      const isLast = index === messages.length - 1;
       const displayMsg =
-        index === messages.length - 1 && lastMessageContent !== msg.content
+        isLast && lastMessageContent !== msg.content
           ? { ...msg, content: lastMessageContent }
           : msg;
+      // Regenerate/continue replace the trailing turn, so they are offered
+      // only on the last bubble: the affordance can never target — or delete
+      // the pair of — an earlier, superseded turn, and a replacement can
+      // never reorder the conversation.
       return (
-        <div className={cn(index === messages.length - 1 && 'pbe-32')}>
+        <div className={cn(isLast && 'pbe-32')}>
           <MessageBubble
             message={displayMsg}
             labels={messageLabels}
             formatNumber={formatNumber}
-            onRegenerate={regenerateMessage}
-            onContinue={handleContinue}
+            onRegenerate={isLast ? regenerateMessage : undefined}
+            onContinue={isLast ? handleContinue : undefined}
             onEditMessage={handleEditMessage}
             onDeleteMessage={handleDeleteMessage}
           />
@@ -328,9 +338,13 @@ const ChatWindow = ({
     isAtBottomRef,
   } = useVirtualizedMessages(currentConversationId, storedMessages, activeStreams);
 
-  // Detect a structured `error` on the last assistant message — replaces the
-  // legacy `content.includes('[Error:')` substring heuristic.
-  const lastError = messages.length > 0 ? messages.findLast((m) => m.error)?.error : undefined;
+  // Detect a structured `error` on the LAST message only. The retry affordance
+  // replaces the trailing turn, so it must never surface for an error on an
+  // earlier turn: old errors stay on their messages after newer turns
+  // succeed, and offering a retry for one would replace the newer (successful)
+  // turn instead of the failed one.
+  const lastMessage = messages.length > 0 ? messages[messages.length - 1] : undefined;
+  const lastError = lastMessage?.error;
   const hasError = Boolean(lastError);
 
   // Regenerate: find the last user message before the given assistant message
