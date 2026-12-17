@@ -14,9 +14,7 @@
   },
   "scripts": {
     "lint": "eslint --config ../../eslint.config.mjs .",
-    "type-check": "tsc --noEmit",
-    "docs": "typedoc",
-    "docs:serve": "npx serve docs"
+    "type-check": "tsc --noEmit"
   },
   "dependencies": {
     "zod": "^4.6.5"

@@ -13,16 +13,14 @@ import { z } from 'zod';
  * Migration metadata - embedded in persisted state for version tracking.
  * Used by both frontend stores and backend databases.
  */
-export const MigrationMetadataSchema = z.object({
+export interface MigrationMetadata {
   /** Current schema version */
-  version: z.number().int().min(0),
+  version: number;
   /** ISO 8601 timestamp of last migration */
-  lastMigratedAt: z.string().datetime().optional(),
+  lastMigratedAt?: string;
   /** Migration path taken (for debugging/audit) */
-  migrationPath: z.array(z.number().int()).optional(),
-});
-
-export type MigrationMetadata = z.infer<typeof MigrationMetadataSchema>;
+  migrationPath?: number[];
+}
 
 /**
  * Base interface for all migration functions.

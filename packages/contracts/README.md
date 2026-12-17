@@ -18,10 +18,11 @@ Shared TypeScript contracts — the single source of truth for types, schemas, a
 packages/contracts/
 ├── package.json         # name: @musaed/contracts, main: ./src/index.ts
 ├── tsconfig.json        # extends root tsconfig, rootDir: ./src
-├── typedoc.json         # API docs config
 └── src/
     ├── index.ts          # PUBLIC BARREL — re-exports everything below
     ├── index.test.ts     # Smoke tests for the barrel
+    ├── latency.test.ts   # IPC latency budget coverage tests
+    ├── serde-fixtures.test.ts # Cross-language serde/zod fixture tests
     ├── command-versions.ts  # COMMAND_VERSIONS registry + SHARED_COMMANDS + CommandName type
     ├── manifest.ts        # FeatureManifest interface (typed contract for feature.manifest.ts)
     ├── migrations.ts     # Migration framework contracts (schemas, error types)
@@ -30,14 +31,14 @@ packages/contracts/
     ├── constants.ts      # App-wide constants
     ├── redactedThinking.ts # Redacted thinking block handling
     ├── validation-limits.ts # Input validation limits
-    ├── types/
+    ├── types/             # Inferred TypeScript types (z.infer of the schemas)
     │   ├── ollama.ts      # Ollama model, health, chat types
     │   ├── chat.ts        # Chat message, streaming types
     │   ├── conversation.ts # Conversation metadata, message types
     │   ├── rag.ts         # RAG project, chunk, search result types
     │   ├── ui.ts          # UI state types
     │   └── web-worker.d.ts # Web worker type declarations
-    ├── schemas/           # Zod schemas (runtime validators)
+    ├── schemas/           # Zod schemas (runtime validators) — flat, one file per domain
     │   ├── chat.ts
     │   ├── context-menu.ts
     │   ├── conversation.ts
@@ -47,13 +48,7 @@ packages/contracts/
     │   ├── ollama.ts
     │   ├── rag.ts
     │   ├── tray.ts
-    │   ├── validation.ts
-    │   ├── chat/          # versioned chat schemas
-    │   ├── conversation/  # versioned conversation schemas
-    │   ├── logging/       # versioned logging schemas
-    │   ├── ollama/        # versioned ollama schemas
-    │   ├── rag/           # versioned rag schemas
-    │   └── validation/    # versioned validation schemas
+    │   └── validation.ts
     └── utils/
         └── sanitize.ts
 ```
@@ -93,9 +88,6 @@ pnpm --filter @musaed/contracts type-check
 
 # Lint
 pnpm --filter @musaed/contracts lint
-
-# Generate API docs (TypeDoc)
-pnpm --filter @musaed/contracts docs
 ```
 
 ## IPC contract validation

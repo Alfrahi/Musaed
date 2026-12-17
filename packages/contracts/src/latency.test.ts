@@ -1,11 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import {
-  IPC_LATENCY_BUDGETS,
-  COMMAND_VERSIONS,
-  areAllCommandsBudgeted,
-  getIpcLatencyBudget,
-  getIpcLatencyBudgetCategory,
-} from './index';
+import { IPC_LATENCY_BUDGETS, COMMAND_VERSIONS, getIpcLatencyBudgetCategory } from './index';
 
 describe('Contracts: IPC Latency Budgets', () => {
   it('every command registered in COMMAND_VERSIONS has a positive budget', () => {
@@ -14,12 +8,6 @@ describe('Contracts: IPC Latency Budgets', () => {
 
     const unbudgeted = names.filter((name) => (IPC_LATENCY_BUDGETS[name] ?? 0) <= 0);
     expect(unbudgeted, `Commands missing budgets: ${unbudgeted.join(', ')}`).toEqual([]);
-    expect(areAllCommandsBudgeted()).toBe(true);
-  });
-
-  it('getIpcLatencyBudget returns 0 for unknown commands', () => {
-    expect(getIpcLatencyBudget('cmd_does_not_exist')).toBe(0);
-    expect(getIpcLatencyBudget('cmd_ollama_chat')).toBe(IPC_LATENCY_BUDGETS.cmd_ollama_chat);
   });
 
   it('classifies every command into a budget category', () => {

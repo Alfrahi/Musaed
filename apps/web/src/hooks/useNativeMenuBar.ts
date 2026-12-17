@@ -32,9 +32,8 @@ const applyZoom = (level: number): void => {
 
 /**
  * Dispatches a `menu-action` event id emitted by the Rust menu bar
- * (`src-tauri/src/menu_bar.rs` → `EVENT_MENU_ACTION`). Ids mirror the
- * `MenuActionId` contract in `@musaed/contracts`. `menu-quit` is handled
- * natively by the backend and never reaches the frontend.
+ * (`src-tauri/src/menu_bar.rs` → `EVENT_MENU_ACTION`). `menu-quit` is
+ * handled natively by the backend and never reaches the frontend.
  */
 export const handleMenuAction = (id: string): void => {
   switch (id) {

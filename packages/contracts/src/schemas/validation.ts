@@ -67,10 +67,6 @@ export const ChatOptionsSchema = z.object({
 });
 export type ChatOptions = z.infer<typeof ChatOptionsSchema>;
 
-// Back-compat alias for callers that imported the historical name.
-export const IpcChatOptionsSchema = ChatOptionsSchema;
-export type IpcChatOptions = ChatOptions;
-
 export const LogEntrySchema = z
   .string()
   .max(VALIDATION_LIMITS.MAX_LOG_ENTRY_LEN, 'Log entry exceeds size limit');
@@ -82,7 +78,6 @@ export const LogClearTokenSchema = z
 
 // Structured logging schemas
 export const LogLevelSchema = z.enum(['DEBUG', 'INFO', 'WARN', 'ERROR']);
-export type LogLevel = z.infer<typeof LogLevelSchema>;
 
 export const TraceStatusSchema = z.enum(['success', 'error', 'cancelled', 'timeout']);
 export type TraceStatus = z.infer<typeof TraceStatusSchema>;
@@ -98,30 +93,11 @@ export const TraceContextSchema = z.object({
 });
 export type TraceContext = z.infer<typeof TraceContextSchema>;
 
-export const TraceEntrySchema = z.object({
-  timestamp: z.string().datetime('Invalid timestamp format'),
-  traceId: z.string().uuid('Invalid traceId format'),
-  spanId: z.string().uuid('Invalid traceId format'),
-  parentSpanId: z.string().uuid('Invalid spanId format').optional(),
-  feature: z
-    .string()
-    .min(1)
-    .max(VALIDATION_LIMITS.MAX_FEATURE_NAME_LEN, 'Feature name exceeds limit'),
-  action: z.string().min(1).max(VALIDATION_LIMITS.MAX_ACTION_NAME_LEN, 'Action name exceeds limit'),
-  level: LogLevelSchema,
-  status: TraceStatusSchema.optional(),
-  latencyMs: z.number().int().min(0).optional(),
-  message: z.string().max(VALIDATION_LIMITS.MAX_TRACE_MESSAGE_LEN, 'Message exceeds size limit'),
-  source: z.enum(['frontend', 'backend', 'ipc']),
-  context: z.record(z.string(), z.unknown()).optional(),
-});
-export type TraceEntry = z.infer<typeof TraceEntrySchema>;
-
 /**
  * Input payload for creating a new trace entry (cmd_trace_append).
  * Mirrors Rust `TraceEntryInput` (src-tauri/src/logging/mod.rs).
- * Unlike `TraceEntry`, this omits `timestamp`/`spanId` because the backend
- * assigns those on receipt.
+ * Unlike the backend's stored trace record, this omits `timestamp`/`spanId`
+ * because the backend assigns those on receipt.
  */
 export const TraceEntryInputSchema = z.object({
   traceId: z.string().uuid('Invalid traceId format'),

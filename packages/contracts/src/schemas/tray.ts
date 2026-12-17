@@ -20,7 +20,6 @@ import { z } from 'zod';
  * `RAG_INDEX_ABORT_HANDLES` (RAG indexing).
  */
 export const BackgroundTaskKindSchema = z.enum(['chat', 'modelPull', 'ragIndex']);
-export type BackgroundTaskKind = z.infer<typeof BackgroundTaskKindSchema>;
 
 /**
  * Status of a single active background task.

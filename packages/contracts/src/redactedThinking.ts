@@ -36,7 +36,8 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
  * Combined regex pattern source that matches **all** tag formats.
- * Injected into the worker blob to prevent drift — never duplicate the pattern.
+ * Built from the tag constants above so the strip pass cannot drift from
+ * the tag list used by `findThinkingTags`.
  *
  * Matches:
  *   <redacted-thinking>...</redacted-thinking>
@@ -45,7 +46,7 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  *   <reasoning>...</reasoning>
  *   <initial_thoughts>...</initial_thoughts>
  */
-export const THINKING_REGEX_SOURCE = [
+const THINKING_REGEX_SOURCE = [
   `${escapeRegExp(REDACTED_THINKING_TAG_START)}[\\s\\S]*?${escapeRegExp(REDACTED_THINKING_TAG_END)}`,
   `${escapeRegExp(THINK_TAG_START)}[\\s\\S]*?${escapeRegExp(THINK_TAG_END)}`,
   `${escapeRegExp(THOUGHTS_TAG_START)}[\\s\\S]*?${escapeRegExp(THOUGHTS_TAG_END)}`,
@@ -60,7 +61,7 @@ export const THINKING_REGEX_SOURCE = [
  * Applied as a second pass after `THINKING_REGEX_SOURCE` so that partially
  * streamed or malformed content is also stripped.
  */
-export const THINKING_UNCLOSED_REGEX_SOURCE = [
+const THINKING_UNCLOSED_REGEX_SOURCE = [
   `${escapeRegExp(REDACTED_THINKING_TAG_START)}[\\s\\S]*`,
   `${escapeRegExp(THINK_TAG_START)}[\\s\\S]*`,
   `${escapeRegExp(THOUGHTS_TAG_START)}[\\s\\S]*`,

@@ -17,25 +17,6 @@ import { z } from 'zod';
  */
 
 /**
- * Menu item action ids emitted via the `menu-action` Tauri event when a
- * custom (non-predefined) menu item is activated. The frontend listens for
- * these and dispatches the corresponding action (zoom, about, fullscreen).
- *
- * Predefined menu items (Undo, Copy, Minimize, etc.) are handled by the OS
- * and do not reach the frontend.
- */
-export const MenuActionIdSchema = z.enum([
-  'menu-about',
-  'menu-quit',
-  'menu-toggle-fullscreen',
-  'menu-zoom-in',
-  'menu-zoom-out',
-  'menu-actual-size',
-]);
-
-export type MenuActionId = z.infer<typeof MenuActionIdSchema>;
-
-/**
  * Translated labels for the custom (non-predefined) menu items.
  *
  * Sent from the frontend so the Rust backend stays locale-agnostic

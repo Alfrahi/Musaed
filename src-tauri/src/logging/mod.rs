@@ -119,7 +119,8 @@ pub struct TraceContext {
 }
 
 /// A completed structured trace entry for observability.
-/// Serialized as camelCase to match the frontend `TraceEntrySchema` contract.
+/// Serialized as camelCase so the wire shape matches the frontend's
+/// camelCase IPC payloads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraceEntry {

@@ -50,14 +50,6 @@ export const SearchResultSchema = z.object({
   score: z.number(),
   metadata: z.record(z.string(), z.unknown()),
 });
-export const ProjectStatsSchema = z.object({
-  fileCount: z.number(),
-  chunkCount: z.number(),
-  totalBytes: z.number(),
-  embeddingDimension: z.number(),
-  indexSizeBytes: z.number(),
-  lastIndexed: z.string().nullable(),
-});
 export const ChunkRecordSchema = z.object({
   id: z.number(),
   chunkIndex: z.number(),
@@ -96,20 +88,6 @@ export const IndexCompleteSchema = z.object({
 export const IndexErrorSchema = z.object({
   projectId: z.string(),
   message: z.string(),
-});
-export const IndexStatusSchema = z.object({
-  projectId: z.string(),
-  isIndexing: z.boolean(),
-  progress: IndexProgressSchema.nullable(),
-});
-/**
- * Mirrors Rust `crate::rag::types::RagModelValidation` (src-tauri/src/rag/types.rs).
- */
-export const RagModelValidationSchema = z.object({
-  isValid: z.boolean(),
-  modelName: z.string(),
-  embeddingDimension: z.number().nullable(),
-  error: z.string().nullable(),
 });
 export const CitationSchema = z.object({
   filePath: z.string(),

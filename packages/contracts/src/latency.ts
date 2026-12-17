@@ -14,8 +14,6 @@
  *    detects drift via the equality test in `contracts/latency.test.ts`.
  */
 
-import { COMMAND_VERSIONS } from './command-versions';
-
 export type LatencyBudgetMs = number;
 
 export interface IpcCallStat {
@@ -134,16 +132,6 @@ export const IPC_LATENCY_BUDGETS: Readonly<Record<string, LatencyBudgetMs>> = {
 } as const;
 
 /**
- * Returns the latency budget (ms) for a given IPC command.
- *
- * Returns 0 when the command has no explicit budget — the IPC bridge treats
- * that as "unlimited" and never reports a violation for it.
- */
-export function getIpcLatencyBudget(command: string): LatencyBudgetMs {
-  return IPC_LATENCY_BUDGETS[command] ?? 0;
-}
-
-/**
  * Returns the budget category label for a command. Helpful for telemetry
  * aggregation and for the diagnostics UI.
  */
@@ -232,13 +220,4 @@ export interface IpcStats {
   callCount: number;
   violationCount: number;
   calls: IpcCallStat[];
-}
-
-/**
- * Returns true when every command registered in COMMAND_VERSIONS has a
- * positive budget. Used by unit tests and CI to detect drift.
- */
-export function areAllCommandsBudgeted(): boolean {
-  const names = Object.keys(COMMAND_VERSIONS);
-  return names.every((name) => (IPC_LATENCY_BUDGETS[name] ?? 0) > 0);
 }
