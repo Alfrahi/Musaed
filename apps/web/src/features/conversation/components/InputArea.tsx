@@ -3,9 +3,7 @@
 import { useCallback, useId } from 'react';
 import { Send, Square, ImageIcon, Paperclip } from 'lucide-react';
 import { useChatInput } from '@/features/conversation/hooks/useChatInput';
-import { stopStream } from '@/store/coordination';
-import { chatApi } from '@/lib/ipc';
-import { useStreamingStore } from '@/store/streaming-store';
+import { abortActiveStream } from '@/store/coordination';
 import { useDropZone } from '@/features/conversation/hooks/useDropZone';
 import AttachmentPreview from './AttachmentPreview';
 import { ModelSelector } from '@/features/library';
@@ -241,12 +239,7 @@ export const InputArea = () => {
 
   const handleAbort = useCallback(() => {
     if (currentConversationId) {
-      const requestId = useStreamingStore.getState().activeStreams[currentConversationId];
-      if (requestId) chatApi.abort(requestId);
-      // Pass the requestId so stopStream bails out if a
-      // new stream has replaced the old one before this call runs
-      // (abort race).
-      stopStream(currentConversationId, 'abort', requestId);
+      abortActiveStream(currentConversationId);
     }
   }, [currentConversationId]);
 

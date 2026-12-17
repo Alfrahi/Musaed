@@ -1,9 +1,7 @@
 'use client';
 
 import { useEffect } from 'react';
-import { stopStream } from '@/store/coordination';
-import { useStreamingStore } from '@/store/streaming-store';
-import { chatApi } from '@/lib/ipc';
+import { abortActiveStream } from '@/store/coordination';
 
 /**
  * Aborts every active chat stream when the host component unmounts (window
@@ -19,13 +17,7 @@ import { chatApi } from '@/lib/ipc';
 export function useAbortStreamsOnUnmount(): void {
   useEffect(() => {
     return () => {
-      const activeStreams = useStreamingStore.getState().activeStreams;
-      Object.entries(activeStreams).forEach(([conversationId, requestId]) => {
-        chatApi.abort(requestId);
-        // Pass the requestId so stopStream bails out if a new stream has
-        // replaced the old one before this call runs.
-        stopStream(conversationId, 'abort', requestId);
-      });
+      abortActiveStream();
     };
   }, []);
 }

@@ -14,11 +14,7 @@ import { translate } from '@/lib/i18n';
 import { logger } from '@/lib/logger';
 import toast from 'react-hot-toast';
 import type { Message } from '@musaed/contracts';
-// `ConversationMetadata` is defined in conversation-store.ts and re-exported from
-// the store barrel; coordination.ts historically also exported it. We re-export
-// (not redefine) to keep a single canonical declaration and avoid TS2308
-// "already exported a member named 'ConversationMetadata'" collisions.
-export type { ConversationMetadata } from './conversation-store';
+import { chatApi } from '@/lib/ipc';
 
 import { drainPendingTokenBatch } from '@/lib/token-coalescer';
 
@@ -185,16 +181,17 @@ function findStreamAssistantMessage(conversationId: string, requestId: string): 
 }
 
 /**
- * Persists the assistant message of the turn owned by `requestId` after the
+ * Resolves the assistant message of the turn owned by `requestId` after the
  * conversation's stream ended in a non-completion terminal state (user stop
- * or backend error).
+ * or backend error): normalizes the in-memory message to its terminal state
+ * and — unless `persist` is false — writes it to the backend.
  *
  * Targets ONLY the assistant message carrying that requestId — never "the
  * last message" — because the stream is registered before the turn's
  * assistant placeholder is added to the message store. A stop during that
  * pre-stream window would otherwise rewrite the previous turn's (already
  * persisted) reply. When no matching placeholder exists yet, there is
- * nothing to persist.
+ * nothing to resolve.
  *
  * Abort/error are terminal: the stream can never deliver more tokens, but
  * `done` is only set by the flush path when it produced content. The
@@ -204,19 +201,30 @@ function findStreamAssistantMessage(conversationId: string, requestId: string): 
  * message schema does not store it, so after a restart the truncated reply
  * shows as a completed message.
  *
+ * `persist: false` keeps the normalization (the turn must not look in-flight
+ * anywhere it is still rendered) but skips the backend write. It exists for
+ * destructive flows: when the caller is deleting the conversation (or
+ * clearing all conversations), a terminal write would race the delete, burn
+ * its retries, and toast a save failure for content the user has already
+ * discarded.
+ *
  * A terminal turn with no content and no error metadata is normalized in the
  * store but NOT persisted: there is nothing the user saw worth restoring, and
  * a blank row would come back after a restart as an unexplained empty
  * bubble.
  *
- * Fire-and-forget: callers cannot await durability (consistent with the
- * completion path, which persists the same way after `stopStream` returns).
- * The append command upserts by message id, so a later completion
- * overwriting this partial is safe. Failures after the wrapper's retries
- * surface as the same translated toast the completion path shows, with the
- * same log fields.
+ * The backend write is fire-and-forget: callers cannot await durability
+ * (consistent with the completion path, which persists the same way after
+ * `stopStream` returns). The append command upserts by message id, so a
+ * later completion overwriting this partial is safe. Failures after the
+ * wrapper's retries surface as the same translated toast the completion
+ * path shows, with the same log fields.
  */
-function persistResolvedAssistantMessage(conversationId: string, requestId: string): void {
+function resolveTerminalAssistantMessage(
+  conversationId: string,
+  requestId: string,
+  persist = true
+): void {
   const lastMsg = findStreamAssistantMessage(conversationId, requestId);
   if (!lastMsg) return;
 
@@ -226,6 +234,8 @@ function persistResolvedAssistantMessage(conversationId: string, requestId: stri
   if (!lastMsg.done) {
     useMessageStore.getState().updateMessage(conversationId, lastMsg.id, { done: true });
   }
+
+  if (!persist) return;
 
   // Nothing user-visible to restore from an empty, error-less turn.
   if (finalMsg.content === '' && finalMsg.error == null) return;
@@ -278,16 +288,25 @@ function persistResolvedAssistantMessage(conversationId: string, requestId: stri
  * message store.
  *
  * - `'abort'` / `'error'`: `stopStream` itself persists this stream's
- *   assistant message (see {@link persistResolvedAssistantMessage}) after the
+ *   assistant message (see {@link resolveTerminalAssistantMessage}) after the
  *   flush and `stopped`-marker updates, normalizing it to `done: true`. These
  *   terminal states have no other code path that would persist, so without
- *   this the partial reply is lost on restart.
+ *   this the partial reply is lost on restart. Destructive callers (delete /
+ *   clear-all) pass `options.skipPersist` to keep the in-memory terminal
+ *   normalization without writing rows for a conversation they are removing.
  * - `'complete'`: the done-event handler persists the same message right
  *   after `stopStream` returns. It is kept as the single writer for this
  *   state; the append command upserts by message id, so persistence running
  *   before or after teardown is safe either way.
  * - `'batch-end'`: no flush and no persist — buffered content is deliberately
  *   discarded (orphan cleanup).
+ *
+ * **Destructive callers** (any flow that removes the conversation or wipes the
+ * conversation list) MUST suppress the terminal write or it will race the
+ * delete, exhaust its retries, and toast a save failure for content the user
+ * has already discarded. Prefer {@link abortActiveStream} with
+ * `{ skipPersist: true }`, or pass the same options object to `stopStream`
+ * directly.
  *
  * All persistence is fire-and-forget: `stopStream` returns without waiting
  * for the backend write (retrying internally), so callers have no durability
@@ -336,7 +355,8 @@ function persistResolvedAssistantMessage(conversationId: string, requestId: stri
 export function stopStream(
   conversationId: string,
   reason: StopReason,
-  expectedRequestId?: string
+  expectedRequestId?: string,
+  options?: { skipPersist?: boolean }
 ): void {
   // Abort race guard: bail out before doing any work if the caller thought it
   // was stopping one stream but a newer stream has already replaced it. This
@@ -398,9 +418,10 @@ export function stopStream(
   // backend. Runs after the marker update so the payload reflects the final
   // in-memory state; what survives a restart is the content and the terminal
   // `done` flag (the `stopped` marker is a session-only UI flag the backend
-  // schema does not store).
+  // schema does not store). `skipPersist` overrides the write for destructive
+  // flows (delete / clear-all) where the conversation itself is being removed.
   if (transition.persist) {
-    persistResolvedAssistantMessage(conversationId, activeRequestId);
+    resolveTerminalAssistantMessage(conversationId, activeRequestId, !options?.skipPersist);
   }
 
   // Only clear the global streaming flag when no streams remain active.
@@ -423,6 +444,85 @@ export function stopStream(
   });
 }
 
+/**
+ * Cancels the backend request of an active stream. Fire-and-forget by design:
+ * the backend treats unknown or already-finished request ids as a no-op, so a
+ * failure here is transport-level (e.g. the WebView is already tearing down on
+ * window close). Both promise rejections and synchronous throws from the IPC
+ * facade are logged and swallowed — never surfaced as an unhandled rejection
+ * or an exception into the caller — and teardown below proceeds regardless.
+ */
+function cancelBackendRequest(conversationId: string, requestId: string): void {
+  const warnAbortFailure = (err: unknown) => {
+    logger.warn('Failed to abort the backend request', {
+      conversationId,
+      requestId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  };
+  try {
+    chatApi.abort(requestId).catch(warnAbortFailure);
+  } catch (err) {
+    warnAbortFailure(err);
+  }
+}
+
+/**
+ * User-initiated abort of a conversation's stream: cancels the backend
+ * request, then runs stream teardown with the `'abort'` reason (flush +
+ * `stopped` marker + terminal-state persistence — see {@link stopStream}).
+ *
+ * `stopStream` never initiates IPC, so callers that stop a stream on the
+ * user's behalf MUST cancel the backend request first. This helper encodes
+ * that required two-step sequence in one place: it reads the request id
+ * registered for `conversationId` at call time and passes it to both the
+ * backend cancel and the teardown's race guard. The read-to-teardown sequence
+ * is fully synchronous (no awaits), so the id used for the backend cancel is
+ * exactly the one the race guard validates against.
+ *
+ * - With `conversationId`: aborts that conversation's registered stream;
+ *   a no-op when none is registered.
+ * - Without: aborts every registered stream (window close, clear-all).
+ *
+ * `options.skipPersist` forwards to {@link stopStream} — used by destructive
+ * flows (conversation delete / clear-all) where the terminal partial write
+ * would target a conversation the caller is removing.
+ */
+export function abortActiveStream(
+  conversationId?: string,
+  options?: { skipPersist?: boolean }
+): void {
+  if (conversationId !== undefined) {
+    // Point-of-use read: the current registration is resolved here, at the
+    // moment the abort runs, rather than captured earlier by the caller.
+    const requestId = useStreamingStore.getState().activeStreams[conversationId];
+    if (requestId) {
+      cancelBackendRequest(conversationId, requestId);
+      stopStream(conversationId, 'abort', requestId, options);
+    }
+    return;
+  }
+
+  // Snapshot the registry once: teardown mutates the store (each processed
+  // entry is removed), but the set of streams to abort is exactly the set
+  // registered at call time. Each entry is isolated: one failing teardown is
+  // logged and must not strand the remaining streams' backend cancels.
+  const activeStreams = useStreamingStore.getState().activeStreams;
+  for (const [convId, requestId] of Object.entries(activeStreams)) {
+    if (!requestId) continue;
+    try {
+      cancelBackendRequest(convId, requestId);
+      stopStream(convId, 'abort', requestId, options);
+    } catch (err) {
+      logger.error('Failed to abort stream', {
+        conversationId: convId,
+        requestId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}
+
 type PersistedStore = {
   persist: { rehydrate: () => Promise<unknown> | unknown };
 };
@@ -440,10 +540,12 @@ const STORES_TO_HYDRATE = PERSISTED_STORES.length;
  * Triggers async rehydration for all persisted stores that use skipHydration.
  * Each store's onRehydrateStorage callback will call UIStore.onStoreRehydrated(),
  * which decrements the pending counter. When it reaches 0, isHydrated is set true.
+ *
+ * Nothing here registers a subscription, so there is no cleanup to return:
+ * rehydration is one-shot per invocation and the pending counter is re-armed
+ * each call, so invoking it again (e.g. across remounts) is safe.
  */
-export function registerHydrationCoordination(): () => void {
-  let disposed = false;
-
+export function registerHydrationCoordination(): void {
   const { isHydrated } = useUIStore.getState();
 
   if (!isHydrated) {
@@ -452,9 +554,4 @@ export function registerHydrationCoordination(): () => void {
       store.persist.rehydrate();
     }
   }
-
-  return () => {
-    if (disposed) return;
-    disposed = true;
-  };
 }

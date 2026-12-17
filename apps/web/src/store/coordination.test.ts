@@ -1,5 +1,5 @@
 // Updated coordination tests after removing persistence from conversation and streaming stores
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { useUIStore } from '@/store/ui-store';
 import { useSettingsStore } from '@/store/settings-store';
 import { useRagStore } from '@/store/rag-store';
@@ -8,12 +8,14 @@ import { useModelParamsStore } from '@/store/model-params-store';
 import { useStreamingStore } from '@/store/streaming-store';
 import { useMessageStore } from '@/store/message-store';
 
-const { mockPersistMessage, mockToastError, mockLoggerError, mockTranslate } = vi.hoisted(() => ({
-  mockPersistMessage: vi.fn().mockResolvedValue({ success: true, retries: 0 }),
-  mockToastError: vi.fn(),
-  mockLoggerError: vi.fn(),
-  mockTranslate: vi.fn((key: string, _lang?: string) => key),
-}));
+const { mockPersistMessage, mockToastError, mockLoggerError, mockLoggerWarn, mockTranslate } =
+  vi.hoisted(() => ({
+    mockPersistMessage: vi.fn().mockResolvedValue({ success: true, retries: 0 }),
+    mockToastError: vi.fn(),
+    mockLoggerError: vi.fn(),
+    mockLoggerWarn: vi.fn(),
+    mockTranslate: vi.fn((key: string, _lang?: string) => key),
+  }));
 
 vi.mock('@/lib/message-persistence', () => ({
   persistMessage: (...args: unknown[]) => mockPersistMessage(...args),
@@ -22,14 +24,25 @@ vi.mock('@/lib/message-persistence', () => ({
 vi.mock('react-hot-toast', () => ({ default: { error: mockToastError } }));
 
 vi.mock('@/lib/logger', () => ({
-  logger: { error: mockLoggerError, warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
+  logger: {
+    error: mockLoggerError,
+    warn: mockLoggerWarn,
+    info: vi.fn(),
+    debug: vi.fn(),
+  },
 }));
 
 vi.mock('@/lib/i18n', () => ({
   translate: (key: string, lang?: string) => mockTranslate(key, lang),
 }));
 
-import { registerHydrationCoordination, stopStream, STOP_TRANSITIONS } from './coordination';
+import {
+  registerHydrationCoordination,
+  abortActiveStream,
+  stopStream,
+  STOP_TRANSITIONS,
+} from './coordination';
+import { chatApi } from '@/lib/ipc';
 import { DEFAULT_SETTINGS } from '@musaed/contracts';
 
 beforeEach(() => {
@@ -92,13 +105,237 @@ describe('registerHydrationCoordination', () => {
     expect(useUIStore.getState().isHydrated).toBe(true);
   });
 
-  it('cleanup callback is safe to invoke (subsequent disposal is a no-op)', () => {
-    const cleanup = registerHydrationCoordination();
+  it('can be invoked repeatedly (e.g. across remounts) without throwing and re-arms the counter', () => {
     expect(() => {
-      cleanup();
-      cleanup();
+      registerHydrationCoordination();
+      registerHydrationCoordination();
     }).not.toThrow();
     expect(useUIStore.getState()._pendingRehydrations).toBe(4);
+  });
+
+  it('re-arming mid-flight (remount before callbacks land) still converges to isHydrated=true', () => {
+    // First mount arms the counter and starts rehydration; callbacks are in flight.
+    registerHydrationCoordination();
+    // Remount before any callback fired: the counter is re-armed to 4 and a
+    // second rehydrate cycle starts, so 8 callbacks eventually drain.
+    registerHydrationCoordination();
+
+    for (let i = 0; i < 8; i += 1) {
+      useUIStore.getState().onStoreRehydrated();
+    }
+    // The counter may cross zero while straggler cycles are still in flight,
+    // but the hydration gate must never end up stuck false.
+    expect(useUIStore.getState().isHydrated).toBe(true);
+
+    // Late callbacks from a straggler cycle must not corrupt the converged state.
+    useUIStore.getState().onStoreRehydrated();
+    expect(useUIStore.getState().isHydrated).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// abortActiveStream
+// ---------------------------------------------------------------------------
+// The user-stop entry point: cancels the backend request per active request id,
+// then tears the stream down through `stopStream('abort')`.
+describe('abortActiveStream', () => {
+  const abortSpy = () => {
+    const spy = vi.spyOn(chatApi, 'abort').mockResolvedValue(undefined);
+    return spy;
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  beforeEach(() => {
+    useStreamingStore.setState({
+      liveContent: { 'conv-1': { content: 'hello' } },
+      pendingMetrics: {},
+      activeStreams: { 'conv-1': 'req-1' },
+      flushedStreams: new Set<string>(),
+    });
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [
+          { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1 },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: 'partial',
+            timestamp: 2,
+            done: false,
+            requestId: 'req-1',
+          },
+        ],
+      },
+    });
+    useUIStore.setState({ isStreaming: true });
+  });
+
+  it('cancels the backend request and tears the stream down with the abort reason', () => {
+    const spy = abortSpy();
+
+    abortActiveStream('conv-1');
+
+    expect(spy).toHaveBeenCalledWith('req-1');
+    const messages = useMessageStore.getState().messages['conv-1'];
+    const lastMsg = messages[messages.length - 1];
+    expect(lastMsg.content).toBe('partialhello'); // buffered content flushed
+    expect(lastMsg.stopped).toBe(true);
+    expect(useStreamingStore.getState().activeStreams['conv-1']).toBeUndefined();
+    expect(useUIStore.getState().isStreaming).toBe(false);
+  });
+
+  it('is a no-op for a conversation without a registered stream', () => {
+    const spy = abortSpy();
+
+    abortActiveStream('conv-unknown');
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(useMessageStore.getState().messages['conv-1'][1].stopped).toBeUndefined();
+    expect(useStreamingStore.getState().activeStreams['conv-1']).toBe('req-1');
+  });
+
+  it('aborts every registered stream when no conversation is passed', () => {
+    const spy = abortSpy();
+    useStreamingStore.setState({
+      activeStreams: { 'conv-1': 'req-1', 'conv-2': 'req-2' },
+    });
+
+    abortActiveStream();
+
+    expect(spy).toHaveBeenCalledWith('req-1');
+    expect(spy).toHaveBeenCalledWith('req-2');
+    expect(useStreamingStore.getState().activeStreams).toEqual({});
+    expect(useUIStore.getState().isStreaming).toBe(false);
+  });
+
+  it('targets the stream registered at call time, not an earlier request id', () => {
+    const spy = abortSpy();
+    // The newer stream replaced the old registration and added its own
+    // assistant message; the old message (req-1) must stay untouched.
+    useMessageStore.setState({
+      messages: {
+        'conv-1': [
+          { id: 'msg-1', role: 'user', content: 'hi', timestamp: 1 },
+          {
+            id: 'msg-2',
+            role: 'assistant',
+            content: 'old reply',
+            timestamp: 2,
+            done: true,
+            requestId: 'req-1',
+          },
+          { id: 'msg-3', role: 'user', content: 'again', timestamp: 3 },
+          {
+            id: 'msg-4',
+            role: 'assistant',
+            content: '',
+            timestamp: 4,
+            done: false,
+            requestId: 'req-2',
+          },
+        ],
+      },
+    });
+    useStreamingStore.setState({ activeStreams: { 'conv-1': 'req-2' } });
+
+    abortActiveStream('conv-1');
+
+    expect(spy).toHaveBeenCalledWith('req-2');
+    const messages = useMessageStore.getState().messages['conv-1'];
+    expect(messages[1].stopped).toBeUndefined(); // previous turn untouched
+    expect(messages[3].stopped).toBe(true); // this turn's reply marked stopped
+  });
+
+  it('persists the terminal partial reply by default', () => {
+    abortSpy();
+
+    abortActiveStream('conv-1');
+
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      'conv-1',
+      expect.objectContaining({
+        id: 'msg-2',
+        requestId: 'req-1',
+        done: true,
+        stopped: true,
+      })
+    );
+  });
+
+  it('forwards skipPersist: normalizes the turn in memory but skips the backend write', () => {
+    abortSpy();
+
+    abortActiveStream('conv-1', { skipPersist: true });
+
+    // The in-memory turn must not be left looking in-flight…
+    const messages = useMessageStore.getState().messages['conv-1'];
+    const lastMsg = messages[messages.length - 1];
+    expect(lastMsg.done).toBe(true);
+    expect(lastMsg.stopped).toBe(true);
+    // …but the backend write is skipped entirely (no retries, no toast).
+    expect(mockPersistMessage).not.toHaveBeenCalled();
+    expect(mockToastError).not.toHaveBeenCalled();
+    expect(useStreamingStore.getState().activeStreams['conv-1']).toBeUndefined();
+  });
+
+  it('swallows a failing backend abort and still tears the stream down', async () => {
+    const spy = vi.spyOn(chatApi, 'abort').mockRejectedValueOnce(new Error('transport gone'));
+
+    abortActiveStream('conv-1');
+
+    // The rejection is logged, never unhandled…
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockLoggerWarn).toHaveBeenCalledWith(
+      'Failed to abort the backend request',
+      expect.objectContaining({ conversationId: 'conv-1', requestId: 'req-1' })
+    );
+    // …and teardown proceeds regardless of the abort outcome.
+    const messages = useMessageStore.getState().messages['conv-1'];
+    expect(messages[messages.length - 1].stopped).toBe(true);
+    expect(useStreamingStore.getState().activeStreams['conv-1']).toBeUndefined();
+    expect(useUIStore.getState().isStreaming).toBe(false);
+    spy.mockRestore();
+  });
+
+  it('swallows a synchronously throwing backend abort and still tears the stream down', () => {
+    const spy = vi.spyOn(chatApi, 'abort').mockImplementation(() => {
+      throw new Error('sync boom');
+    });
+
+    expect(() => abortActiveStream('conv-1')).not.toThrow();
+
+    expect(mockLoggerWarn).toHaveBeenCalledWith(
+      'Failed to abort the backend request',
+      expect.objectContaining({ conversationId: 'conv-1', requestId: 'req-1' })
+    );
+    expect(useStreamingStore.getState().activeStreams['conv-1']).toBeUndefined();
+    spy.mockRestore();
+  });
+
+  it('isolates a failing teardown so the remaining streams are still aborted', () => {
+    abortSpy();
+    useStreamingStore.setState({ activeStreams: { 'conv-1': 'req-1', 'conv-2': 'req-2' } });
+    // First teardown throws (store action failure); the helper must log it and
+    // continue with conv-2 instead of stranding its backend cancel.
+    const teardownSpy = vi
+      .spyOn(useStreamingStore.getState(), 'stopStream')
+      .mockImplementationOnce(() => {
+        throw new Error('teardown boom');
+      });
+
+    expect(() => abortActiveStream()).not.toThrow();
+
+    expect(mockLoggerError).toHaveBeenCalledWith(
+      'Failed to abort stream',
+      expect.objectContaining({ conversationId: 'conv-1', requestId: 'req-1' })
+    );
+    expect(useStreamingStore.getState().activeStreams['conv-2']).toBeUndefined();
+    teardownSpy.mockRestore();
   });
 });
 

@@ -11,11 +11,10 @@ beforeEach(() => {
 });
 
 describe('useChatStream', () => {
-  it('initializes with handleStreamError and abortMessage functions', () => {
+  it('initializes with a handleStreamError function', () => {
     const { result } = renderHook(() => useChatStream());
 
     expect(result.current.handleStreamError).toBeInstanceOf(Function);
-    expect(result.current.abortMessage).toBeInstanceOf(Function);
   });
 
   it('flushes, marks message, clears stream, and toasts on stream error', () => {
@@ -85,28 +84,5 @@ describe('useChatStream', () => {
 
     // Restore for subsequent tests that expect `conv1` to be active
     mockStores.streamingStore.activeStreams = previous;
-  });
-
-  it('abortMessage delegates to stopStream for the given conversation', () => {
-    const { result } = renderHook(() => useChatStream());
-
-    act(() => {
-      result.current.abortMessage('conv1');
-    });
-
-    // abortMessage reads the active requestId from the streaming store and
-    // passes it to stopStream so the abort race guard can
-    // bail out if the stream has been replaced.
-    expect(mockUtils.coordination.stopStream).toHaveBeenCalledWith('conv1', 'abort', 'request1');
-  });
-
-  it('abortMessage is a no-op when conversationId is null', () => {
-    const { result } = renderHook(() => useChatStream());
-
-    act(() => {
-      result.current.abortMessage(null);
-    });
-
-    expect(mockUtils.coordination.stopStream).not.toHaveBeenCalled();
   });
 });

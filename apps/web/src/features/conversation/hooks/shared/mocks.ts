@@ -40,9 +40,9 @@ export const mockIpc = {
     getConversation: vi.fn(),
     createConversation: vi.fn().mockResolvedValue('conv1'),
     appendMessage: vi.fn(),
-    deleteConversation: vi.fn(),
-    clearAllConversations: vi.fn(),
-    updateConversation: vi.fn(),
+    deleteConversation: vi.fn().mockResolvedValue(undefined),
+    clearAllConversations: vi.fn().mockResolvedValue(undefined),
+    updateConversation: vi.fn().mockResolvedValue(undefined),
   },
   ragApi: {
     search: vi.fn(),
@@ -80,10 +80,14 @@ export const mockStores = {
     addMessage: vi.fn(),
     addMessages: vi.fn(),
     updateLastMessage: vi.fn(),
+    updateMessage: vi.fn(),
+    removeMessage: vi.fn(),
+    setMessages: vi.fn(),
     messages: {
       conv1: [],
     },
     clearMessages: vi.fn(),
+    clearAllMessages: vi.fn(),
   },
   streamingStore: {
     appendToken: vi.fn(),
@@ -102,9 +106,6 @@ export const mockStores = {
   modelStore: {
     selectedModel: 'llama3',
     projects: {},
-    getState: vi.fn().mockReturnValue({
-      selectedModel: 'llama3',
-    }),
   },
   conversationStore: {
     conversations: {
@@ -152,18 +153,24 @@ export const mockStores = {
 const mockUseSettingsStore = selectorAware(mockStores.settingsStore);
 
 const mockStoreHooks = {
-  useMessageStore: selectorAware({
-    ...mockStores.messageStore,
-    addMessages: mockStores.messageStore.addMessages,
-    updateLastMessage: mockStores.messageStore.updateLastMessage,
+  // `getState` is attached so hooks that read/clear messages imperatively
+  // (e.g. useConversationActions' cleanup on delete) resolve against the same
+  // mutable state the tests manipulate.
+  useMessageStore: Object.assign(selectorAware(mockStores.messageStore), {
+    getState: () => mockStores.messageStore,
   }),
   useStreamingStore: Object.assign(selectorAware(mockStores.streamingStore), {
     getState: () => mockStores.streamingStore,
   }),
-  useModelStore: vi.fn(() => ({
-    ...mockStores.modelStore,
-    selectedModel: mockStores.modelStore.selectedModel,
-  })),
+  // `getState` is attached so hooks that read the selected model imperatively
+  // (e.g. useConversationActions' create flow) resolve against the mock state.
+  useModelStore: Object.assign(
+    vi.fn(() => ({
+      ...mockStores.modelStore,
+      selectedModel: mockStores.modelStore.selectedModel,
+    })),
+    { getState: () => mockStores.modelStore }
+  ),
   // `getState` is attached so hooks that read the current conversation
   // imperatively inside callbacks (e.g. useChatInput's send handler) resolve
   // against the same mutable state the tests manipulate.
@@ -199,8 +206,8 @@ export const mockUtils = {
     }),
     stopStream: vi.fn(),
     flushAndStop: vi.fn(),
+    abortActiveStream: vi.fn(),
   },
-  persistUserMessage: vi.fn().mockResolvedValue({ success: true, retries: 0 }),
   persistMessage: vi.fn().mockResolvedValue({ success: true, retries: 0 }),
   logger: {
     error: vi.fn(),
@@ -305,7 +312,6 @@ vi.mock('@/store/model-params-store', () => ({
 }));
 
 vi.mock('@/lib/message-persistence', () => ({
-  persistUserMessage: mockUtils.persistUserMessage,
   persistMessage: mockUtils.persistMessage,
 }));
 

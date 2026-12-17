@@ -8,11 +8,10 @@ import {
   useBatchUpdate,
 } from '@/store/conversation-store';
 import { useMessageStore } from '@/store/message-store';
-import { useStreamingStore } from '@/store/streaming-store';
 import { useModelStore } from '@/store/model-store';
 import { useSettingsStore, useLanguage } from '@/store/settings-store';
-import { conversationApi, chatApi } from '@/lib/ipc';
-import { coordinateStartStream, stopStream } from '@/store/coordination';
+import { conversationApi } from '@/lib/ipc';
+import { abortActiveStream } from '@/store/coordination';
 import { useTranslation } from '@/lib/i18n';
 import type { ConversationMetadata, ConversationState } from '@/store/conversation-store';
 import { logger } from '@/lib/logger';
@@ -66,11 +65,13 @@ export const useConversationActions = () => {
 
   const deleteConversation = useCallback(
     (id: string) => {
-      const requestId = useStreamingStore.getState().activeStreams[id];
-      if (requestId) chatApi.abort(requestId);
-      // Pass the requestId so stopStream bails out if a new stream has
-      // replaced the old one before this call runs.
-      stopStream(id, 'abort', requestId);
+      // Abort the conversation's active stream (backend request + teardown)
+      // before removing it — a stream left running for a deleted conversation
+      // would flush into nothing and waste the generation. Persistence of the
+      // partial reply is skipped: the backend write would race this
+      // conversation's delete and surface a save-failure toast for content
+      // the user is discarding.
+      abortActiveStream(id, { skipPersist: true });
       const state = useConversationStore.getState();
       const { [id]: _removed, ...remainingConversations } = state.conversations;
       const remainingIds = state.conversationIds.filter((cid) => cid !== id);
@@ -110,13 +111,9 @@ export const useConversationActions = () => {
   );
 
   const clearAllConversations = useCallback(() => {
-    const activeStreams = useStreamingStore.getState().activeStreams;
-    Object.entries(activeStreams).forEach(([convId, requestId]) => {
-      chatApi.abort(requestId);
-      // Pass the requestId so stopStream bails out if a new stream has
-      // replaced the old one before this call runs.
-      stopStream(convId, 'abort', requestId);
-    });
+    // Abort every registered stream before wiping the list. Terminal partial
+    // writes are skipped for the same reason as in deleteConversation.
+    abortActiveStream(undefined, { skipPersist: true });
 
     // Persist clearing via Rust backend
     (async () => {
@@ -137,15 +134,10 @@ export const useConversationActions = () => {
     useMessageStore.getState().clearAllMessages();
   }, [batchUpdate]);
 
-  const initiateStreaming = useCallback((conversationId: string, requestId: string) => {
-    coordinateStartStream(conversationId, requestId);
-  }, []);
-
   return {
     createNewConversation,
     deleteConversation,
     updateConversationTitle,
     clearAllConversations,
-    initiateStreaming,
   };
 };

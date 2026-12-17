@@ -2,7 +2,7 @@
 
 import { useState, useCallback, useMemo } from 'react';
 import type { Message } from '@musaed/contracts';
-import { useMessageActions } from './useMessageActions';
+import { type UseMessageActionsResult } from './useMessageActions';
 import { useSettingsStore } from '@/store';
 import { useTranslation } from '@/lib/i18n';
 import { type MessageBubbleProps, type SourceReference } from '../components/message/types';
@@ -16,14 +16,20 @@ import { useMessageDelete } from './useMessageDelete';
  * (`onToggleExpand`/`onOpenSource`/`onImageClick`) are `useCallback`'d and the
  * object is `useMemo`'d so the memoized body skips re-render on content churn
  * (React H4).
+ *
+ * `actions` is the single `useMessageActions` instance owned by `MessageBubble`
+ * — the same one the context menu uses — so a copy triggered from the context
+ * menu flips the same `copied` flag the footer renders. Instantiating the hook
+ * again here would create a second, independently-tracked copied state whose
+ * feedback the footer would never show.
  */
 export const useMessageBubbleState = (
   message: Message,
   onEditMessage: MessageBubbleProps['onEditMessage'],
-  onDeleteMessage: MessageBubbleProps['onDeleteMessage']
+  onDeleteMessage: MessageBubbleProps['onDeleteMessage'],
+  actions: UseMessageActionsResult
 ) => {
   const isUser = message.role === 'user';
-  const { copied, handleCopy, tps } = useMessageActions(message);
   const sourceReferences = useMemo(
     () => (message.ragSources ?? []) as SourceReference[],
     [message.ragSources]
@@ -57,9 +63,9 @@ export const useMessageBubbleState = (
     onToggleExpand,
     onOpenSource,
     onImageClick,
-    tps,
-    copied,
-    handleCopy,
+    tps: actions.tps,
+    copied: actions.copied,
+    handleCopy: actions.handleCopy,
     handleDelete,
     t,
   };

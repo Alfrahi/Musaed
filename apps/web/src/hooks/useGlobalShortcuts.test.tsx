@@ -11,21 +11,20 @@ import { useStreamingStore } from '@/store/streaming-store';
 // container itself is captured by the hoisted vi.mock factory; spy methods are
 // read at call-time as properties so the factory never sees an uninitialized
 // binding (vitest hoists vi.mock above every top-level statement).
+// Mirrors the real useConversationActions return surface exactly.
 const mockActions = {
   createNewConversation: vi.fn(),
   deleteConversation: vi.fn(),
   updateConversationTitle: vi.fn(),
   clearAllConversations: vi.fn(),
-  initiateStreaming: vi.fn(),
-  stopStream: vi.fn(),
 };
 
-// stopStream is imported from @/store/coordination. Mock it as
-// a spy so the Escape-to-stop contract can be asserted on call count, not on
-// the streaming store's internal side effects (which would couple the test to
-// flushAndStop internals). Wrapped in a container for
-// the same hoisting reason as mockActions.
-const coordinationMock = { stopStream: vi.fn() };
+// abortActiveStream is imported from @/store/coordination. Mock it as a spy so
+// the Escape-to-stop contract can be asserted on call count, not on the
+// streaming store's internal side effects (which would couple the test to the
+// teardown internals). Wrapped in a container for the same hoisting reason as
+// mockActions.
+const coordinationMock = { abortActiveStream: vi.fn(), stopStream: vi.fn() };
 
 vi.mock('@/features/conversation', async () => {
   const actual = await vi.importActual('@/features/conversation');
@@ -36,6 +35,7 @@ vi.mock('@/features/conversation', async () => {
 });
 
 vi.mock('@/store/coordination', () => ({
+  abortActiveStream: (...args: unknown[]) => coordinationMock.abortActiveStream(...args),
   stopStream: (...args: unknown[]) => coordinationMock.stopStream(...args),
 }));
 
@@ -75,6 +75,7 @@ describe('useGlobalShortcuts', () => {
   beforeEach(() => {
     clearMocks();
     mockActions.createNewConversation.mockClear();
+    coordinationMock.abortActiveStream.mockClear();
     coordinationMock.stopStream.mockClear();
     settingsState.setGlobalSettings.mockClear?.();
 
@@ -109,7 +110,7 @@ describe('useGlobalShortcuts', () => {
   });
 
   describe('Escape-to-stop contract', () => {
-    it('(a) Escape while streaming and no modal open → stopStream called once', () => {
+    it('(a) Escape while streaming and no modal open → abort helper called with the conversation', () => {
       useStreamingStore.setState({
         activeStreams: { 'conv-active': 'req-1' },
       });
@@ -117,13 +118,13 @@ describe('useGlobalShortcuts', () => {
       render(<Harness />);
       dispatchEscape();
 
-      expect(coordinationMock.stopStream).toHaveBeenCalledTimes(1);
-      // The requestId is passed so the abort race guard can bail out if the
-      // stream has been replaced before the stop runs.
-      expect(coordinationMock.stopStream).toHaveBeenCalledWith('conv-active', 'abort', 'req-1');
+      expect(coordinationMock.abortActiveStream).toHaveBeenCalledTimes(1);
+      // The active conversation is passed so the helper aborts exactly that
+      // stream (requestId read + backend abort + abort teardown).
+      expect(coordinationMock.abortActiveStream).toHaveBeenCalledWith('conv-active');
     });
 
-    it('(b) Escape while streaming and modal open → modal closes, stopStream not called', () => {
+    it('(b) Escape while streaming and modal open → modal closes, abort helper not called', () => {
       useUIStore.setState({ activeModal: 'settings' });
       useStreamingStore.setState({
         activeStreams: { 'conv-active': 'req-1' },
@@ -132,22 +133,22 @@ describe('useGlobalShortcuts', () => {
       render(<Harness />);
       dispatchEscape();
 
-      expect(coordinationMock.stopStream).not.toHaveBeenCalled();
+      expect(coordinationMock.abortActiveStream).not.toHaveBeenCalled();
       // Modal was closed
       expect(useUIStore.getState().activeModal).toBe(null);
     });
 
-    it('(c) Escape while not streaming → no-op (stopStream not called, modals untouched)', () => {
+    it('(c) Escape while not streaming → no-op (abort helper not called, modals untouched)', () => {
       // No active stream, no modal — Escape should be a complete no-op.
       render(<Harness />);
       dispatchEscape();
 
-      expect(coordinationMock.stopStream).not.toHaveBeenCalled();
+      expect(coordinationMock.abortActiveStream).not.toHaveBeenCalled();
     });
   });
 
   describe('Escape routing edge cases', () => {
-    it(' Escape with no active conversation → stopStream not called even if activeStreams has stale entries', () => {
+    it(' Escape with no active conversation → abort helper not called even if activeStreams has stale entries', () => {
       useConversationStore.setState({ currentConversationId: null });
       // Stale entry in activeStreams that does NOT match any current conversation
       useStreamingStore.setState({
@@ -157,7 +158,7 @@ describe('useGlobalShortcuts', () => {
       render(<Harness />);
       dispatchEscape();
 
-      expect(coordinationMock.stopStream).not.toHaveBeenCalled();
+      expect(coordinationMock.abortActiveStream).not.toHaveBeenCalled();
     });
 
     it(' Escape with Info modal open → closes Info and does not stop streaming', () => {
@@ -169,7 +170,7 @@ describe('useGlobalShortcuts', () => {
       render(<Harness />);
       dispatchEscape();
 
-      expect(coordinationMock.stopStream).not.toHaveBeenCalled();
+      expect(coordinationMock.abortActiveStream).not.toHaveBeenCalled();
       expect(useUIStore.getState().activeModal).toBe(null);
     });
   });

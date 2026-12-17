@@ -105,7 +105,7 @@ const mockConversationApi = vi.hoisted(() => ({
   deleteMessage: vi.fn().mockResolvedValue(undefined),
 }));
 
-const mockPersistUserMessage = vi.hoisted(() =>
+const mockPersistMessage = vi.hoisted(() =>
   vi.fn().mockResolvedValue({ success: true, retries: 0 })
 );
 const mockStopStream = vi.hoisted(() => vi.fn());
@@ -157,7 +157,7 @@ vi.mock('@/lib/ipc', () => ({
 }));
 
 vi.mock('@/lib/message-persistence', () => ({
-  persistUserMessage: (...args: unknown[]) => mockPersistUserMessage(...args),
+  persistMessage: (...args: unknown[]) => mockPersistMessage(...args),
 }));
 
 vi.mock('@/lib/logger', () => ({
@@ -265,7 +265,7 @@ beforeEach(() => {
 
   mockChatApi.chat.mockResolvedValue(true);
   mockAssembleChatRag.mockResolvedValue({ ragSources: undefined });
-  mockPersistUserMessage.mockResolvedValue({ success: true, retries: 0 });
+  mockPersistMessage.mockResolvedValue({ success: true, retries: 0 });
   mockSelectResolvedParams.mockReturnValue(DEFAULT_MODEL_PARAMS);
   mockConversationApi.deleteMessage.mockResolvedValue(undefined);
 });
@@ -293,7 +293,7 @@ describe('ChatSendService.sendMessage', () => {
     const payload = mockChatApi.chat.mock.calls[0][0];
     // With no system prompt and no history, the payload is a single user message.
     expect(payload.messages).toEqual([{ role: 'user', content: 'hello' }]);
-    expect(mockPersistUserMessage).toHaveBeenCalled();
+    expect(mockPersistMessage).toHaveBeenCalled();
     expect(mockHandleStreamError).not.toHaveBeenCalled();
   });
 
@@ -1107,7 +1107,7 @@ describe('ChatSendService.sendMessage', () => {
   // policy the stream-coordination persistence path uses for assistant
   // messages.
   it('surfaces the save-failed toast when the user message exhausts persistence retries', async () => {
-    mockPersistUserMessage.mockResolvedValue({ success: false, retries: 3, error: 'db gone' });
+    mockPersistMessage.mockResolvedValue({ success: false, retries: 3, error: 'db gone' });
     const service = createService();
     await service.sendMessage({ input: 'hello' });
 
@@ -1131,8 +1131,8 @@ describe('ChatSendService.sendMessage', () => {
     const service = createService();
     await service.sendMessage({ input: 'hello' });
 
-    expect(mockPersistUserMessage).toHaveBeenCalledTimes(1);
-    expect(mockPersistUserMessage.mock.calls[0][1].role).toBe('user');
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage.mock.calls[0][1].role).toBe('user');
   });
 });
 
@@ -1168,7 +1168,7 @@ describe('ChatSendService.editAndResend', () => {
       'msg-user-1',
       expect.objectContaining({ content: 'edited content' })
     );
-    expect(mockPersistUserMessage).toHaveBeenCalledWith(
+    expect(mockPersistMessage).toHaveBeenCalledWith(
       'conv1',
       expect.objectContaining({ id: 'msg-user-1', content: 'edited content' })
     );
@@ -1279,7 +1279,7 @@ describe('ChatSendService.editAndResend', () => {
     expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
     expect(messageStoreActions.removeMessage).not.toHaveBeenCalled();
     expect(messageStoreActions.addMessage).not.toHaveBeenCalled();
-    expect(mockPersistUserMessage).not.toHaveBeenCalled();
+    expect(mockPersistMessage).not.toHaveBeenCalled();
     expect(mockChatApi.chat).not.toHaveBeenCalled();
   });
 
@@ -1340,8 +1340,8 @@ describe('ChatSendService.editAndResend', () => {
 
     // The edit is persisted as the current turn: new request id, no trace
     // of the pre-edit text or the deleted reply.
-    expect(mockPersistUserMessage).toHaveBeenCalledTimes(1);
-    expect(mockPersistUserMessage.mock.calls[0][1]).toEqual(
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage.mock.calls[0][1]).toEqual(
       expect.objectContaining({
         id: 'msg-user-1',
         role: 'user',
@@ -1383,7 +1383,7 @@ describe('ChatSendService.editAndResend', () => {
     expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
     expect(messageStoreActions.removeMessage).not.toHaveBeenCalled();
     expect(messageStoreActions.addMessage).not.toHaveBeenCalled();
-    expect(mockPersistUserMessage).not.toHaveBeenCalled();
+    expect(mockPersistMessage).not.toHaveBeenCalled();
     expect(mockStopStream).not.toHaveBeenCalled();
   });
 
@@ -1400,8 +1400,8 @@ describe('ChatSendService.editAndResend', () => {
     const service = createService();
     await service.editAndResend({ editedMessageId: 'msg-user-1', newContent: 'edited' });
 
-    expect(mockPersistUserMessage).toHaveBeenCalledTimes(1);
-    expect(mockPersistUserMessage.mock.calls[0][1]).toEqual(
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage.mock.calls[0][1]).toEqual(
       expect.objectContaining({ id: 'msg-user-1', role: 'user', content: 'edited' })
     );
   });
@@ -1461,7 +1461,7 @@ describe('ChatSendService.editAndResend', () => {
       'msg-user-1',
       expect.objectContaining({ content: 'edited text', images: storedImages })
     );
-    expect(mockPersistUserMessage).toHaveBeenCalledWith(
+    expect(mockPersistMessage).toHaveBeenCalledWith(
       'conv1',
       expect.objectContaining({ id: 'msg-user-1', images: storedImages })
     );
@@ -1497,7 +1497,7 @@ describe('ChatSendService.editAndResend', () => {
 
     expect(mockInitiateStreaming).not.toHaveBeenCalled();
     expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
-    expect(mockPersistUserMessage).not.toHaveBeenCalled();
+    expect(mockPersistMessage).not.toHaveBeenCalled();
     expect(mockChatApi.chat).not.toHaveBeenCalled();
     expect(mockToastError).toHaveBeenCalledWith('chat.imageTooLarge');
   });
@@ -1526,7 +1526,7 @@ describe('ChatSendService.editAndResend', () => {
 
     expect(mockInitiateStreaming).not.toHaveBeenCalled();
     expect(messageStoreActions.updateMessage).not.toHaveBeenCalled();
-    expect(mockPersistUserMessage).not.toHaveBeenCalled();
+    expect(mockPersistMessage).not.toHaveBeenCalled();
     expect(mockChatApi.chat).not.toHaveBeenCalled();
     expect(mockToastError).toHaveBeenCalledWith('chat.imageTooLarge');
   });

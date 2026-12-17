@@ -31,7 +31,7 @@ import {
 } from './streaming-guard';
 import { toOllamaPayloadImages } from '../image-attachment';
 
-import { persistUserMessage } from '@/lib/message-persistence';
+import { persistMessage as persistMessageWithRetry } from '@/lib/message-persistence';
 import type { FileAttachment } from '@/features/conversation/hooks/useAttachmentUtils';
 import type { ChatRagSource } from '@/features/conversation/hooks/useChatRag';
 
@@ -57,7 +57,7 @@ type HandleStreamError = (
   t: TranslationFn
 ) => void;
 
-/** Callback signature for stream initiation (injected from useConversationActions). */
+/** Callback signature for stream initiation (wired to the coordination layer). */
 type InitiateStreaming = (conversationId: string, requestId: string) => void;
 
 /** Dependencies injected into ChatSendService. All store access is via
@@ -145,7 +145,7 @@ function createChatMessages(
  *  pipeline — a persistence problem must not abort the turn. */
 async function persistMessage(conversationId: string, message: Message) {
   try {
-    const result = await persistUserMessage(conversationId, message);
+    const result = await persistMessageWithRetry(conversationId, message);
     if (!result.success) {
       const lang = useSettingsStore.getState().globalSettings.language;
       toast.error(translate('error.messageSaveFailed', lang));

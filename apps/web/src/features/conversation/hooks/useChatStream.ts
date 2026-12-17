@@ -6,7 +6,6 @@ import toast from 'react-hot-toast';
 import { stopStream, flushAndStop } from '@/store/coordination';
 import { useStreamingStore } from '@/store/streaming-store';
 import { useSetUIError } from '@/store/ui-store';
-import { chatApi } from '@/lib/ipc';
 import { logger } from '@/lib/logger';
 
 /**
@@ -30,11 +29,6 @@ import { logger } from '@/lib/logger';
  * prefix and fire a second toast, even though `stopStream` itself would
  * correctly bail via the resolution guard. This mirrors the first-writer-wins
  * semantic already established in `stopStream` so both error paths agree.
- *
- * `abortMessage` routes through `stopStream('abort')` — the single entry
- * point that flushes buffered tokens, marks the message `stopped: true`,
- * and cleans up streaming state. Callers must call `chatApi.abort(requestId)`
- * before invoking it — `stopStream` does not initiate IPC.
  */
 export function useChatStream(): {
   handleStreamError: (
@@ -44,7 +38,6 @@ export function useChatStream(): {
     updateLastMessage: (id: string, update: Partial<Message>, replace: boolean) => void,
     t: (key: string) => string
   ) => void;
-  abortMessage: (conversationId: string | null) => void;
 } {
   const setErrorMessage = useSetUIError();
 
@@ -108,16 +101,5 @@ export function useChatStream(): {
     [setErrorMessage]
   );
 
-  const abortMessage = useCallback((conversationId: string | null) => {
-    if (conversationId) {
-      const requestId = useStreamingStore.getState().activeStreams[conversationId];
-      if (requestId) chatApi.abort(requestId);
-      // Pass the requestId we read so stopStream can bail out if a new
-      // stream has already replaced the old one between the read above
-      // and this call (abort race).
-      stopStream(conversationId, 'abort', requestId);
-    }
-  }, []);
-
-  return { handleStreamError, abortMessage };
+  return { handleStreamError };
 }

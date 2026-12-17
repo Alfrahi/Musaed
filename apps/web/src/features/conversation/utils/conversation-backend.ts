@@ -1,9 +1,6 @@
 import { conversationApi } from '@/lib/ipc';
-import type { Conversation } from '@musaed/contracts';
+import type { ConversationMetadata } from '@/store/conversation-store';
 import { logger } from '@/lib/logger';
-
-/** Conversation metadata (without messages). */
-export type ConversationMetadata = Omit<Conversation, 'messages'>;
 
 /**
  * Initialize conversations from backend storage.

@@ -3,7 +3,9 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useMessageActions } from './useMessageActions';
 import type { Message } from '@musaed/contracts';
 
-const writeText = vi.fn();
+// Resolves like the real clipboard API — handleCopy gates the copied feedback
+// on the write promise settling.
+const writeText = vi.fn().mockResolvedValue(undefined);
 
 const baseMessage: Message = {
   id: 'msg-1',
@@ -46,12 +48,13 @@ describe('useMessageActions', () => {
     expect(writeText).toHaveBeenCalledWith('Hello World');
   });
 
-  it('flips the copied flag back off after the feedback timeout', () => {
+  it('flips the copied flag back off after the feedback timeout', async () => {
     vi.useFakeTimers();
     try {
       const { result } = renderHook(() => useMessageActions(baseMessage));
 
-      act(() => {
+      // The copied feedback is set when the clipboard write resolves.
+      await act(async () => {
         result.current.handleCopy();
       });
       expect(result.current.copied).toBe(true);
@@ -63,5 +66,16 @@ describe('useMessageActions', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('does not show copied feedback and logs when the clipboard write fails', async () => {
+    writeText.mockRejectedValueOnce(new Error('denied'));
+    const { result } = renderHook(() => useMessageActions(baseMessage));
+
+    await act(async () => {
+      result.current.handleCopy();
+    });
+
+    expect(result.current.copied).toBe(false);
   });
 });

@@ -13,8 +13,7 @@ const HydrationProvider = ({ children }: { children: React.ReactNode }) => {
   const isHydrated = useIsHydrated();
 
   useEffect(() => {
-    const unsubscribe = registerHydrationCoordination();
-    return unsubscribe;
+    registerHydrationCoordination();
   }, []);
 
   // Expose hydration state for testing

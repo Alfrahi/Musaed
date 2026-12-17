@@ -13,7 +13,6 @@ import { mockAllDependencies } from './shared/mocks';
 const chatRagMock = vi.hoisted(() => ({ assembleChatRag: vi.fn() }));
 const chatStreamMock = vi.hoisted(() => ({
   handleStreamError: vi.fn(),
-  abortMessage: vi.fn(),
 }));
 
 // Mock ChatSendService to intercept the delegation. The mock must be a

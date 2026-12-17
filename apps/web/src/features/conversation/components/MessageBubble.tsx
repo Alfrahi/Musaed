@@ -30,13 +30,16 @@ const MessageBubble = ({
   onDeleteMessage,
 }: MessageBubbleProps) => {
   const isUser = message.role === 'user';
-  const { handleCopy } = useMessageActions(message);
+  // Single copy-actions instance for the whole bubble: both the context menu
+  // and the footer's check-icon feedback read the same `copied` state, so a
+  // copy from either path is reflected in both.
+  const messageActions = useMessageActions(message);
   const language = useSettingsStore((s) => s.globalSettings.language);
   const { t } = useTranslation(language);
   const titleId = 'rag-source-title';
   const handleDelete = useMessageDelete(message.id, onDeleteMessage, t);
   const handleContextMenu = useMessageContextMenu(
-    handleCopy,
+    messageActions.handleCopy,
     message.id,
     onRegenerate,
     handleDelete,
@@ -51,7 +54,7 @@ const MessageBubble = ({
       : 'border-s-2 border-blue-500/30 bg-zinc-50 dark:bg-zinc-900/30'
   );
 
-  const s = useMessageBubbleState(message, onEditMessage, onDeleteMessage);
+  const s = useMessageBubbleState(message, onEditMessage, onDeleteMessage, messageActions);
 
   // Built inline (not `useMemo`'d): `MemoizedMessageBubbleBody` does a shallow
   // prop comparison, so a fresh wrapper with stable callback/primitive values

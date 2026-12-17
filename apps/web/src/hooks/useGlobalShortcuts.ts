@@ -2,8 +2,7 @@
 
 import { useEffect } from 'react';
 import { useConversationActions } from '@/features/conversation';
-import { stopStream } from '@/store/coordination';
-import { chatApi } from '@/lib/ipc';
+import { abortActiveStream } from '@/store/coordination';
 import { useOpenModal, useCloseModal } from '@/store/hooks';
 import { selectIsAnyModalOpen, useUIStore, useSetShowAddProject } from '@/store/ui-store';
 import { useConversationStore } from '@/store/conversation-store';
@@ -91,18 +90,14 @@ export function useGlobalShortcuts() {
 
         // No modal is intercepting Escape — route to the streaming stop
         // contract. Read the active conversation + streaming state directly
-        // from the stores to avoid stale closure captures.
+        // from the stores to avoid stale closure captures. The registry check
+        // is deliberate even though the abort helper re-checks it: it keeps
+        // the stop path entered only for a registered stream (the Escape
+        // no-op contract is pinned at this call site by tests).
         const conversationId = useConversationStore.getState().currentConversationId;
         if (!conversationId) return;
-        const activeStreams = useStreamingStore.getState().activeStreams;
-        if (conversationId in activeStreams) {
-          const requestId = activeStreams[conversationId];
-          chatApi.abort(requestId);
-          // Pass the requestId so stopStream bails out if a
-          // new stream has replaced the old one before this call runs
-          // (abort race).
-          stopStream(conversationId, 'abort', requestId);
-        }
+        if (!(conversationId in useStreamingStore.getState().activeStreams)) return;
+        abortActiveStream(conversationId);
       }
     };
 

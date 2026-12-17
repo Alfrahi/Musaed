@@ -5,9 +5,9 @@ import { useMessageStore } from '@/store/message-store';
 import { useSettingsStore } from '@/store/settings-store';
 import { useModelStore } from '@/store/model-store';
 import { useCurrentConversationId, useConversations } from '@/store/conversation-store';
+import { coordinateStartStream } from '@/store/coordination';
 import { useModelContextWindow } from '@/features/library';
 import { useTranslation } from '@/lib/i18n';
-import { useConversationActions } from './useConversationActions';
 import { type FileAttachment } from './useAttachmentUtils';
 import { useChatRag, type ChatRagSource } from './useChatRag';
 import { useChatStream } from './useChatStream';
@@ -46,7 +46,6 @@ export function useChatSend(): {
   const _modelStore = useModelStore();
   const { assembleChatRag } = useChatRag();
   const { handleStreamError } = useChatStream();
-  const { initiateStreaming } = useConversationActions();
   const { contextWindow, defaultParams } = useModelContextWindow();
 
   // Suppress unused-variable warnings — these hooks are called so React
@@ -64,20 +63,14 @@ export function useChatSend(): {
         t,
         assembleChatRag,
         handleStreamError,
-        initiateStreaming,
+        // The coordination function is registered directly; a stable
+        // module-level import, so it stays out of the dependency list.
+        initiateStreaming: coordinateStartStream,
         contextWindow,
         defaultParams,
         paramsStop,
       }),
-    [
-      t,
-      assembleChatRag,
-      handleStreamError,
-      initiateStreaming,
-      contextWindow,
-      defaultParams,
-      paramsStop,
-    ]
+    [t, assembleChatRag, handleStreamError, contextWindow, defaultParams, paramsStop]
   );
 
   return {
