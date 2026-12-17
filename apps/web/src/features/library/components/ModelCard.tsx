@@ -29,7 +29,18 @@ interface ModelCardProps {
     family?: string | null;
   };
   isDownloaded: boolean;
-  pullStatus?: { status: string; progress?: number; completed?: number; total?: number };
+  /**
+   * Live pull state for this model. `status` carries the raw, untranslated
+   * pull status — state detection (e.g. completion) must use it so behavior is
+   * locale-independent. `label` is the translated text rendered for display.
+   */
+  pullStatus?: {
+    status: string;
+    label: string;
+    progress?: number;
+    completed?: number;
+    total?: number;
+  };
   onPull?: (name: string) => void;
   onAbortPull?: (name: string) => void;
   onDelete?: (name: string) => void;
@@ -201,7 +212,13 @@ const PullControl = ({
 }: {
   name: string;
   isDownloaded: boolean;
-  pullStatus?: { status: string; progress?: number; completed?: number; total?: number };
+  pullStatus?: {
+    status: string;
+    label: string;
+    progress?: number;
+    completed?: number;
+    total?: number;
+  };
   onPull?: (name: string) => void;
   onAbortPull?: (name: string) => void;
   language: Language;
@@ -261,7 +278,13 @@ const PullProgressBar = ({
   onAbortPull,
   t,
 }: {
-  pullStatus: { status: string; progress?: number; completed?: number; total?: number };
+  pullStatus: {
+    status: string;
+    label: string;
+    progress?: number;
+    completed?: number;
+    total?: number;
+  };
   formatNumber: (n: number) => string;
   onAbortPull?: () => void;
   t: (key: string, values?: Record<string, string | number | boolean>) => string;
@@ -298,6 +321,8 @@ const PullProgressBar = ({
       ? (pullStatus.total - pullStatus.completed) / rateRef.current
       : undefined;
 
+  // Completion is detected on the raw status string; the display label is
+  // already translated and must never be matched against.
   const isSuccess = pullStatus.status.toLowerCase().includes('success');
 
   return (
@@ -309,7 +334,7 @@ const PullProgressBar = ({
           ) : (
             <Loader2 size={12} className="animate-spin text-blue-500" />
           )}
-          {pullStatus.status}
+          {pullStatus.label}
         </span>
         <span className="flex items-center gap-2">
           {pullStatus.progress !== undefined && (
@@ -364,7 +389,13 @@ const FeaturedModelCard = ({
   name: string;
   description?: string;
   isDownloaded: boolean;
-  pullStatus?: { status: string; progress?: number; completed?: number; total?: number };
+  pullStatus?: {
+    status: string;
+    label: string;
+    progress?: number;
+    completed?: number;
+    total?: number;
+  };
   onPull?: (name: string) => void;
   onAbortPull?: (name: string) => void;
   language: Language;

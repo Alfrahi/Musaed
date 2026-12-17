@@ -72,8 +72,10 @@ const FeaturedGrid = ({
         pullStatus={
           pullStatus[model.name]
             ? {
+                // Keep the raw status untouched so the card detects completion
+                // locale-independently; `label` is only the display text.
                 ...pullStatus[model.name],
-                status: translateOllamaStatus(pullStatus[model.name].status),
+                label: translateOllamaStatus(pullStatus[model.name].status),
               }
             : undefined
         }
@@ -132,7 +134,7 @@ const InstalledList = ({
       itemContent={(idx, model) => (
         <div
           className={cn(
-            'pbe-4 ps-8 pe-8',
+            'ps-8 pe-8 pbe-4',
             idx === 0 && 'pbs-8',
             idx === filteredInstalled.length - 1 && 'pbe-12'
           )}
@@ -154,7 +156,7 @@ const InstalledList = ({
 
 /** Connection warning banner. */
 const ConnectionWarning = ({ message }: { message: string }) => (
-  <div className="mbs-4 ms-8 me-8 flex items-center gap-3 rounded-md border border-amber-200 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-900/20">
+  <div className="ms-8 me-8 mbs-4 flex items-center gap-3 rounded-md border border-amber-200 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-900/20">
     <AlertCircle size={18} className="shrink-0 text-amber-600 dark:text-amber-400" />
     <p className="text-caption font-medium text-amber-800 dark:text-amber-200">{message}</p>
   </div>
@@ -170,7 +172,7 @@ const LibraryFooter = ({
   closeLabel: string;
   onClose: () => void;
 }) => (
-  <div className="border-bs flex items-center justify-between border-zinc-100 bg-zinc-50 px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900/80">
+  <div className="flex items-center justify-between border-bs border-zinc-100 bg-zinc-50 px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900/80">
     <span className="caption-md font-bold tracking-widest text-zinc-400 uppercase">
       {storageLabel}
     </span>

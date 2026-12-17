@@ -2,6 +2,8 @@ import { render, screen, fireEvent } from '@testing-library/react';
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import ModelCard from './ModelCard';
+import { translate } from '@/lib/i18n';
+import type * as I18nModule from '@/lib/i18n';
 
 const { mockT } = vi.hoisted(() => ({
   mockT: vi.fn((key: string, values?: Record<string, unknown>) => {
@@ -10,13 +12,17 @@ const { mockT } = vi.hoisted(() => ({
   }),
 }));
 
-vi.mock('@/lib/i18n', () => ({
-  useTranslation: () => ({
-    t: mockT,
-    formatNumber: (n: number) => String(n),
-    formatFileSize: (n: number) => `${n} B`,
-  }),
-}));
+vi.mock('@/lib/i18n', async () => {
+  const actual = await vi.importActual<typeof I18nModule>('@/lib/i18n');
+  return {
+    ...(actual as object),
+    useTranslation: () => ({
+      t: mockT,
+      formatNumber: (n: number) => String(n),
+      formatFileSize: (n: number) => `${n} B`,
+    }),
+  };
+});
 
 describe('ModelCard', () => {
   beforeEach(() => {
@@ -46,7 +52,13 @@ describe('ModelCard', () => {
     render(
       <ModelCard
         {...baseProps}
-        pullStatus={{ status: 'downloading', progress: 42, completed: 500000, total: 2000000 }}
+        pullStatus={{
+          status: 'downloading',
+          label: 'Downloading...',
+          progress: 42,
+          completed: 500000,
+          total: 2000000,
+        }}
       />
     );
     expect(screen.getByText('42%')).toBeTruthy();
@@ -56,16 +68,40 @@ describe('ModelCard', () => {
     expect((bar as HTMLElement).style.width).toBe('42%');
   });
 
-  it('shows success state with check icon', () => {
+  it('renders the display label and hides the spinner for a completed pull', () => {
     render(
       <ModelCard
         {...baseProps}
-        pullStatus={{ status: 'success', progress: 100, completed: 2000000, total: 2000000 }}
+        pullStatus={{
+          status: 'success',
+          label: 'Success!',
+          progress: 100,
+          completed: 2000000,
+          total: 2000000,
+        }}
       />
     );
-    // CheckCircle2 renders inside the status area
-    const statusArea = screen.getByText('success');
-    expect(statusArea).toBeTruthy();
+    expect(screen.getByText('Success!')).toBeTruthy();
+    expect(document.querySelector('.animate-spin')).toBeNull();
+  });
+
+  it('keeps the pull in progress based on the raw status even when the label suggests completion', () => {
+    const onAbortPull = vi.fn();
+    render(
+      <ModelCard
+        {...baseProps}
+        pullStatus={{
+          status: 'downloading',
+          label: 'Success!',
+          progress: 50,
+          completed: 1000000,
+          total: 2000000,
+        }}
+        onAbortPull={onAbortPull}
+      />
+    );
+    expect(document.querySelector('.animate-spin')).not.toBeNull();
+    expect(screen.getByLabelText('library.cancelPull')).toBeTruthy();
   });
 
   it('renders cancel button when onAbortPull is provided and not success', () => {
@@ -73,7 +109,13 @@ describe('ModelCard', () => {
     render(
       <ModelCard
         {...baseProps}
-        pullStatus={{ status: 'downloading', progress: 30, completed: 600000, total: 2000000 }}
+        pullStatus={{
+          status: 'downloading',
+          label: 'Downloading...',
+          progress: 30,
+          completed: 600000,
+          total: 2000000,
+        }}
         onAbortPull={onAbortPull}
       />
     );
@@ -88,7 +130,13 @@ describe('ModelCard', () => {
     render(
       <ModelCard
         {...baseProps}
-        pullStatus={{ status: 'success', progress: 100, completed: 2000000, total: 2000000 }}
+        pullStatus={{
+          status: 'success',
+          label: 'Success!',
+          progress: 100,
+          completed: 2000000,
+          total: 2000000,
+        }}
         onAbortPull={onAbortPull}
       />
     );
@@ -99,7 +147,13 @@ describe('ModelCard', () => {
     render(
       <ModelCard
         {...baseProps}
-        pullStatus={{ status: 'downloading', progress: 50, completed: 1000000, total: 2000000 }}
+        pullStatus={{
+          status: 'downloading',
+          label: 'Downloading...',
+          progress: 50,
+          completed: 1000000,
+          total: 2000000,
+        }}
       />
     );
     // The rate/ETA line appears when completed/total are present
@@ -107,6 +161,27 @@ describe('ModelCard', () => {
     // At minimum, the progress bar should be visible
     const bar = document.querySelector('.bg-blue-500');
     expect(bar).toBeTruthy();
+  });
+
+  it('renders the completed state in the Arabic locale, detecting completion from the raw status', () => {
+    const arabicSuccessLabel = translate('library.status.success', 'ar');
+    render(
+      <ModelCard
+        {...baseProps}
+        language="ar"
+        pullStatus={{
+          status: 'success',
+          label: arabicSuccessLabel,
+          progress: 100,
+          completed: 2000000,
+          total: 2000000,
+        }}
+        onAbortPull={vi.fn()}
+      />
+    );
+    expect(screen.getByText(arabicSuccessLabel)).toBeTruthy();
+    expect(document.querySelector('.animate-spin')).toBeNull();
+    expect(screen.queryByLabelText('library.cancelPull')).toBeNull();
   });
 
   it('calls onPull when pull button is clicked', () => {
