@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauri::AppHandle;
 
 /// Structured error payload attached to a `Message` when streaming or
 /// persistence fails. Mirrors `packages/contracts/src/schemas/conversation.ts`
@@ -134,10 +133,4 @@ pub struct MessageSearchResult {
     pub message: Message,
     pub conversation_id: String,
     pub conversation_title: String,
-}
-
-/// Initialize the conversation store - creates necessary directories and database
-pub fn init_conversation_store(_app_handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    // Implementation would go here
-    Ok(())
 }

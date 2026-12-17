@@ -26,11 +26,10 @@ pub struct BM25 {
 
 /// Precomputed corpus-wide statistics for BM25 scoring.
 ///
-/// Unlike [`BM25::new`], which derives statistics from whatever document
-/// slice it is handed, this carries the *whole-corpus* document frequency and
-/// average length. Hybrid search must score candidates against the full
-/// project corpus — not the per-query candidate window — or IDF and length
-/// normalization become non-comparable across queries.
+/// This carries the *whole-corpus* document frequency and average length.
+/// Hybrid search must score candidates against the full project corpus —
+/// not the per-query candidate window — or IDF and length normalization
+/// become non-comparable across queries.
 #[derive(Debug, Clone, Default)]
 pub struct CorpusStats {
     /// Number of documents containing each term (whole corpus).
@@ -42,49 +41,6 @@ pub struct CorpusStats {
 }
 
 impl BM25 {
-    /// Create a new BM25 instance from a collection of documents.
-    pub fn new(documents: &[(usize, String)]) -> Self {
-        let mut doc_freq = HashMap::new();
-        let mut term_freq = HashMap::new();
-        let mut doc_len = HashMap::new();
-        let mut doc_count = 0;
-        let mut total_len = 0;
-
-        for &(chunk_id, ref content) in documents {
-            doc_count += 1;
-            let terms = tokenize(content);
-            let len = terms.len();
-            total_len += len;
-            doc_len.insert(chunk_id, len);
-
-            let mut term_counts = HashMap::new();
-            for term in terms {
-                *term_counts.entry(term.clone()).or_insert(0) += 1;
-            }
-
-            // doc_freq counts documents containing each term (not total occurrences)
-            for term in term_counts.keys() {
-                *doc_freq.entry(term.clone()).or_insert(0) += 1;
-            }
-
-            term_freq.insert(chunk_id, term_counts);
-        }
-
-        let avg_doc_len = if doc_count > 0 {
-            total_len as f32 / doc_count as f32
-        } else {
-            0.0
-        };
-
-        BM25 {
-            doc_freq,
-            doc_count,
-            avg_doc_len,
-            doc_len,
-            term_freq,
-        }
-    }
-
     /// Create a BM25 scorer backed by precomputed corpus statistics.
     ///
     /// Per-document term frequencies and lengths are still computed from the
@@ -200,6 +156,37 @@ fn split_camel(piece: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Corpus statistics derived from exactly the given document slice —
+    /// what a scorer scoped to a candidate window would see. Tests that
+    /// exercise window-relative behavior build their stats with this; the
+    /// production path passes whole-corpus stats instead.
+    fn window_stats(documents: &[(usize, String)]) -> CorpusStats {
+        let mut doc_freq: HashMap<String, usize> = HashMap::new();
+        let mut doc_count = 0;
+        let mut total_len = 0;
+        for (_, content) in documents {
+            doc_count += 1;
+            let terms = tokenize(content);
+            total_len += terms.len();
+            let mut seen: HashMap<&str, ()> = HashMap::new();
+            for term in &terms {
+                if seen.insert(term.as_str(), ()).is_none() {
+                    *doc_freq.entry(term.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        let avg_doc_len = if doc_count > 0 {
+            total_len as f32 / doc_count as f32
+        } else {
+            0.0
+        };
+        CorpusStats {
+            doc_freq,
+            doc_count,
+            avg_doc_len,
+        }
+    }
+
     #[test]
     fn test_tokenize() {
         let tokens = tokenize("hello world! rust_2023");
@@ -230,7 +217,7 @@ mod tests {
             (1, "pub fn getUserById(id: i64)".to_string()),
             (2, "fn login(username: &str)".to_string()),
         ];
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
         let code_score = bm25.score("get user by id", 1);
         let other_score = bm25.score("get user by id", 2);
         assert!(code_score > 0.0);
@@ -274,7 +261,7 @@ mod tests {
             (3, "world rust programming".to_string()),
         ];
 
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
         let score1 = bm25.score("hello", 1);
         let score2 = bm25.score("hello", 2);
         let score3 = bm25.score("hello", 3);
@@ -288,7 +275,7 @@ mod tests {
     #[test]
     fn test_bm25_empty_documents_returns_zero() {
         let documents: Vec<(usize, String)> = vec![];
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
         let score = bm25.score("query", 1);
         assert_eq!(score, 0.0);
         assert!(!score.is_nan(), "Score should not be NaN");
@@ -297,7 +284,7 @@ mod tests {
     #[test]
     fn test_bm25_empty_query_returns_zero() {
         let documents = vec![(1, "hello world".to_string())];
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
         let score = bm25.score("", 1);
         assert_eq!(score, 0.0);
     }
@@ -309,7 +296,7 @@ mod tests {
             (2, "".to_string()),
             (3, "".to_string()),
         ];
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
         let score = bm25.score("query", 1);
         assert_eq!(score, 0.0);
         assert!(!score.is_nan(), "Score should not be NaN");
@@ -318,7 +305,7 @@ mod tests {
     #[test]
     fn test_bm25_nonexistent_chunk_id_returns_zero() {
         let documents = vec![(1, "hello world".to_string())];
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
         let score = bm25.score("hello", 999);
         assert_eq!(score, 0.0);
     }
@@ -331,7 +318,7 @@ mod tests {
             (3, "world rust".to_string()),
         ];
 
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
         let score1 = bm25.score("hello world", 1);
         let score2 = bm25.score("hello world", 2);
         let score3 = bm25.score("hello world", 3);
@@ -348,7 +335,7 @@ mod tests {
             (3, "python java go".to_string()),
         ];
 
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
 
         let score1 = bm25.score("rust", 1);
         let score3 = bm25.score("rust", 3);
@@ -374,7 +361,7 @@ mod tests {
             (3, "python".to_string()),
         ];
 
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
         let rust_score = bm25.score("rust", 1);
         let python_score = bm25.score("python", 3);
 
@@ -391,7 +378,7 @@ mod tests {
             (2, "the lazy dog".to_string()),
         ];
 
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
         let score1_run1 = bm25.score("quick", 1);
         let score1_run2 = bm25.score("quick", 1);
 
@@ -404,7 +391,7 @@ mod tests {
     #[test]
     fn test_bm25_single_character_terms() {
         let documents = vec![(1, "a b c".to_string())];
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
         let score = bm25.score("a", 1);
         assert!(score > 0.0);
     }
@@ -412,7 +399,7 @@ mod tests {
     #[test]
     fn test_bm25_numbers_in_terms() {
         let documents = vec![(1, "version 1 2 3".to_string())];
-        let bm25 = BM25::new(&documents);
+        let bm25 = BM25::from_corpus(&documents, &window_stats(&documents));
         let score = bm25.score("1 2", 1);
         assert!(score > 0.0);
     }

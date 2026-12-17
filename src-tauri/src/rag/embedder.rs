@@ -3,7 +3,6 @@
 //! Wraps the `/api/embed` endpoint for batched embedding generation.
 
 use crate::rag::error::RagResult;
-use crate::rag::types::RagModelValidation;
 use crate::shared::{acquire_global_permit, ollama_endpoint, retry_with_backoff, HTTP_CLIENT};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -65,12 +64,6 @@ struct EmbedRequest {
 #[derive(Debug, Deserialize)]
 struct EmbedResponse {
     embeddings: Vec<Vec<f32>>,
-    #[allow(dead_code)]
-    total_duration: Option<u64>,
-    #[allow(dead_code)]
-    load_duration: Option<u64>,
-    #[allow(dead_code)]
-    prompt_eval_count: Option<u32>,
 }
 
 // ====================== EMBEDDER ======================
@@ -140,9 +133,10 @@ impl OllamaEmbedder {
         Ok(embedding)
     }
 
-    /// Embed a query text without touching the cache. Used by
-    /// `detect_dimension` and `validate`, which exist to probe the server —
-    /// answering those from cache would report a dead model as healthy.
+    /// Perform the server round-trip for a single query input. This is the
+    /// cache-miss path of [`OllamaEmbedder::embed_query`]; it never reads the
+    /// query cache, so callers that must observe the live server state keep
+    /// working through it.
     async fn embed_query_uncached(&self, input: &str) -> RagResult<Vec<f32>> {
         let results = self.embed_batch_internal(vec![input.to_string()]).await?;
         results.into_iter().next().ok_or_else(|| {
@@ -366,37 +360,6 @@ impl OllamaEmbedder {
     pub fn dimension(&self) -> Option<usize> {
         self.dimension
     }
-
-    /// Validate that the model supports embeddings by trying to embed a test string.
-    pub async fn validate(&self) -> RagResult<RagModelValidation> {
-        // Deliberately uncached: validation exists to prove the server and
-        // model are responsive right now; a cached hit would lie.
-        let probe = if needs_prefix(&self.model) {
-            "search_query: validation test".to_string()
-        } else {
-            "validation test".to_string()
-        };
-        match self.embed_query_uncached(&probe).await {
-            Ok(embedding) if embedding.is_empty() => Ok(RagModelValidation {
-                is_valid: false,
-                model_name: self.model.clone(),
-                embedding_dimension: Some(0),
-                error: Some("server returned a zero-dimension embedding vector".to_string()),
-            }),
-            Ok(embedding) => Ok(RagModelValidation {
-                is_valid: true,
-                model_name: self.model.clone(),
-                embedding_dimension: Some(embedding.len()),
-                error: None,
-            }),
-            Err(e) => Ok(RagModelValidation {
-                is_valid: false,
-                model_name: self.model.clone(),
-                embedding_dimension: None,
-                error: Some(e.to_string()),
-            }),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -409,19 +372,6 @@ mod tests {
         assert_eq!(embedder.model, "nomic-embed-text-v2-moe");
         assert_eq!(embedder.batch_size, DEFAULT_BATCH_SIZE);
         assert!(embedder.dimension.is_none());
-    }
-
-    #[test]
-    fn test_model_validation_serialization() {
-        let validation = RagModelValidation {
-            is_valid: true,
-            model_name: "nomic-embed-text-v2-moe".to_string(),
-            embedding_dimension: Some(768),
-            error: None,
-        };
-        let json = serde_json::to_string(&validation).unwrap();
-        assert!(json.contains("\"isValid\":true"));
-        assert!(json.contains("\"embeddingDimension\":768"));
     }
 
     #[test]

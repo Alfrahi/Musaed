@@ -36,7 +36,6 @@ pub enum ContextMenuKind {
 /// the frontend; backend has no notion of locale for menu labels).
 struct MenuItemSpec {
     id: &'static str,
-    #[allow(dead_code)]
     label: String,
 }
 

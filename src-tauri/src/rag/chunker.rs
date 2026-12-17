@@ -1211,7 +1211,16 @@ class Foo:
 
         for chunker in chunkers {
             let result = chunker.chunk("test content", "test.txt");
-            assert!(result.is_empty() || !result.is_empty());
+            assert_eq!(
+                result.len(),
+                1,
+                "short content must produce exactly one chunk through the trait object"
+            );
+            assert_eq!(
+                result[0].content.trim(),
+                "test content",
+                "the chunk must carry the input content"
+            );
         }
     }
 

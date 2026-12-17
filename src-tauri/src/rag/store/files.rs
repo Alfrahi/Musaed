@@ -299,15 +299,6 @@ pub(super) async fn get_project_files(
     Ok(files)
 }
 
-/// Get tracked files for a project (used for stale file detection).
-pub(super) async fn get_stale_files(
-    store: &super::RagStore,
-    project_id: &str,
-) -> RagResult<Vec<crate::rag::types::FileRecord>> {
-    // Simply return all tracked files; diff logic is in indexing.rs.
-    get_project_files(store, project_id).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

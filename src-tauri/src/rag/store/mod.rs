@@ -13,7 +13,6 @@
 mod bm25_stats;
 mod chunks;
 pub mod connection;
-mod embeddings;
 mod files;
 mod projects;
 mod row_mapping;
@@ -25,7 +24,6 @@ use crate::rag::types::*;
 use bm25_stats::*;
 use chunks::*;
 use connection::open_connection;
-use embeddings::*;
 use files::*;
 use projects::*;
 use search_internal::*;
@@ -285,19 +283,7 @@ impl RagStore {
         get_project_files(self, project_id).await
     }
 
-    pub async fn get_stale_files(&self, project_id: &str) -> RagResult<Vec<FileRecord>> {
-        get_stale_files(self, project_id).await
-    }
-
     // ====================== CHUNK OPERATIONS ======================
-
-    pub async fn insert_chunk(&self, chunk: &ChunkRow) -> RagResult<i64> {
-        insert_chunk(self, chunk).await
-    }
-
-    pub async fn insert_chunks_batch(&self, chunks: &[ChunkRow]) -> RagResult<()> {
-        insert_chunks_batch(self, chunks).await
-    }
 
     /// Inserts a file's chunks and their embeddings in a single transaction.
     /// The embedding shape contract (one vector per chunk, uniform length,
@@ -345,40 +331,6 @@ impl RagStore {
 
     pub async fn delete_file_chunks(&self, project_id: &str, file_id: i64) -> RagResult<()> {
         delete_file_chunks(self, project_id, file_id).await
-    }
-
-    // ====================== EMBEDDING OPERATIONS ======================
-
-    /// Inserts a single embedding vector for a chunk.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the sqlite-vec extension is not loaded.
-    pub async fn insert_embedding(&self, chunk_id: i64, embedding: &[f32]) -> RagResult<()> {
-        if !self.rag_enabled {
-            return Err(RagError::VecDisabled(
-                "sqlite-vec extension not loaded".to_string(),
-            ));
-        }
-        insert_embedding(self, chunk_id, embedding).await
-    }
-
-    /// Inserts multiple embedding vectors in a batch.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the sqlite-vec extension is not loaded.
-    pub async fn insert_embeddings_batch(
-        &self,
-        chunk_ids: &[i64],
-        embeddings: &[Vec<f32>],
-    ) -> RagResult<()> {
-        if !self.rag_enabled {
-            return Err(RagError::VecDisabled(
-                "sqlite-vec extension not loaded".to_string(),
-            ));
-        }
-        insert_embeddings_batch(self, chunk_ids, embeddings).await
     }
 
     // ====================== SEARCH OPERATIONS ======================

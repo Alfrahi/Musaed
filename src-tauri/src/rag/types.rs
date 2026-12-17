@@ -42,15 +42,6 @@ impl ProjectStatus {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Type)]
-#[serde(rename_all = "camelCase")]
-pub struct NewProject {
-    pub name: String,
-    pub path: String,
-    pub embedding_model: String,
-    pub ignore_patterns: Vec<String>,
-}
-
 // ====================== INDEXING ======================
 
 #[derive(Debug, Serialize, Deserialize, Clone, Type)]
@@ -77,16 +68,8 @@ pub enum IndexPhase {
     Failed,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct IndexStatus {
-    pub project_id: String,
-    pub is_indexing: bool,
-    pub progress: Option<IndexProgress>,
-}
-
 /// Per-run indexing outcome counters, attached to the completion event so the
-/// UI can honestly report what happened on reindex (RAG audit U1/U2): how many
+/// UI can honestly report what happened on reindex: how many
 /// files were new vs changed vs deleted vs untouched, and how many files were
 /// skipped (non-UTF-8, unreadable) instead of being silently dropped.
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
@@ -166,26 +149,6 @@ pub struct ChunkRecord {
     pub start_line: usize,
     pub end_line: usize,
     pub metadata: serde_json::Value,
-}
-
-// ====================== EMBEDDING ======================
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct EmbedProgress {
-    pub project_id: String,
-    pub batch_current: usize,
-    pub batch_total: usize,
-    pub chunks_embedded: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct RagModelValidation {
-    pub is_valid: bool,
-    pub model_name: String,
-    pub embedding_dimension: Option<usize>,
-    pub error: Option<String>,
 }
 
 // ====================== CONTEXT ASSEMBLY ======================

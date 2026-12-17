@@ -137,12 +137,6 @@ pub async fn abort_index(req: AbortIndexRequest) -> ApiResponse<bool> {
     }
 }
 
-pub async fn reindex_project<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<bool> {
-    let mut req = req;
-    req.force = Some(true);
-    start_indexing(req).await
-}
-
 pub async fn start_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<bool> {
     let start = std::time::Instant::now();
     let res = run_indexing(req).await;

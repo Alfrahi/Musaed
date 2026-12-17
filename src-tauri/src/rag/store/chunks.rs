@@ -99,61 +99,6 @@ pub(super) fn validate_embedding_shape(
     Ok(())
 }
 
-/// Insert a single chunk and return its ID.
-pub(super) async fn insert_chunk(store: &super::RagStore, chunk: &ChunkRow) -> RagResult<i64> {
-    let conn = store.write_conn().await;
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "INSERT INTO chunks (project_id, file_id, chunk_index, content, chunk_type, language, start_line, end_line, metadata) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            chunk.project_id,
-            chunk.file_id,
-            chunk.chunk_index as i64,
-            chunk.content,
-            chunk.chunk_type,
-            chunk.language,
-            chunk.start_line as i64,
-            chunk.end_line as i64,
-            serde_json::to_string(&chunk.metadata)?,
-        ],
-    )?;
-    let chunk_id = tx.last_insert_rowid();
-    add_chunk_stats(&tx, &chunk.project_id, chunk_id, &chunk.content)?;
-    tx.commit()?;
-    Ok(chunk_id)
-}
-
-/// Insert multiple chunks in a single transaction.
-pub(super) async fn insert_chunks_batch(
-    store: &super::RagStore,
-    chunks: &[ChunkRow],
-) -> RagResult<()> {
-    let conn = store.write_conn().await;
-    let tx = conn.unchecked_transaction()?;
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO chunks (project_id, file_id, chunk_index, content, chunk_type, language, start_line, end_line, metadata) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )?;
-        for chunk in chunks {
-            stmt.execute(params![
-                chunk.project_id,
-                chunk.file_id,
-                chunk.chunk_index as i64,
-                chunk.content,
-                chunk.chunk_type,
-                chunk.language,
-                chunk.start_line as i64,
-                chunk.end_line as i64,
-                serde_json::to_string(&chunk.metadata)?,
-            ])?;
-            let chunk_id = tx.last_insert_rowid();
-            add_chunk_stats(&tx, &chunk.project_id, chunk_id, &chunk.content)?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
-}
-
 /// Insert a file's chunks and their embeddings in a single transaction.
 ///
 /// `embeddings` must align index-for-index with `chunks` and satisfy the

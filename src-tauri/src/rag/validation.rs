@@ -135,22 +135,6 @@ pub fn validate_project_id(project_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates a file path for chunk queries.
-pub fn validate_file_path(file_path: &str) -> Result<(), String> {
-    if file_path.is_empty() || file_path.len() > MAX_FILE_PATH_LEN {
-        return Err(format!(
-            "File path must be 1-{} characters, got {}",
-            MAX_FILE_PATH_LEN,
-            file_path.len()
-        ));
-    }
-    // Reject absolute paths or path traversal
-    if file_path.starts_with('/') || file_path.starts_with("..") {
-        return Err("File path must be relative to the project root".to_string());
-    }
-    Ok(())
-}
-
 /// Validates the input for `cmd_rag_assemble_context`.
 pub fn validate_assemble_context(
     project_id: &str,
@@ -285,21 +269,6 @@ mod tests {
     #[test]
     fn invalid_project_id_non_hex_in_groups() {
         assert!(validate_project_id("550e84zz-e29b-41d4-a716-446655440000").is_err());
-    }
-
-    #[test]
-    fn valid_file_path() {
-        assert!(validate_file_path("src/main.rs").is_ok());
-    }
-
-    #[test]
-    fn invalid_file_path_absolute() {
-        assert!(validate_file_path("/etc/passwd").is_err());
-    }
-
-    #[test]
-    fn invalid_file_path_traversal() {
-        assert!(validate_file_path("../secret").is_err());
     }
 
     #[test]

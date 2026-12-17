@@ -39,6 +39,17 @@ fn make_test_project(id: &str, name: &str, path: &str) -> RagProject {
     }
 }
 
+/// Stores one chunk for lexical-focused fixtures through the same combined
+/// write path production uses. The zero-filled vector satisfies the write
+/// path's embedding shape contract while contributing nothing to vector
+/// search, which these fixtures do not exercise.
+async fn store_lexical_chunk(store: &RagStore, chunk: ChunkRow) {
+    store
+        .insert_chunks_with_embeddings(&[chunk], &[vec![0.0f32; 768]], 768)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn test_create_and_get_project() {
     let store = test_store();
@@ -318,13 +329,14 @@ async fn test_insert_and_search_chunks() {
         metadata: serde_json::json!({"names": ["main"]}),
     };
 
-    let chunk_id = store.insert_chunk(&chunk).await.unwrap();
-    assert!(chunk_id > 0);
-
-    // Insert a dummy embedding (768-dim, non-zero for testing)
+    // Insert the chunk with a 768-dim, non-zero embedding through the
+    // combined write path production uses.
     let mut embedding = vec![0.0f32; 768];
     embedding[0] = 1.0;
-    store.insert_embedding(chunk_id, &embedding).await.unwrap();
+    store
+        .insert_chunks_with_embeddings(&[chunk], &[embedding], 768)
+        .await
+        .unwrap();
 
     // Search with the same vector query
     let mut query = vec![0.0f32; 768];
@@ -397,8 +409,10 @@ async fn test_search_results_are_deterministic() {
             end_line: 5,
             metadata: serde_json::json!({"topic": "rag"}),
         };
-        let chunk_id = store.insert_chunk(&chunk).await.unwrap();
-        store.insert_embedding(chunk_id, embedding).await.unwrap();
+        store
+            .insert_chunks_with_embeddings(&[chunk], &[embedding.to_vec()], 768)
+            .await
+            .unwrap();
     }
 
     // A query embedding that overlaps all three basis vectors so every
@@ -454,9 +468,11 @@ async fn test_delete_file_cascades() {
         metadata: serde_json::json!({}),
     };
 
-    let chunk_id = store.insert_chunk(&chunk).await.unwrap();
     let embedding = vec![0.0f32; 768];
-    store.insert_embedding(chunk_id, &embedding).await.unwrap();
+    store
+        .insert_chunks_with_embeddings(&[chunk], &[embedding], 768)
+        .await
+        .unwrap();
 
     store.delete_file(file_id).await.unwrap();
 
@@ -529,12 +545,14 @@ async fn test_delete_file_no_deadlock() {
             end_line: i * 10 + 10,
             metadata: serde_json::json!({}),
         };
-        let chunk_id = store.insert_chunk(&chunk).await.unwrap();
         let embedding = vec![0.0f32; 768];
-        store.insert_embedding(chunk_id, &embedding).await.unwrap();
+        store
+            .insert_chunks_with_embeddings(&[chunk], &[embedding], 768)
+            .await
+            .unwrap();
     }
 
-    // This call would previously deadlock (BUG-001).
+    // This call would previously deadlock.
     store
         .delete_file(file_id)
         .await
@@ -582,11 +600,13 @@ async fn test_delete_file_chunks_no_deadlock() {
         end_line: 1,
         metadata: serde_json::json!({}),
     };
-    let chunk_id = store.insert_chunk(&chunk).await.unwrap();
     let embedding = vec![0.0f32; 768];
-    store.insert_embedding(chunk_id, &embedding).await.unwrap();
+    store
+        .insert_chunks_with_embeddings(&[chunk], &[embedding], 768)
+        .await
+        .unwrap();
 
-    // This call would previously deadlock (BUG-001).
+    // This call would previously deadlock.
     store
         .delete_file_chunks("p1", file_id)
         .await
@@ -1587,10 +1607,12 @@ async fn test_delete_project_leaves_no_orphan_embeddings() {
             end_line: 1,
             metadata: serde_json::json!({}),
         };
-        let chunk_id = store.insert_chunk(&chunk).await.unwrap();
         let mut embedding = vec![0.0f32; 768];
         embedding[0] = 1.0;
-        store.insert_embedding(chunk_id, &embedding).await.unwrap();
+        store
+            .insert_chunks_with_embeddings(&[chunk], &[embedding], 768)
+            .await
+            .unwrap();
     }
 
     store.delete_project("victim").await.unwrap();
@@ -1652,8 +1674,9 @@ async fn test_search_lexical_finds_keyword_matches_corpus_wide() {
         let file_id = store.upsert_file(&file).await.unwrap();
         file_ids.push(file_id);
         for (i, content) in chunks.iter().enumerate() {
-            store
-                .insert_chunk(&ChunkRow {
+            store_lexical_chunk(
+                &store,
+                ChunkRow {
                     id: None,
                     project_id: "lex".to_string(),
                     file_id,
@@ -1664,9 +1687,9 @@ async fn test_search_lexical_finds_keyword_matches_corpus_wide() {
                     start_line: 1,
                     end_line: 1,
                     metadata: serde_json::json!({}),
-                })
-                .await
-                .unwrap();
+                },
+            )
+            .await;
         }
     }
 
@@ -1750,8 +1773,9 @@ async fn test_search_lexical_strong_match_scores_high() {
         };
         let file_id = store.upsert_file(&file).await.unwrap();
         for (i, content) in chunks.iter().enumerate() {
-            store
-                .insert_chunk(&ChunkRow {
+            store_lexical_chunk(
+                &store,
+                ChunkRow {
                     id: None,
                     project_id: "rescue".to_string(),
                     file_id,
@@ -1762,9 +1786,9 @@ async fn test_search_lexical_strong_match_scores_high() {
                     start_line: 1,
                     end_line: 1,
                     metadata: serde_json::json!({}),
-                })
-                .await
-                .unwrap();
+                },
+            )
+            .await;
         }
     }
 
@@ -1811,8 +1835,9 @@ async fn test_corpus_stats_isolated_per_project() {
             chunk_count: 1,
         };
         let file_id = store.upsert_file(&file).await.unwrap();
-        store
-            .insert_chunk(&ChunkRow {
+        store_lexical_chunk(
+            &store,
+            ChunkRow {
                 id: None,
                 project_id: project.to_string(),
                 file_id,
@@ -1823,9 +1848,9 @@ async fn test_corpus_stats_isolated_per_project() {
                 start_line: 1,
                 end_line: 1,
                 metadata: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await;
     }
 
     let pa = store.load_corpus_stats("pa").await.unwrap();
@@ -1876,8 +1901,9 @@ async fn test_doc_freq_counts_documents_not_occurrences() {
     // Chunk 1: "alpha" appears 3 times — still ONE document containing it.
     // Chunk 2: "alpha" once + "beta" once.
     for (chunk_index, content) in [(0, "alpha alpha alpha"), (1, "alpha beta")] {
-        store
-            .insert_chunk(&ChunkRow {
+        store_lexical_chunk(
+            &store,
+            ChunkRow {
                 id: None,
                 project_id: "df".to_string(),
                 file_id,
@@ -1888,9 +1914,9 @@ async fn test_doc_freq_counts_documents_not_occurrences() {
                 start_line: 1,
                 end_line: 1,
                 metadata: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await;
     }
 
     let stats = store.load_corpus_stats("df").await.unwrap();
@@ -1929,8 +1955,9 @@ async fn test_delete_file_removes_corpus_stats() {
         };
         let file_id = store.upsert_file(&file).await.unwrap();
         file_ids.push(file_id);
-        store
-            .insert_chunk(&ChunkRow {
+        store_lexical_chunk(
+            &store,
+            ChunkRow {
                 id: None,
                 project_id: "pdel".to_string(),
                 file_id,
@@ -1941,9 +1968,9 @@ async fn test_delete_file_removes_corpus_stats() {
                 start_line: 1,
                 end_line: 1,
                 metadata: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await;
     }
 
     // Delete the second file (the stale-cleanup path used by reindex).
