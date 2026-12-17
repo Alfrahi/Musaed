@@ -87,13 +87,13 @@ impl TitleService {
 
         if !is_valid_model_name(&req.model) {
             return validation_error(
-                "INVALID_INPUT",
+                error_codes::INVALID_INPUT,
                 format!("Invalid model name: {:?}", req.model),
             );
         }
         if !is_valid_language(&req.language) {
             return validation_error(
-                "INVALID_INPUT",
+                error_codes::INVALID_INPUT,
                 format!(
                     "Invalid language: {:?}; expected 'en' or 'ar'",
                     req.language
@@ -102,7 +102,7 @@ impl TitleService {
         }
         if req.user_message.len() > MAX_TITLE_INPUT_LEN {
             return validation_error(
-                "INVALID_INPUT",
+                error_codes::INVALID_INPUT,
                 format!(
                     "user_message exceeds {} bytes (got {})",
                     MAX_TITLE_INPUT_LEN,
@@ -112,7 +112,7 @@ impl TitleService {
         }
         if req.assistant_message.len() > MAX_TITLE_INPUT_LEN {
             return validation_error(
-                "INVALID_INPUT",
+                error_codes::INVALID_INPUT,
                 format!(
                     "assistant_message exceeds {} bytes (got {})",
                     MAX_TITLE_INPUT_LEN,

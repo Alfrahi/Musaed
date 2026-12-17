@@ -7,8 +7,17 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing;
 
-/// Convert BackendError into an ApiResponse error payload.
-fn backend_error_to_response<T>(code: &'static str, err: impl std::fmt::Display) -> ApiResponse<T> {
+/// Successful `ApiResponse` carrying `data`.
+fn ok<T>(data: T) -> ApiResponse<T> {
+    ApiResponse {
+        success: true,
+        data: Some(data),
+        error: None,
+    }
+}
+
+/// Failed `ApiResponse` stamping the failure with a canonical error code.
+fn error_response<T>(code: &'static str, err: impl std::fmt::Display) -> ApiResponse<T> {
     ApiResponse {
         success: false,
         data: None,
@@ -16,17 +25,49 @@ fn backend_error_to_response<T>(code: &'static str, err: impl std::fmt::Display)
     }
 }
 
-/// All ConversationStore methods are now synchronous over a
-/// `std::sync::Mutex<Connection>`; run them on the blocking pool so the
-/// Tokio runtime is never stalled by SQLite I/O.
-async fn db_call<T, F>(f: F) -> Result<T, String>
+/// Current wall-clock time in milliseconds since the Unix epoch.
+///
+/// Returns `0` if the system clock is before the epoch rather than failing
+/// the caller, matching the behavior of the original inline stamp.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// Runs one synchronous `ConversationStore` operation and wraps the outcome
+/// in an `ApiResponse`.
+///
+/// The closure executes on the blocking pool with the store mutex acquired
+/// via `blocking_lock`, so SQLite I/O never stalls the Tokio runtime. Store
+/// errors and blocking-task join failures are both logged and mapped to
+/// `error_code`.
+async fn store_call<T, F>(
+    op: &'static str,
+    store: Arc<Mutex<ConversationStore>>,
+    error_code: &'static str,
+    f: F,
+) -> ApiResponse<T>
 where
     T: Send + 'static,
-    F: FnOnce() -> rusqlite::Result<T> + Send + 'static,
+    F: FnOnce(&ConversationStore) -> rusqlite::Result<T> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(f).await {
-        Ok(r) => r.map_err(|e| e.to_string()),
-        Err(e) => Err(format!("blocking task join error: {}", e)),
+    let result = tokio::task::spawn_blocking(move || {
+        let guard = store.blocking_lock();
+        f(&guard)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => ok(value),
+        Ok(Err(e)) => {
+            tracing::error!("{} failed: {}", op, e);
+            error_response(error_code, e)
+        }
+        Err(e) => {
+            tracing::error!("{} failed: blocking task join error: {}", op, e);
+            error_response(error_code, format!("blocking task join error: {}", e))
+        }
     }
 }
 
@@ -35,25 +76,17 @@ pub async fn list_conversations(
     store: Arc<Mutex<ConversationStore>>,
 ) -> ApiResponse<Vec<Conversation>> {
     tracing::info!("Listing all conversations");
-    match db_call(move || {
-        let guard = store.blocking_lock();
-        guard.list_conversations()
-    })
-    .await
-    {
-        Ok(list) => {
+    store_call(
+        "list conversations",
+        store,
+        error_codes::CONVERSATION_LIST_ERROR,
+        move |s| {
+            let list = s.list_conversations()?;
             tracing::info!("Listed {} conversations", list.len());
-            ApiResponse {
-                success: true,
-                data: Some(list),
-                error: None,
-            }
-        }
-        Err(e) => {
-            tracing::error!("Failed to list conversations: {}", e);
-            backend_error_to_response(error_codes::CONVERSATION_LIST_ERROR, e)
-        }
-    }
+            Ok(list)
+        },
+    )
+    .await
 }
 
 /// Get a single conversation with its messages.
@@ -62,26 +95,17 @@ pub async fn get_conversation(
     id: String,
 ) -> ApiResponse<Conversation> {
     tracing::info!("Getting conversation: {}", id);
-    let id2 = id.clone();
-    match db_call(move || {
-        let guard = store.blocking_lock();
-        guard.get_conversation_with_messages(&id2)
-    })
+    store_call(
+        "get conversation",
+        store,
+        error_codes::CONVERSATION_NOT_FOUND,
+        move |s| {
+            let conv = s.get_conversation_with_messages(&id)?;
+            tracing::info!("Retrieved conversation: {}", conv.id);
+            Ok(conv)
+        },
+    )
     .await
-    {
-        Ok(conv) => {
-            tracing::info!("Retrieved conversation: {}", id);
-            ApiResponse {
-                success: true,
-                data: Some(conv),
-                error: None,
-            }
-        }
-        Err(e) => {
-            tracing::warn!("Conversation not found: {} — {}", id, e);
-            backend_error_to_response(error_codes::CONVERSATION_NOT_FOUND, e)
-        }
-    }
 }
 
 /// Create a new conversation.
@@ -91,25 +115,17 @@ pub async fn create_conversation(
 ) -> ApiResponse<String> {
     tracing::info!("Creating conversation: {}", conv.id);
     let conv_id = conv.id.clone();
-    match db_call(move || {
-        let guard = store.blocking_lock();
-        guard.create_conversation(&conv)
-    })
-    .await
-    {
-        Ok(_) => {
+    store_call(
+        "create conversation",
+        store,
+        error_codes::CONVERSATION_CREATE_ERROR,
+        move |s| {
+            s.create_conversation(&conv)?;
             tracing::info!("Created conversation: {}", conv_id);
-            ApiResponse {
-                success: true,
-                data: Some(conv_id.clone()),
-                error: None,
-            }
-        }
-        Err(e) => {
-            tracing::error!("Failed to create conversation {}: {}", conv_id, e);
-            backend_error_to_response(error_codes::CONVERSATION_CREATE_ERROR, e)
-        }
-    }
+            Ok(conv_id)
+        },
+    )
+    .await
 }
 
 /// Append a message to an existing conversation.
@@ -130,11 +146,7 @@ pub async fn append_message(
     match batcher.append(conversation_id.clone(), message).await {
         Ok(_) => {
             tracing::info!("Appended message to conversation: {}", conversation_id);
-            ApiResponse {
-                success: true,
-                data: Some(()),
-                error: None,
-            }
+            ok(())
         }
         Err(e) => {
             tracing::error!(
@@ -142,7 +154,7 @@ pub async fn append_message(
                 conversation_id,
                 e
             );
-            backend_error_to_response(error_codes::MESSAGE_APPEND_ERROR, e)
+            error_response(error_codes::MESSAGE_APPEND_ERROR, e)
         }
     }
 }
@@ -153,26 +165,17 @@ pub async fn delete_conversation(
     id: String,
 ) -> ApiResponse<()> {
     tracing::info!("Deleting conversation: {}", id);
-    let id2 = id.clone();
-    match db_call(move || {
-        let guard = store.blocking_lock();
-        guard.delete_conversation(&id2)
-    })
-    .await
-    {
-        Ok(_) => {
+    store_call(
+        "delete conversation",
+        store,
+        error_codes::CONVERSATION_DELETE_ERROR,
+        move |s| {
+            s.delete_conversation(&id)?;
             tracing::info!("Deleted conversation: {}", id);
-            ApiResponse {
-                success: true,
-                data: Some(()),
-                error: None,
-            }
-        }
-        Err(e) => {
-            tracing::error!("Failed to delete conversation {}: {}", id, e);
-            backend_error_to_response(error_codes::CONVERSATION_DELETE_ERROR, e)
-        }
-    }
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// Delete a single message from a conversation.
@@ -186,69 +189,37 @@ pub async fn delete_message(
         message_id,
         conversation_id
     );
-    let cid = conversation_id.clone();
-    let mid = message_id.clone();
-    match tokio::task::spawn_blocking(move || {
-        let guard = store.blocking_lock();
-        guard.delete_message(&cid, &mid).map_err(|e| e.to_string())
-    })
-    .await
-    {
-        Ok(Ok(_)) => {
+    store_call(
+        "delete message",
+        store,
+        error_codes::MESSAGE_DELETE_ERROR,
+        move |s| {
+            s.delete_message(&conversation_id, &message_id)?;
             tracing::info!(
                 "Deleted message {} from conversation {}",
                 message_id,
                 conversation_id
             );
-            ApiResponse {
-                success: true,
-                data: Some(()),
-                error: None,
-            }
-        }
-        Err(e) => {
-            tracing::error!(
-                "Failed to delete message {} from conversation {}: {}",
-                message_id,
-                conversation_id,
-                e
-            );
-            backend_error_to_response(error_codes::MESSAGE_DELETE_ERROR, e)
-        }
-        Ok(Err(e)) => {
-            tracing::error!(
-                "Failed to delete message {} from conversation {}: {}",
-                message_id,
-                conversation_id,
-                e
-            );
-            backend_error_to_response(error_codes::MESSAGE_DELETE_ERROR, e)
-        }
-    }
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// Clear all conversations.
 pub async fn clear_all_conversations(store: Arc<Mutex<ConversationStore>>) -> ApiResponse<()> {
     tracing::info!("Clearing all conversations");
-    match db_call(move || {
-        let guard = store.blocking_lock();
-        guard.clear_all_conversations()
-    })
-    .await
-    {
-        Ok(_) => {
+    store_call(
+        "clear conversations",
+        store,
+        error_codes::CONVERSATION_DELETE_ERROR,
+        move |s| {
+            s.clear_all_conversations()?;
             tracing::info!("Cleared all conversations");
-            ApiResponse {
-                success: true,
-                data: Some(()),
-                error: None,
-            }
-        }
-        Err(e) => {
-            tracing::error!("Failed to clear all conversations: {}", e);
-            backend_error_to_response(error_codes::CONVERSATION_DELETE_ERROR, e)
-        }
-    }
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// Update a conversation's metadata. `updated_at` is stamped from the server
@@ -260,30 +231,18 @@ pub async fn update_conversation(
     title: String,
 ) -> ApiResponse<()> {
     tracing::info!("Updating conversation {}: title={}", id, title);
-    let updated_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or_default();
-    let id2 = id.clone();
-    match db_call(move || {
-        let guard = store.blocking_lock();
-        guard.update_conversation(&id2, &title, updated_at)
-    })
-    .await
-    {
-        Ok(_) => {
+    let updated_at = now_ms();
+    store_call(
+        "update conversation",
+        store,
+        error_codes::CONVERSATION_UPDATE_ERROR,
+        move |s| {
+            s.update_conversation(&id, &title, updated_at)?;
             tracing::info!("Updated conversation: {}", id);
-            ApiResponse {
-                success: true,
-                data: Some(()),
-                error: None,
-            }
-        }
-        Err(e) => {
-            tracing::error!("Failed to update conversation {}: {}", id, e);
-            backend_error_to_response(error_codes::CONVERSATION_UPDATE_ERROR, e)
-        }
-    }
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// Search messages across all conversations.
@@ -293,32 +252,23 @@ pub async fn search_messages(
     limit: usize,
 ) -> ApiResponse<Vec<MessageSearchResult>> {
     tracing::info!("Searching messages: query={}, limit={}", query, limit);
-    match db_call(move || {
-        let guard = store.blocking_lock();
-        guard.search_messages(&query, limit)
-    })
-    .await
-    {
-        Ok(results) => {
+    store_call(
+        "search messages",
+        store,
+        error_codes::CONVERSATION_SEARCH_ERROR,
+        move |s| {
+            let results = s.search_messages(&query, limit)?;
             tracing::info!("Message search returned {} results", results.len());
-            ApiResponse {
-                success: true,
-                data: Some(results),
-                error: None,
-            }
-        }
-        Err(e) => {
-            tracing::error!("Message search failed: {}", e);
-            backend_error_to_response(error_codes::CONVERSATION_SEARCH_ERROR, e)
-        }
-    }
+            Ok(results)
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::conversation::models::{ChatSettings, Conversation, Message};
-    use std::sync::Arc;
     use tempfile::tempdir;
     use tokio::sync::Mutex;
 
@@ -415,7 +365,7 @@ mod tests {
         assert!(resp.success);
     }
 
-    /// MEDIUM-3: `updated_at` must be stamped from the server clock, not the
+    /// `updated_at` must be stamped from the server clock, not the
     /// client-supplied epoch (client can no longer pin a conversation to the
     /// top of the list with a far-future timestamp).
     #[tokio::test]

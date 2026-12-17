@@ -44,7 +44,7 @@ pub async fn cmd_logs_append(window: tauri::Window, entry: String) -> ApiRespons
     }
     if entry.len() > MAX_LOG_ENTRY_LEN {
         return validation_error(
-            "INVALID_INPUT",
+            error_codes::INVALID_INPUT,
             format!(
                 "Log entry exceeds {} bytes (got {})",
                 MAX_LOG_ENTRY_LEN,

@@ -1,6 +1,7 @@
 //! Domain service for handling Ollama chat and pull aborts.
 //! Contains the business logic that was previously inside the Tauri commands.
 
+use crate::error_codes;
 use crate::payloads::ApiResponse;
 use crate::shared::{ABORT_HANDLES, PULL_ABORT_HANDLES, REQUEST_CACHE};
 use crate::validation::{is_valid_model_name, is_valid_request_id, validation_error};
@@ -15,7 +16,7 @@ pub async fn abort_chat(request_id: String) -> ApiResponse<()> {
 
     if !is_valid_request_id(&request_id) {
         return validation_error(
-            "INVALID_INPUT",
+            error_codes::INVALID_INPUT,
             format!("Invalid request_id: {:?}", request_id),
         );
     }
@@ -45,7 +46,7 @@ pub async fn abort_pull(name: String) -> ApiResponse<()> {
 
     if !is_valid_model_name(&name) {
         return validation_error(
-            crate::error_codes::INVALID_INPUT,
+            error_codes::INVALID_INPUT,
             format!("Invalid model name: {:?}", name),
         );
     }

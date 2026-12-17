@@ -7,13 +7,13 @@
 
 use super::streaming::{process_chat_stream, TokenSink};
 use crate::error_codes;
-use crate::payloads::{BackendError, ChatMessage, ChatOptions, OllamaHealth, OllamaOptions};
+use crate::payloads::{BackendError, ChatMessage, ChatOptions, OllamaOptions};
 use crate::rate_limiter::RATE_LIMITER;
 use crate::shared::{
     acquire_global_permit, ollama_endpoint, request_cache_try_insert, retry_with_backoff,
-    ABORT_HANDLES, CONCURRENT_SEMAPHORE, FAST_HTTP_CLIENT, HTTP_CLIENT,
-    INITIAL_REQUEST_TIMEOUT_SECS, MAX_TOTAL_IMAGE_SIZE_BYTES, MAX_TOTAL_MESSAGE_CONTENT_SIZE,
-    REQUEST_CACHE, STREAM_ABSOLUTE_TIMEOUT_SECS, STREAM_IDLE_TIMEOUT_SECS,
+    ABORT_HANDLES, CONCURRENT_SEMAPHORE, HTTP_CLIENT, INITIAL_REQUEST_TIMEOUT_SECS,
+    MAX_TOTAL_IMAGE_SIZE_BYTES, MAX_TOTAL_MESSAGE_CONTENT_SIZE, REQUEST_CACHE,
+    STREAM_ABSOLUTE_TIMEOUT_SECS, STREAM_IDLE_TIMEOUT_SECS,
 };
 use crate::validation::{
     is_valid_model_name, is_valid_request_id, validate_chat_message, validate_chat_options,
@@ -154,74 +154,6 @@ impl OllamaChatService {
             start.elapsed()
         );
         Ok(())
-    }
-
-    /// Performs a health check against the Ollama server.
-    pub async fn health_check(&self, base_url: String) -> Result<OllamaHealth, BackendError> {
-        tracing::info!("Checking Ollama health: {}", base_url);
-        let start = Instant::now();
-
-        let _global_permit = match acquire_global_permit().await {
-            Ok(p) => p,
-            Err(msg) => {
-                return Err(BackendError::new(error_codes::RATE_LIMITED, msg));
-            }
-        };
-
-        let url = match ollama_endpoint(&base_url, "api/tags") {
-            Ok(u) => u,
-            Err(msg) => return Err(BackendError::new(error_codes::INVALID_URL, msg)),
-        };
-
-        match FAST_HTTP_CLIENT.get(&url).send().await {
-            Ok(resp) => {
-                let response_time = start.elapsed().as_millis() as u64;
-
-                // Extract version from Server header (e.g., "Ollama 0.5.6")
-                let version = resp
-                    .headers()
-                    .get("server")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| {
-                        let lower = s.to_ascii_lowercase();
-                        // Extract version number after "ollama"
-                        lower
-                            .strip_prefix("ollama")
-                            .or_else(|| lower.strip_prefix("ollama "))
-                            .map(|v| v.trim().to_string())
-                            .filter(|v| !v.is_empty())
-                    });
-
-                tracing::info!(
-                    "Ollama health check passed ({}ms){}",
-                    response_time,
-                    version
-                        .as_deref()
-                        .map(|v| format!(", version: {}", v))
-                        .unwrap_or_default()
-                );
-                Ok(OllamaHealth {
-                    is_running: true,
-                    version,
-                    response_time_ms: response_time,
-                })
-            }
-            Err(e) => {
-                if e.is_timeout() {
-                    tracing::warn!("Ollama health check timed out");
-                    Err(
-                        BackendError::new(error_codes::HEALTH_CHECK_TIMEOUT, "Request timed out")
-                            .retryable(),
-                    )
-                } else {
-                    tracing::warn!("Ollama health check failed: {}", e);
-                    Err(
-                        BackendError::new(error_codes::HEALTH_CHECK_FAILED, e.to_string())
-                            .retryable(),
-                    )
-                }
-            }
-        }
     }
 }
 
@@ -365,12 +297,10 @@ async fn send_chat_request(
             tracing::error!("Failed to send chat request: {}", e);
             ABORT_HANDLES.remove(&req.request_id);
             REQUEST_CACHE.remove(&req.request_id);
-            return Err(
-                BackendError::new(error_codes::INTERNAL_ERROR, e.to_string())
-                    .with_request_id(req.request_id.clone())
-                    .with_context("Failed to connect to Ollama chat endpoint".to_string())
-                    .retryable(),
-            );
+            return Err(BackendError::new(error_codes::NETWORK_ERROR, e.to_string())
+                .with_request_id(req.request_id.clone())
+                .with_context("Failed to connect to Ollama chat endpoint".to_string())
+                .retryable());
         }
     };
 

@@ -52,7 +52,7 @@ pub async fn run(
                 error: result
                     .error
                     .map(|e| crate::migrations::MigrationErrorDetail {
-                        code: "UNKNOWN".to_string(),
+                        code: error_codes::UNKNOWN.to_string(),
                         message: e,
                     }),
             }),
@@ -98,7 +98,7 @@ pub async fn rollback(
                 error: result
                     .error
                     .map(|e| crate::migrations::MigrationErrorDetail {
-                        code: "UNKNOWN".to_string(),
+                        code: error_codes::UNKNOWN.to_string(),
                         message: e,
                     }),
             }),
