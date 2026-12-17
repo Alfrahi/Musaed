@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, beforeAll } from 'vitest';
+import { DEFAULT_SETTINGS } from '@musaed/contracts';
+import { useConversationStore, type ConversationMetadata } from './conversation-store';
+import { getLastActiveConversationId } from '@/lib/last-active-conversation';
 
 // Mock Tauri environment
 beforeEach(() => {
@@ -87,5 +90,81 @@ describe('Conversation Store migrations', () => {
     expect(migrated.conversationIds).toEqual([]);
     expect(migrated.currentConversationId).toBeNull();
     expect(migrated.searchQuery).toBe('');
+  });
+});
+
+// The store owns the "last active conversation" persistence: both write
+// paths (the direct setter and batch updates) mirror the id to localStorage
+// in the same synchronous step as the state change, so boot restore can read
+// it back and a crash can never leave the mirror pointing at a different
+// conversation than the store holds.
+describe('Conversation Store active-conversation write-through', () => {
+  const metadata = (id: string): ConversationMetadata => ({
+    id,
+    title: `Conversation ${id}`,
+    model: 'llama3',
+    settings: { ...DEFAULT_SETTINGS },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  beforeEach(() => {
+    localStorage.clear();
+    useConversationStore.setState({
+      conversations: {},
+      conversationIds: [],
+      currentConversationId: null,
+      searchQuery: '',
+    });
+  });
+
+  it('persists the id when setCurrentConversationId opens a conversation', () => {
+    useConversationStore.getState().setCurrentConversationId('c1');
+
+    expect(useConversationStore.getState().currentConversationId).toBe('c1');
+    expect(getLastActiveConversationId()).toBe('c1');
+  });
+
+  it('clears the persisted id when the active conversation is set to null', () => {
+    useConversationStore.getState().setCurrentConversationId('c1');
+    useConversationStore.getState().setCurrentConversationId(null);
+
+    expect(getLastActiveConversationId()).toBeNull();
+  });
+
+  it('persists the id when a batch update changes the active conversation', () => {
+    useConversationStore.getState().batchUpdate(() => ({
+      conversations: { c1: metadata('c1'), c2: metadata('c2') },
+      conversationIds: ['c1', 'c2'],
+      currentConversationId: 'c2',
+    }));
+
+    expect(getLastActiveConversationId()).toBe('c2');
+  });
+
+  it('clears the persisted id when a batch update wipes the conversation list', () => {
+    useConversationStore.getState().setCurrentConversationId('c1');
+
+    useConversationStore.getState().batchUpdate(() => ({
+      conversations: {},
+      conversationIds: [],
+      currentConversationId: null,
+    }));
+
+    expect(useConversationStore.getState().currentConversationId).toBeNull();
+    expect(getLastActiveConversationId()).toBeNull();
+  });
+
+  it('leaves the persisted id alone when a batch update keeps the active conversation', () => {
+    useConversationStore.getState().setCurrentConversationId('c1');
+
+    // Metadata-only update (rename): the active conversation is unchanged,
+    // so the mirror must keep pointing at it.
+    useConversationStore.getState().batchUpdate((state) => ({
+      conversations: { c1: { ...state.conversations.c1, title: 'Renamed' } },
+    }));
+
+    expect(useConversationStore.getState().currentConversationId).toBe('c1');
+    expect(getLastActiveConversationId()).toBe('c1');
   });
 });

@@ -1134,6 +1134,58 @@ describe('ChatSendService.sendMessage', () => {
     expect(mockPersistMessage).toHaveBeenCalledTimes(1);
     expect(mockPersistMessage.mock.calls[0][1].role).toBe('user');
   });
+
+  // The RAG await gives the user time to change the selected model, the
+  // system prompt, or the server URL. The turn is built AFTER that await, so
+  // the request and the assistant placeholder must carry the values that are
+  // current when it is built — not the ones captured before registration.
+  it('builds the turn from the model and settings that are current after RAG assembly', async () => {
+    mockAssembleChatRag.mockImplementation(async () => {
+      modelStoreState.selectedModel = 'llama-new';
+      settingsStoreState.globalSettings.systemPrompt = 'Fresh system prompt';
+      settingsStoreState.globalSettings.ollamaUrl = 'http://localhost:9999';
+      return { ragSources: undefined };
+    });
+    const service = createService();
+
+    await service.sendMessage({ input: 'hello' });
+
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.model).toBe('llama-new');
+    expect(payload.baseUrl).toBe('http://localhost:9999');
+    expect(payload.messages[0]).toEqual({ role: 'system', content: 'Fresh system prompt' });
+
+    // The assistant placeholder is stamped with the same model the request
+    // carries, so the UI and the payload cannot disagree about what ran.
+    const [, assistantMsg] = messageStoreActions.addMessages.mock.calls[0][1];
+    expect(assistantMsg.model).toBe('llama-new');
+  });
+
+  // The conversation a turn targets is pinned at stream registration: if the
+  // user switches conversations while RAG context is being assembled, the
+  // turn must still land in (and be persisted to) the conversation it was
+  // started from, not whichever conversation happens to be open when the
+  // await resolves.
+  it('keeps the turn in the conversation the attempt started from when the open conversation changes during RAG assembly', async () => {
+    mockAssembleChatRag.mockImplementation(async () => {
+      conversationStoreState.currentConversationId = 'conv2';
+      return { ragSources: undefined };
+    });
+    const service = createService();
+
+    await service.sendMessage({ input: 'hello' });
+
+    expect(messageStoreActions.addMessages).toHaveBeenCalledWith(
+      'conv1',
+      expect.arrayContaining([expect.objectContaining({ role: 'user', content: 'hello' })])
+    );
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      'conv1',
+      expect.objectContaining({ role: 'user' })
+    );
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.messages[payload.messages.length - 1].content).toBe('hello');
+  });
 });
 
 describe('ChatSendService.editAndResend', () => {
@@ -1404,6 +1456,32 @@ describe('ChatSendService.editAndResend', () => {
     expect(mockPersistMessage.mock.calls[0][1]).toEqual(
       expect.objectContaining({ id: 'msg-user-1', role: 'user', content: 'edited' })
     );
+  });
+
+  // Same freshness contract as a fresh send: the replacement assistant
+  // placeholder and the request carry the model that is selected when the
+  // turn is built (after the RAG await), not the one from before
+  // registration.
+  it('stamps the replacement assistant placeholder with the model selected during RAG assembly', async () => {
+    messageStoreState.messages = {
+      conv1: [
+        { id: 'msg-user-1', role: 'user', content: 'original', timestamp: 1, requestId: 'req-old' },
+      ],
+    };
+    mockAssembleChatRag.mockImplementation(async () => {
+      modelStoreState.selectedModel = 'llama-new';
+      return { ragSources: undefined };
+    });
+
+    const service = createService();
+    await service.editAndResend({ editedMessageId: 'msg-user-1', newContent: 'edited' });
+
+    expect(messageStoreActions.addMessage).toHaveBeenCalledWith(
+      'conv1',
+      expect.objectContaining({ role: 'assistant', model: 'llama-new' })
+    );
+    const payload = mockChatApi.chat.mock.calls[0][0];
+    expect(payload.model).toBe('llama-new');
   });
 
   // The edited turn is the current turn: images attached to the edit ride

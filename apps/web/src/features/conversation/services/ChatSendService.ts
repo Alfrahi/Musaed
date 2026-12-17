@@ -19,8 +19,6 @@ import {
 import toast from 'react-hot-toast';
 import { useMessageStore } from '@/store/message-store';
 import { useSettingsStore } from '@/store/settings-store';
-import { useModelStore } from '@/store/model-store';
-import { useConversationStore } from '@/store/conversation-store';
 import { selectResolvedParams } from '@/store/model-params-store';
 import { stopStream } from '@/store/coordination';
 import { translate } from '@/lib/i18n';
@@ -29,6 +27,7 @@ import {
   isStreamRegistered,
   notifyAlreadyStreaming,
 } from './streaming-guard';
+import { readSendState } from './send-state';
 import { toOllamaPayloadImages } from '../image-attachment';
 
 import { persistMessage as persistMessageWithRetry } from '@/lib/message-persistence';
@@ -219,9 +218,10 @@ function buildChatPayload(
  * writes assistant content to the backend.
  *
  * This service is framework-agnostic — it holds no React references and
- * reads all store state via `.getState()` at call time, so it always sees
- * fresh values without re-subscribing. The `useChatSend` hook constructs
- * it per-render and delegates to it.
+ * reads all store state through the {@link readSendState} accessor, which
+ * resolves every value from `getState()` at the point of use, so no read can
+ * consume a snapshot captured before an intervening mutation or await. The
+ * `useChatSend` hook constructs it per-render and delegates to it.
  */
 export class ChatSendService {
   constructor(private readonly deps: ChatSendServiceDeps) {}
@@ -234,7 +234,7 @@ export class ChatSendService {
    * supposed to observe that mutation.
    */
   private currentMessages(conversationId: string): Message[] {
-    return useMessageStore.getState().messages[conversationId] ?? [];
+    return readSendState().messages[conversationId] ?? [];
   }
 
   /**
@@ -388,26 +388,24 @@ export class ChatSendService {
     const { t, assembleChatRag, handleStreamError, initiateStreaming } = this.deps;
     const { input, images = [], files = [] } = params;
 
-    const conversationState = useConversationStore.getState();
-    const settingsState = useSettingsStore.getState();
-    const modelState = useModelStore.getState();
-
-    const currentConversationId = conversationState.currentConversationId;
-    const conversations = conversationState.conversations;
-    const selectedModel = modelState.selectedModel;
-
     const trimmedInput = input.trim();
     const hasAttachments = images.length > 0 || files.length > 0;
+
+    // Pre-flight validation. Every read below resolves through the
+    // point-of-use accessor inside one synchronous block, so the values are
+    // coherent and cannot predate a mutation.
+    const preflight = readSendState();
+    const currentConversationId = preflight.currentConversationId;
+    const selectedModel = preflight.selectedModel;
 
     if (!currentConversationId || !selectedModel) {
       if (!selectedModel) toast.error(t('chat.noModelSelected'));
       return false;
     }
     if (!trimmedInput && !hasAttachments) return false;
-    if (!conversations[currentConversationId]) return false;
+    if (!preflight.conversations[currentConversationId]) return false;
     if (this.rejectIfAlreadyStreaming(currentConversationId)) return false;
 
-    const ollamaUrl = resolveOllamaUrl(settingsState.globalSettings);
     const fullPrompt = buildPromptWithContext(trimmedInput, files, t);
 
     if (fullPrompt.length > VALIDATION_LIMITS.MAX_MESSAGE_CONTENT_LEN) {
@@ -425,13 +423,17 @@ export class ChatSendService {
     initiateStreaming(currentConversationId, requestId);
 
     try {
+      // Budget inputs, read fresh after registration rather than carried
+      // over from the validation block.
+      const registered = readSendState();
+      const budgetModel = registered.selectedModel || selectedModel;
       const resolved = selectResolvedParams(
-        selectedModel,
+        budgetModel,
         this.deps.contextWindow,
         this.deps.defaultParams
       );
 
-      const systemPrompt = settingsState.globalSettings.systemPrompt;
+      const systemPrompt = registered.globalSettings.systemPrompt;
       const systemPromptChars = systemPrompt ? systemPrompt.length : 0;
       const currentPromptChars = fullPrompt.length;
 
@@ -457,10 +459,21 @@ export class ChatSendService {
       // typed input for a retry.
       if (this.sendCancelled(currentConversationId, requestId)) return false;
 
+      // The await above gave the user time to change model or settings, so
+      // the turn is built from state read NOW: the model stamped on the
+      // assistant placeholder, the prompt shipped to the backend, and the
+      // base URL all reflect the current selection. The target conversation
+      // stays pinned to the one the attempt was started from — a switch
+      // mid-attempt must not redirect the turn. An emptied model falls back
+      // to the registration-time selection so the request always carries a
+      // model.
+      const turnState = readSendState();
+      const turnModel = turnState.selectedModel || budgetModel;
+
       const [userMsg, assistantMsg] = createChatMessages(
         trimmedInput,
         images,
-        selectedModel,
+        turnModel,
         requestId,
         ragSources
       );
@@ -471,11 +484,11 @@ export class ChatSendService {
       await this.executeChatSendAttempt({
         conversationId: currentConversationId,
         requestId,
-        ollamaUrl,
+        ollamaUrl: resolveOllamaUrl(turnState.globalSettings),
         fullPrompt,
         images: payloadImages,
-        selectedModel,
-        systemPrompt: settingsState.globalSettings.systemPrompt,
+        selectedModel: turnModel,
+        systemPrompt: turnState.globalSettings.systemPrompt,
         assembledContext,
         ragTokenCount,
         t,
@@ -506,12 +519,11 @@ export class ChatSendService {
     const { t, assembleChatRag, handleStreamError, initiateStreaming } = this.deps;
     const { editedMessageId, newContent, images = [] } = params;
 
-    const conversationState = useConversationStore.getState();
-    const settingsState = useSettingsStore.getState();
-    const modelState = useModelStore.getState();
-
-    const currentConversationId = conversationState.currentConversationId;
-    const selectedModel = modelState.selectedModel;
+    // Pre-flight validation via the point-of-use accessor (one synchronous
+    // block, so the reads are coherent).
+    const preflight = readSendState();
+    const currentConversationId = preflight.currentConversationId;
+    const selectedModel = preflight.selectedModel;
 
     if (!currentConversationId || !selectedModel) return;
 
@@ -535,20 +547,23 @@ export class ChatSendService {
     const payloadImages = this.convertAndValidateImages(effectiveImages);
     if (!payloadImages) return;
 
-    const ollamaUrl = resolveOllamaUrl(settingsState.globalSettings);
     const fullPrompt = buildPromptWithContext(trimmedInput, [], t);
 
     const requestId = crypto.randomUUID();
     initiateStreaming(currentConversationId, requestId);
 
     try {
+      // Budget inputs, read fresh after registration rather than carried
+      // over from the validation block.
+      const registered = readSendState();
+      const budgetModel = registered.selectedModel || selectedModel;
       const resolved = selectResolvedParams(
-        selectedModel,
+        budgetModel,
         this.deps.contextWindow,
         this.deps.defaultParams
       );
 
-      const systemPrompt = settingsState.globalSettings.systemPrompt;
+      const systemPrompt = registered.globalSettings.systemPrompt;
       const systemPromptChars = systemPrompt ? systemPrompt.length : 0;
       const currentPromptChars = fullPrompt.length;
 
@@ -584,19 +599,29 @@ export class ChatSendService {
         return;
       }
 
+      // The await above gave the user time to change model or settings, so
+      // the re-tagged message, the new assistant placeholder, and the
+      // request all use state read NOW. The target conversation stays pinned
+      // to the one the attempt was started from; an emptied model falls back
+      // to the registration-time selection so the request always carries a
+      // model.
+      const turnState = readSendState();
+      const turnModel = turnState.selectedModel || budgetModel;
+      const turnImages = effectiveImages.length > 0 ? effectiveImages : undefined;
+
       // Re-tag the edited message with the new turn's request id: it IS the
       // current turn now, so the history builder excludes it and the edited
       // text reaches the model exactly once (as the final prompt), instead
       // of once as history and once as the prompt.
       useMessageStore.getState().updateMessage(currentConversationId, editedMessageId, {
         content: trimmedInput,
-        images: effectiveImages.length > 0 ? effectiveImages : undefined,
+        images: turnImages,
         requestId,
       });
       persistMessage(currentConversationId, {
         ...editedNow,
         content: trimmedInput,
-        images: effectiveImages.length > 0 ? effectiveImages : undefined,
+        images: turnImages,
         requestId,
       });
 
@@ -607,7 +632,7 @@ export class ChatSendService {
         role: 'assistant',
         content: '',
         timestamp: Date.now(),
-        model: selectedModel,
+        model: turnModel,
         requestId,
         ragSources,
       };
@@ -616,11 +641,11 @@ export class ChatSendService {
       await this.executeChatSendAttempt({
         conversationId: currentConversationId,
         requestId,
-        ollamaUrl,
+        ollamaUrl: resolveOllamaUrl(turnState.globalSettings),
         fullPrompt,
         images: payloadImages,
-        selectedModel,
-        systemPrompt: settingsState.globalSettings.systemPrompt,
+        selectedModel: turnModel,
+        systemPrompt: turnState.globalSettings.systemPrompt,
         assembledContext,
         ragTokenCount,
         t,

@@ -8,6 +8,7 @@ import { type Conversation } from '@musaed/contracts';
 // import { useUIStore } from '@/store/ui-store'; // no longer needed
 import { traceStoreMutation } from '@/lib/store-tracing';
 // import { logger } from '@/lib/logger'; // no longer needed
+import { syncLastActiveConversationId } from '@/lib/last-active-conversation';
 
 // Default state for conversation store
 const DEFAULT_CONVERSATION_STATE = {
@@ -97,7 +98,7 @@ export const selectFilteredConversations = (state: ConversationState) => {
 };
 
 export const useConversationStore = createWithEqualityFn<ConversationState>()(
-  (set) => ({
+  (set, get) => ({
     conversations: {},
     conversationIds: [],
     currentConversationId: null,
@@ -108,7 +109,14 @@ export const useConversationStore = createWithEqualityFn<ConversationState>()(
         conversations: Object.fromEntries(convs.map((c) => [c.id, c])),
         conversationIds: convs.map((c) => c.id),
       }),
-    setCurrentConversationId: (id) => set({ currentConversationId: id }),
+    // Write-through persistence: the id the user had open survives a restart,
+    // and the write happens in the same synchronous step as the state change
+    // so a crash cannot leave localStorage pointing at a different
+    // conversation than the store holds.
+    setCurrentConversationId: (id) => {
+      set({ currentConversationId: id });
+      syncLastActiveConversationId(id);
+    },
     setSearchQuery: (query) => set({ searchQuery: query }),
     addConversation: (conv) =>
       set((state) => {
@@ -136,7 +144,18 @@ export const useConversationStore = createWithEqualityFn<ConversationState>()(
           },
         };
       }),
-    batchUpdate: (updater) => set(updater),
+    // Same write-through contract as `setCurrentConversationId`, applied when
+    // a batch updater changes the active conversation (create / delete /
+    // clear-all / boot restore). Metadata-only updates leave the persisted id
+    // untouched.
+    batchUpdate: (updater) => {
+      const previousId = get().currentConversationId;
+      set(updater);
+      const nextId = get().currentConversationId;
+      if (nextId !== previousId) {
+        syncLastActiveConversationId(nextId);
+      }
+    },
   }),
   shallow
 );

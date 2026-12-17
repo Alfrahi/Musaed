@@ -5,10 +5,7 @@ import { useConversationStore } from '@/store/conversation-store';
 import { useMessageStore } from '@/store/message-store';
 import { useConversationActions } from './useConversationActions';
 import { initializeConversations } from '../utils/conversation-backend';
-import {
-  getLastActiveConversationId,
-  setLastActiveConversationId,
-} from '../utils/last-active-conversation';
+import { getLastActiveConversationId } from '@/lib/last-active-conversation';
 import { conversationApi } from '@/lib/ipc';
 import { logger } from '@/lib/logger';
 
@@ -38,12 +35,14 @@ export function useConversationInitialization() {
           ? lastActiveId
           : conversations[0].id;
       const activeId = restoredId;
+      // Restoring the id through `batchUpdate` also re-persists it to
+      // localStorage via the store's write-through, so the mirror and the
+      // store state cannot diverge here.
       batchUpdate(() => ({
         conversations: Object.fromEntries(conversations.map((c) => [c.id, c])),
         conversationIds: conversations.map((c) => c.id),
         currentConversationId: activeId,
       }));
-      setLastActiveConversationId(activeId);
 
       // Load messages for the active conversation
       try {

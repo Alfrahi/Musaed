@@ -3,8 +3,8 @@
 import { useMemo } from 'react';
 import { useMessageStore } from '@/store/message-store';
 import { useSettingsStore } from '@/store/settings-store';
-import { useModelStore } from '@/store/model-store';
-import { useCurrentConversationId, useConversations } from '@/store/conversation-store';
+import { useCurrentConversationId } from '@/store/conversation-store';
+import { useStreamingStore, selectIsLiveStreaming } from '@/store/streaming-store';
 import { coordinateStartStream } from '@/store/coordination';
 import { useModelContextWindow } from '@/features/library';
 import { useTranslation } from '@/lib/i18n';
@@ -25,6 +25,13 @@ export type { ChatRagSource };
  *   dependencies so the service always sees up-to-date `t`, `contextWindow`,
  *   etc.
  *
+ * The subscriptions below are deliberately narrow: the send pipeline itself
+ * reads all state via `getState()` at call time (see
+ * `services/send-state.ts`), so nothing here exists to feed it data — the
+ * selectors only trigger re-renders for changes that can alter the compose
+ * surface. Subscribing to whole stores (or to message changes in background
+ * conversations) would re-render the surface on every unrelated mutation.
+ *
  * All send-pipeline logic (validation, RAG assembly, message creation,
  * chatApi.chat, persistence, error handling, stream cleanup) lives in the
  * framework-agnostic service class, which is independently testable without
@@ -38,24 +45,21 @@ export function useChatSend(): {
   const language = useSettingsStore((s) => s.globalSettings.language);
   const { t } = useTranslation(language);
   const paramsStop = useSettingsStore((s) => s.globalSettings.stop);
-  // Subscribe so the component re-renders when messages change.
-  const messageStore = useMessageStore();
-  // Subscribe so the component re-renders when conversation/model changes.
-  const _currentConversationId = useCurrentConversationId();
-  const _conversations = useConversations();
-  const _modelStore = useModelStore();
+
+  // Re-render triggers for the compose surface, each scoped to the CURRENT
+  // conversation:
+  // - the conversation's message-array identity (a turn added, edited, or
+  //   removed in the open conversation),
+  // - the conversation's streaming flag (send ⇄ stop control swap).
+  const currentConversationId = useCurrentConversationId();
+  useMessageStore((s) => (currentConversationId ? s.messages[currentConversationId] : undefined));
+  useStreamingStore(
+    currentConversationId ? selectIsLiveStreaming(currentConversationId) : () => false
+  );
+
   const { assembleChatRag } = useChatRag();
   const { handleStreamError } = useChatStream();
   const { contextWindow, defaultParams } = useModelContextWindow();
-
-  // Suppress unused-variable warnings — these hooks are called so React
-  // subscribes to the right slices and the component re-renders when
-  // dependencies change. The service reads fresh state via `.getState()`
-  // at call time; these hook return values are intentionally unused here.
-  void messageStore;
-  void _currentConversationId;
-  void _conversations;
-  void _modelStore;
 
   const service = useMemo(
     () =>

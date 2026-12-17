@@ -27,11 +27,17 @@ const TEST_SETTINGS = {
 
 // --- Mutable mock state ---
 let mockStoreState: Record<string, unknown> = {};
+// Simulates zustand's `set` semantics (shallow-merge) AND the real
+// conversation store's write-through contract: a batch update that changes
+// the active conversation re-persists it to localStorage in the same step.
 const mockBatchUpdate = vi.fn(
   (updater: (state: typeof mockStoreState) => Record<string, unknown>) => {
-    // Simulate zustand's `set` semantics: shallow-merge result back into state.
+    const previousId = mockStoreState.currentConversationId;
     const partial = updater(mockStoreState);
     mockStoreState = { ...mockStoreState, ...partial };
+    if ('currentConversationId' in partial && partial.currentConversationId !== previousId) {
+      syncLastActiveConversationId(partial.currentConversationId as string | null);
+    }
   }
 );
 const mockCreateNewConversation = vi.fn();
@@ -90,7 +96,10 @@ vi.mock('../utils/conversation-backend', () => ({
   initializeConversations: mockListConversations,
 }));
 
-import { getLastActiveConversationId } from '../utils/last-active-conversation';
+import {
+  getLastActiveConversationId,
+  syncLastActiveConversationId,
+} from '@/lib/last-active-conversation';
 
 const { useConversationInitialization } = await import('./useConversationInitialization');
 
