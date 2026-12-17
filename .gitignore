@@ -51,6 +51,12 @@ coverage/
 # Test artifacts
 playwright-report/
 
+# Temporary probe files written by scripts/dep-cruiser-guard.test.mjs while
+# proving the architecture rules fire; auto-removed by the test, but ignored
+# so a hard-killed run cannot leak them into a commit or the next arch-check.
+apps/web/src/features/conversation/__arch_guard_pollution__.ts
+apps/web/src/__tauri_dynamic_probe__.ts
+
 # Optional: If you ever generate these
 **/tauri.conf.json.bak
 **/*.rs.bak

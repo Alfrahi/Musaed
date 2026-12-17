@@ -6,10 +6,10 @@ This document describes how Musaed enforces the IPC layer as the sole entry poin
 
 **All access to Tauri APIs must go through the IPC bridge layer:**
 
-- ✅ `apps/web/src/lib/ipc.ts`
-- ✅ `apps/web/src/lib/tauri-storage.ts`
+- ✅ Consumers import the bridge facade: `apps/web/src/lib/ipc.ts`
+- ✅ Only the transport module may load `@tauri-apps/*`: `apps/web/src/lib/ipc/transport.ts`
 
-Direct access to `window.__TAURI__`, `window.__TAURI_INTERNALS__`, or imports from `@tauri-apps/*` packages is **forbidden** everywhere else.
+Direct access to `window.__TAURI__`, `window.__TAURI_INTERNALS__`, or imports from `@tauri-apps/*` packages is **forbidden** everywhere else — statically (`import ... from`) and dynamically (`await import(...)`).
 
 ## Enforcement Layers
 
@@ -22,16 +22,20 @@ The `no-restricted-syntax` rule blocks:
    - `window.__TAURI_INTERNALS__`
 
 2. **Direct Tauri API imports:**
-   - `@tauri-apps/api/*` (including `@tauri-apps/api/core`)
-   - `@tauri-apps/plugin-*`
+   - any `@tauri-apps/*` package (`@tauri-apps/api/*`, `@tauri-apps/plugin-*`, and any other package in the scope)
 
-3. **Direct `invoke()` calls:**
+3. **Dynamic Tauri imports:**
+   - `import('@tauri-apps/...')` with a literal specifier
+   - `import(...)` with a template-literal specifier whose static prefix targets `@tauri-apps`
+
+   Binary concatenation (`import(base + '/api/core')`) and fully variable specifiers (`import(x)`) produce no statically visible module path, so neither ESLint nor dependency-cruiser can see them — code review covers that gap.
+
+4. **Direct `invoke()` calls:**
    - Any bare `invoke()` call not going through the IPC bridge
 
 **Allowed exceptions** (rules disabled):
 
-- `apps/web/src/lib/ipc.ts`
-- `apps/web/src/lib/tauri-storage.ts`
+- `apps/web/src/lib/ipc/transport.ts`
 - `apps/web/src/__mocks__/`
 - `apps/web/src/tests/`
 - `*.test.ts`, `*.test.tsx`
@@ -40,8 +44,11 @@ The `no-restricted-syntax` rule blocks:
 
 Architecture-level rules block:
 
-1. Any import from `^@tauri-apps/api` (except allowed files)
-2. Any import from `^@tauri-apps/plugin-` (except allowed files)
+1. Any dependency edge to any `@tauri-apps/*` package (except allowed files)
+2. Any dependency edge to `@tauri-apps/plugin-*` (except allowed files; plugin-specific reporting variant of rule 1)
+3. Any `dynamic-import` dependency-type edge to `@tauri-apps` packages (except allowed files; dynamic-specific reporting variant of rule 1)
+
+Rule patterns match dependency-cruiser's resolved module paths, which embed the package name for npm dependencies (flat and pnpm virtual-store layouts). Note that `node_modules` is configured with `doNotFollow` (edges recorded, contents never cruised) rather than `exclude`, because excluding it would hide the edges these rules need to see.
 
 These rules enforce feature isolation and prevent coupling to the Tauri runtime outside the IPC layer.
 

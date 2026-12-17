@@ -477,7 +477,7 @@ Migration correctness is currently guarded by the project's unit and integration
 
 ## Related Documentation
 
-- [Zustand Persistence](./state-management.md)
-- [SQLite Database Layer](./rust-backend-architecture.md)
-- [Error Handling](./error-handling.md)
-- [Testing Requirements](./testing-requirements.md)
+- [Engineering Standards](../STANDARDS.md) — state management (§11), error handling (§12), and testing (§18) requirements that migrations must satisfy
+- [Rust Backend Overview](../src-tauri/README.md)
+- [Structured Logging](./structured-logging.md)
+- [Tauri IPC Enforcement](./tauri-ipc-enforcement.md)

@@ -5,8 +5,9 @@ echo "🛡 Musaed Pre-push (thorough)"
 set -e
 
 # ── 1. Architecture boundary validation ────────────────────
+# (arch-check and test:arch each verify the generated feature-dependency
+# metadata first, so no separate codegen check is needed here)
 echo "🧱 Checking architecture boundaries..."
-pnpm codegen:feature-deps:check
 pnpm arch-check
 pnpm test:arch
 
@@ -22,15 +23,16 @@ pnpm --filter web i18n:check
 echo "🔗 Checking validation constants sync..."
 pnpm codegen:validation:check
 
-# ── 3c. IPC contract validation (baseline) ────────────────
-echo "📜 Checking IPC contract validation (baseline)..."
-pnpm validate:contracts
-
-# ── 3d. IPC contract validation (strict) ──────────────────
+# ── 3c. IPC contract validation ────────────────────────────
+# `--strict` subsumes the baseline run entirely: the validator always
+# checks unmanaged State<'_, T> params, Rust-only commands, TypeScript-only
+# entries, and argument-count mismatches, and --strict ADDITIONALLY fails
+# on Rust↔TS argument/return type drift. The old separate baseline run
+# repeated a strict subset, so it was removed.
 echo "📜 Checking IPC contract validation (strict)..."
 pnpm validate:contracts --strict
 
-# ── 3e. IPC ACL coverage ───────────────────────────────────
+# ── 3d. IPC ACL coverage ───────────────────────────────────
 echo "🛡 Checking IPC ACL coverage..."
 pnpm validate:acl
 

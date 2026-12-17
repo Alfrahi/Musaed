@@ -9,9 +9,13 @@
  * entirely — it is the composition root (see features/layout/README.md and
  * STANDARDS.md §3).
  *
- * If generated-feature-deps.json is missing or empty, the manifest-driven
- * rule degrades to a hard ban (every cross-feature import errors), so a
- * misconfigured tree fails loud and early rather than silently passing.
+ * If generated-feature-deps.json is missing or empty, config loading fails
+ * hard — the cross-feature boundary rules cannot be derived without it, and a
+ * misconfigured tree must fail loud and early rather than silently passing.
+ * The `arch-check` and `test:arch` scripts verify the generated file first
+ * (via `codegen:feature-deps --check`), so through npm entry points this
+ * error can only surface from a direct `depcruise` invocation on a broken
+ * tree — and even then the message names the fix.
  */
 
 /**
@@ -35,7 +39,16 @@ function loadFeatureDeps() {
 }
 
 function buildCrossFeatureRules() {
-  const features = ['conversation', 'info', 'library', 'rag', 'search', 'settings', 'sidebar'];
+  if (!featureDeps || Object.keys(featureDeps).length === 0) {
+    throw new Error(
+      'Cross-feature boundary rules could not be derived: ' +
+        'apps/web/src/generated-feature-deps.json is missing, unreadable, or empty. ' +
+        'Run `pnpm codegen:feature-deps` and commit the generated file.',
+    );
+  }
+  // The feature list comes from the generated dependency metadata itself, so
+  // adding a feature manifest automatically produces its boundary rule here.
+  const features = Object.keys(featureDeps);
   return features
     .filter((feature) => !EXEMPT_FEATURES.includes(feature))
     .map((feature) => {
@@ -93,39 +106,74 @@ module.exports = {
       severity: 'error',
     },
 
-    // ── 4. Direct Tauri API access ───────────────────────────
+    // ── 4-5b. Tauri access rules ─────────────────────────────
+    // Scope intent: ONLY src/lib/ipc/transport.ts may depend on ANY
+    // @tauri-apps/* package — not just api and plugin-* — so the rules
+    // deliberately cover the whole scope. `to.path` matches
+    // dependency-cruiser's RESOLVED module paths, which for npm packages
+    // embed the package name under node_modules; each pattern is anchored
+    // to a path boundary (`(?:^|/)`) so it matches the package name segment
+    // in both the flat `node_modules/@tauri-apps/...` layout and pnpm
+    // virtual-store paths (`node_modules/.pnpm/@tauri-apps+api@…/…`),
+    // without matching unrelated substrings.
+
+    // ── 4. Direct Tauri package access (whole scope) ─────────
+    // Matches every @tauri-apps/* dependency edge — api, plugin-*, and any
+    // other package in the scope. Rule 5 keeps a plugin-specific message and
+    // rule 5b a dynamic-specific one for clearer reports.
     {
       name: 'no-direct-tauri-api',
-      comment: 'Use src/lib/ipc.ts — direct @tauri-apps/api usage is forbidden.',
+      comment:
+        'Only src/lib/ipc/transport.ts may depend on @tauri-apps packages — any other @tauri-apps/* dependency edge is forbidden.',
       from: {
         path: '^src/',
         pathNot: [
-          '^src/lib/ipc\\.ts$',
-          '^src/lib/tauri-storage\\.ts$',
+          '^src/lib/ipc/transport\\.ts$',
           '^src/__mocks__/',
           '^src/tests/',
           '^src/.*\\.test\\.',
         ],
       },
-      to: { path: '^@tauri-apps/api' },
+      to: { path: '(?:^|/)@tauri-apps' },
       severity: 'error',
     },
 
     // ── 5. Direct Tauri plugin access ────────────────────────
     {
       name: 'no-direct-tauri-plugin',
-      comment: 'Tauri plugins must be accessed via src/lib/ipc.ts only.',
+      comment:
+        'Tauri plugins must be accessed via src/lib/ipc/transport.ts only.',
       from: {
         path: '^src/',
         pathNot: [
-          '^src/lib/ipc\\.ts$',
-          '^src/lib/tauri-storage\\.ts$',
+          '^src/lib/ipc/transport\\.ts$',
           '^src/__mocks__/',
           '^src/tests/',
           '^src/.*\\.test\\.',
         ],
       },
-      to: { path: '^@tauri-apps/plugin-' },
+      to: { path: '(?:^|/)@tauri-apps/plugin-' },
+      severity: 'error',
+    },
+
+    // ── 5b. Dynamic Tauri API access ─────────────────────────
+    // `await import('@tauri-apps/...')` produces a dynamic-import edge that
+    // the static rules above would also match, but this rule names the
+    // dynamic mechanism explicitly so the report points at the right fix.
+    {
+      name: 'no-dynamic-tauri-api',
+      comment:
+        'Dynamic import() of @tauri-apps modules is forbidden outside src/lib/ipc/transport.ts.',
+      from: {
+        path: '^src/',
+        pathNot: [
+          '^src/lib/ipc/transport\\.ts$',
+          '^src/__mocks__/',
+          '^src/tests/',
+          '^src/.*\\.test\\.',
+        ],
+      },
+      to: { path: '(?:^|/)@tauri-apps', dependencyTypes: ['dynamic-import'] },
       severity: 'error',
     },
 
@@ -189,12 +237,14 @@ module.exports = {
   ],
 
   options: {
+    // node_modules is followed-into never (doNotFollow), but its dependency
+    // edges are still recorded so the Tauri boundary rules above can match
+    // them — excluding the folder here would hide those edges entirely.
     doNotFollow: {
       path: 'node_modules',
     },
     exclude: {
       path: [
-        'node_modules',
         'dist',
         '^apps/web/out',
         '.next',

@@ -31,6 +31,13 @@ const ROOT = resolve(__dirname, '..');
 const WEB_SRC = resolve(ROOT, 'apps/web/src');
 const require = createRequire(import.meta.url);
 
+// Sweep probe files a hard-killed previous run may have left between
+// writeFileSync and cleanup: they are gitignored, but a surviving
+// `__arch_guard_pollution__.ts` would make the live-tree test below fail
+// while pointing at a synthetic file instead of a real violation.
+rmSync(resolve(WEB_SRC, 'features/conversation/__arch_guard_pollution__.ts'), { force: true });
+rmSync(resolve(WEB_SRC, '__tauri_dynamic_probe__.ts'), { force: true });
+
 async function runCruise(extraPaths = []) {
   const config = require(resolve(ROOT, '.dependency-cruiser.js'));
   // dep-cruiser's `from`/`to` path regexes match against paths relative to
@@ -121,6 +128,43 @@ test('manifest-driven rules fire on an undeclared cross-feature import', async (
     );
   } finally {
     rmSync(pollutedPath, { force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 1b: dynamic Tauri import() outside the transport must be flagged.
+// Proves the dynamic-import rules see @tauri-apps edges: node_modules must
+// be recorded as dependency targets (doNotFollow, not excluded) and the
+// `dynamic-import` dependency type must survive resolution for the rule to
+// be able to fire at all.
+// ---------------------------------------------------------------------------
+
+test('dynamic import() of @tauri-apps outside the transport module is flagged', async () => {
+  const probePath = resolve(WEB_SRC, '__tauri_dynamic_probe__.ts');
+  writeFileSync(
+    probePath,
+    `// Temporary file created by scripts/dep-cruiser-guard.test.mjs — auto-removed.\n` +
+      `export const probe = async (): Promise<unknown> => {\n` +
+      `  const { invoke } = await import('@tauri-apps/api/core');\n` +
+      `  return invoke('probe_cmd', {});\n` +
+      `};\n`,
+    'utf-8',
+  );
+
+  try {
+    const result = await runCruise(['src/__tauri_dynamic_probe__.ts']);
+    const dynamicViolations = result.violations.filter(
+      (v) => v.rule.name === 'no-dynamic-tauri-api',
+    );
+    assert.ok(
+      dynamicViolations.length > 0,
+      'dep-cruiser did NOT flag a dynamic import() of @tauri-apps outside ' +
+        'src/lib/ipc/transport.ts. The dynamic Tauri boundary rule cannot fire ' +
+        '(check the node_modules doNotFollow/exclude handling and the ' +
+        "dynamic-import dependency type).",
+    );
+  } finally {
+    rmSync(probePath, { force: true });
   }
 });
 

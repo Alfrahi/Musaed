@@ -332,7 +332,7 @@ describe('Contracts: Error Handling', () => {
       message: 'Cannot connect to 192.168.1.100:8080',
     };
     const sanitized = sanitizeError(rawError);
-    expect(sanitized.message).toContain('[PRIVATE IP REDACTED]');
+    expect(sanitized.message).toContain('[IP REDACTED]');
     expect(sanitized.message).not.toContain('192.168');
   });
 

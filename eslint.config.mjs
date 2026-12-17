@@ -318,16 +318,36 @@ export default tseslint.config(
           message: 'Direct window.__TAURI_INTERNALS__ access is forbidden. Use IPC bridge (src/lib/ipc.ts) only.',
         },
 
-        // DIRECT TAURI API FORBIDDEN
+        // DIRECT TAURI API FORBIDDEN — statically. Only the transport module
+        // (src/lib/ipc/transport.ts) may load @tauri-apps modules — the whole
+        // scope (@tauri-apps/api, plugin-*, and any other @tauri-apps package).
         {
-          selector: "ImportDeclaration[source.value=/^@tauri-apps\\/api/]",
-          message: 'Direct Tauri API usage forbidden. Use IPC bridge (src/lib/ipc.ts) only.',
+          selector: "ImportDeclaration[source.value=/^@tauri-apps\\//]",
+          message:
+            'Direct Tauri API usage forbidden. Only src/lib/ipc/transport.ts may load @tauri-apps modules.',
         },
 
-        // DIRECT TAURI PLUGIN FORBIDDEN
+        // DYNAMIC TAURI IMPORT FORBIDDEN — `await import('@tauri-apps/...')`
+        // bypasses the ImportDeclaration selector above, so it is matched
+        // separately on the ImportExpression node. Literal specifiers first.
         {
-          selector: "ImportDeclaration[source.value=/^@tauri-apps\\/plugin-/]",
-          message: 'Direct Tauri plugin usage forbidden. Use IPC bridge (src/lib/ipc.ts) only.',
+          selector: "ImportExpression[source.value=/^@tauri-apps\\//]",
+          message:
+            'Dynamic Tauri import forbidden. Only src/lib/ipc/transport.ts may load @tauri-apps modules.',
+        },
+
+        // DYNAMIC TAURI IMPORT FORBIDDEN — template-literal specifier whose
+        // resolved (cooked) text starts with @tauri-apps (e.g.
+        // `await import(`@tauri-apps/api/${m}`)` or an escape-obfuscated
+        // `` import(`\u0040tauri-apps/...`) ``). Matching the cooked value
+        // covers escape sequences that the raw text would hide. Binary
+        // concatenation and fully variable specifiers have no statically
+        // visible module path and are not covered by static analysis.
+        {
+          selector:
+            "ImportExpression[source.type='TemplateLiteral'][source.quasis.0.value.cooked=/^@tauri-apps\\//]",
+          message:
+            'Dynamic Tauri import forbidden. Only src/lib/ipc/transport.ts may load @tauri-apps modules.',
         },
 
         // AI TOOLING DRIFT PREVENTION
@@ -405,17 +425,14 @@ export default tseslint.config(
   },
 
   // ── IPC layer exceptions ─────────────────────────────────
-  // lib/ipc.ts and lib/tauri-storage.ts are the only files allowed to use the raw
-  // @tauri-apps/* APIs and process.env — so `no-restricted-syntax` is narrowed here
-  // to JUST the i18n toast-literal guard, rather than disabled entirely. This closes
-  // a trap: an unconstrained blanket `'off'` would let raw English
+  // lib/ipc/transport.ts is the only file allowed to load the raw @tauri-apps/*
+  // modules (statically or dynamically) — so `no-restricted-syntax` is narrowed
+  // there to JUST the i18n toast-literal guard, rather than disabled entirely.
+  // This closes a trap: an unconstrained blanket `'off'` would let raw English
   // toast strings drift back into the IPC bridge — exactly the area being targeted —
   // and the rule would never fire on the file it's most needed for.
   {
-    files: [
-      'apps/web/src/lib/ipc.ts',
-      'apps/web/src/lib/tauri-storage.ts',
-    ],
+    files: ['apps/web/src/lib/ipc/transport.ts'],
     rules: {
       'no-restricted-syntax': [
         'error',

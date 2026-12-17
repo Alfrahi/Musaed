@@ -43,8 +43,17 @@ function discoverManifests() {
   for (const name of featureDirs) {
     const manifestPath = join(FEATURES_DIR, name, 'feature.manifest.ts');
     if (!existsSync(manifestPath)) {
-      console.warn(`⚠️  feature "${name}" has no feature.manifest.ts — skipping.`);
-      continue;
+      // Fail instead of skipping: a feature directory without a manifest
+      // would otherwise silently drop out of the generated dependency map
+      // and lose its cross-feature boundary rules while the gate stays
+      // green. Every feature directory must declare a manifest (add one or
+      // remove the directory).
+      throw new Error(
+        `Feature directory "apps/web/src/features/${name}" has no feature.manifest.ts. ` +
+          `Every feature directory must declare a manifest with a dependencies array — ` +
+          `add feature.manifest.ts (use an empty dependencies array if the feature has none) ` +
+          `or remove the directory.`,
+      );
     }
     const src = readFileSync(manifestPath, 'utf-8');
     const deps = parseDependencies(src);

@@ -43,7 +43,6 @@ src-tauri/
     │   ├── chat.rs
     │   ├── envelope.rs
     │   ├── models.rs
-    │   ├── orig.rs
     │   ├── stream.rs
     │   └── tests.rs
     ├── metrics/          # Metrics module
@@ -120,7 +119,7 @@ Rust state is managed via Tauri's `app.manage()`:
 - `Arc<Mutex<ConversationStore>>` — write-heavy, mutex-protected
 - `Arc<RwLock<RagStore>>` — read-heavy, RwLock-protected
 
-This follows the canonical service pattern (see `STANDARDS.md §6 SERVICE PATTERN`).
+This follows the Rust backend architecture rules in `STANDARDS.md` (§8 — command adapters, services, and state).
 
 ## IPC commands
 
