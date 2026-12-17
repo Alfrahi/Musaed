@@ -17,9 +17,9 @@ use crate::rag::error::RagError;
 use crate::rag::indexing::{self, IndexOptions};
 use crate::rag::search::RagSearchEngine;
 use crate::rag::store::RagStore;
-use crate::rag::types::{AssembledContext, ChunkRecord, FileRecord, IndexError, SearchResult};
+use crate::rag::types::{AssembledContext, ChunkRecord, FileRecord, IndexError};
 use crate::rag::validation::{
-    rag_validation_error, validate_assemble_context, validate_project_id, validate_search,
+    rag_validation_error, validate_assemble_context, validate_project_id,
 };
 use crate::rate_limiter::RATE_LIMITER;
 use tauri::{Emitter, Runtime};
@@ -86,15 +86,6 @@ pub use projects::{
 
 pub struct AbortIndexRequest {
     pub project_id: String,
-}
-
-pub struct SearchRequest<'a> {
-    pub project_id: String,
-    pub query: String,
-    pub top_k: Option<usize>,
-    pub threshold: Option<f32>,
-    pub base_url: Option<String>,
-    pub state: tauri::State<'a, Arc<RwLock<RagStore>>>,
 }
 
 pub struct GetFileChunksRequest<'a> {
@@ -354,79 +345,6 @@ async fn run_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<b
         success: false,
         data: None,
         error: Some(index_err),
-    }
-}
-
-pub async fn search<'a>(req: SearchRequest<'a>) -> ApiResponse<Vec<SearchResult>> {
-    if let Err(e) = validate_search(&req.project_id, &req.query, req.top_k, req.threshold) {
-        return rag_validation_error(e);
-    }
-    let store = req.state.inner();
-    let project = {
-        let s = store.read().await;
-        match s.get_project(&req.project_id).await {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                return ApiResponse {
-                    success: false,
-                    data: None,
-                    error: Some(BackendError::new(
-                        error_codes::RAG_NOT_FOUND,
-                        "Project not found",
-                    )),
-                }
-            }
-            Err(e) => {
-                return ApiResponse {
-                    success: false,
-                    data: None,
-                    error: Some(
-                        BackendError::new(error_codes::RAG_FETCH_ERROR, e.to_string())
-                            .with_context("Failed to load RAG project for search".to_string()),
-                    ),
-                }
-            }
-        }
-    };
-    let base_url_val = match req.base_url {
-        Some(url) => match crate::ollama_url::parse_ollama_base_url(&url) {
-            Ok(u) => u.to_string(),
-            Err(e) => return rag_validation_error(e),
-        },
-        None => "http://localhost:11434".to_string(),
-    };
-    match RagSearchEngine::search(
-        store.clone(),
-        &req.project_id,
-        &req.query,
-        &base_url_val,
-        &project.embedding_model,
-        req.top_k,
-        req.threshold,
-    )
-    .await
-    {
-        Ok(results) => ApiResponse {
-            success: true,
-            data: Some(results),
-            error: None,
-        },
-        Err(e) => {
-            // Retryability follows the error's own classification: a
-            // permanent configuration problem (e.g. a drifted embedding
-            // dimension) must not advertise a retry that can never succeed.
-            let error = BackendError::new(error_codes::RAG_SEARCH_ERROR, e.to_string())
-                .with_context("RAG vector search failed".to_string());
-            ApiResponse {
-                success: false,
-                data: None,
-                error: Some(if e.is_transient() {
-                    error.retryable()
-                } else {
-                    error
-                }),
-            }
-        }
     }
 }
 

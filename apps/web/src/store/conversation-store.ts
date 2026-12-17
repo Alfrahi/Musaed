@@ -80,7 +80,6 @@ export interface ConversationState {
   setSearchQuery: (searchQuery: string) => void;
   addConversation: (conversation: ConversationMetadata) => void;
   updateConversation: (id: string, updates: Partial<ConversationMetadata>) => void;
-  removeConversation: (id: string) => void;
   batchUpdate: (updater: (state: ConversationState) => Partial<ConversationState>) => void;
 }
 
@@ -135,27 +134,6 @@ export const useConversationStore = createWithEqualityFn<ConversationState>()(
             ...state.conversations,
             [id]: { ...conv, ...updates, updatedAt: Date.now() },
           },
-        };
-      }),
-    removeConversation: (id) =>
-      set((state) => {
-        const { [id]: _, ...remaining } = state.conversations;
-        traceStoreMutation({
-          feature: 'conversation',
-          action: 'removeConversation',
-          level: 'INFO',
-          message: `removeConversation ${id}`,
-          context: {
-            conversationId: id,
-            wasCurrent: state.currentConversationId === id,
-          },
-          throttleMs: 0,
-        });
-        return {
-          conversations: remaining,
-          conversationIds: state.conversationIds.filter((cid) => cid !== id),
-          currentConversationId:
-            state.currentConversationId === id ? null : state.currentConversationId,
         };
       }),
     batchUpdate: (updater) => set(updater),

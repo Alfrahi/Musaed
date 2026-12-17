@@ -122,4 +122,3 @@ export const useModelStore = createWithEqualityFn<ModelState>()(
 export const useModels = () => useModelStore((state) => state.models);
 export const useSelectedModel = () => useModelStore((state) => state.selectedModel);
 export const useModelFetchError = () => useModelStore((state) => state.fetchError);
-export const useSetModelFetchError = () => useModelStore((state) => state.setFetchError);

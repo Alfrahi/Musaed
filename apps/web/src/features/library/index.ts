@@ -4,7 +4,6 @@ export { default as ModelSelector } from './components/ModelSelector';
 export { useModelPulling } from './hooks/useModelPulling';
 export { useModelActions } from './hooks/useModelActions';
 export { useLibraryInitialization } from './hooks/useLibraryInitialization';
-export { useModelCapabilities } from './hooks/useModelCapabilities';
 export { useEmbeddingModels } from './hooks/useEmbeddingModels';
 export { useLibraryTauriEvents } from './hooks/useLibraryTauriEvents';
 export { useModelContextWindow } from './hooks/useModelContextWindow';

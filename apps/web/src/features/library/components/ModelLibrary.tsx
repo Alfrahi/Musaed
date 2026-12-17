@@ -270,7 +270,6 @@ const ModelLibrary = ({ isOpen, onClose }: ModelLibraryProps) => {
   const language = useSettingsStore((s) => s.globalSettings.language);
   const { fetchModels, deleteModel } = useModelActions();
   const [searchQuery, setSearchQuery] = useState('');
-  const [isRefreshing] = useState(false);
   const [activeTab, setActiveTab] = useState<'featured' | 'installed'>('featured');
   const { t } = useTranslation(language);
   const { handlePull, handleAbortPull, translateOllamaStatus } = useModelPulling();
@@ -325,7 +324,6 @@ const ModelLibrary = ({ isOpen, onClose }: ModelLibraryProps) => {
         setActiveTab={setActiveTab}
         searchQuery={searchQuery}
         setSearchQuery={setSearchQuery}
-        isRefreshing={isRefreshing}
         onRefresh={() => fetchModels(true)}
         onClose={onClose}
         installedCount={models.length}

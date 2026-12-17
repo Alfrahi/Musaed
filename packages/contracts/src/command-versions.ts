@@ -23,13 +23,7 @@ import type { OllamaModel, OllamaHealth, ModelValidation } from './types/ollama'
 import type { ChatMessage } from './types/chat';
 import type { ChatOptions, TraceEntryInput, TraceContext, TraceStatus } from './schemas/validation';
 import type { FileFilter } from './types/ui';
-import type {
-  RagProject,
-  SearchResult,
-  ChunkRecord,
-  FileRecord,
-  AssembledContext,
-} from './types/rag';
+import type { RagProject, ChunkRecord, FileRecord, AssembledContext } from './types/rag';
 import type { Conversation, Message } from './types/conversation';
 import type { MessageSearchResult } from './schemas/conversation';
 import type { RunMigrationsResponse, MigrationStatus, MigrationInfo } from './migrations';
@@ -76,7 +70,6 @@ export const COMMAND_VERSIONS = {
   cmd_rag_abort_index: true,
   cmd_rag_reindex_project: true,
   cmd_rag_retry_index_project: true,
-  cmd_rag_search: true,
   cmd_rag_get_file_chunks: true,
   cmd_rag_list_files: true,
   cmd_rag_set_embedding_model: true,
@@ -287,10 +280,6 @@ export interface CommandMap {
   cmd_rag_abort_index: { args: { projectId: string }; return: boolean };
   cmd_rag_reindex_project: { args: { projectId: string; baseUrl?: string }; return: boolean };
   cmd_rag_retry_index_project: { args: { projectId: string; baseUrl?: string }; return: boolean };
-  cmd_rag_search: {
-    args: { projectId: string; query: string; topK?: number; threshold?: number; baseUrl?: string };
-    return: SearchResult[];
-  };
   cmd_rag_get_file_chunks: { args: { projectId: string; filePath: string }; return: ChunkRecord[] };
   cmd_rag_list_files: { args: { projectId: string }; return: FileRecord[] };
   cmd_rag_set_embedding_model: { args: { projectId: string; modelName: string }; return: boolean };

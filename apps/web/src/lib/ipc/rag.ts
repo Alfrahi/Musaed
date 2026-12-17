@@ -62,12 +62,6 @@ export const ragApi = {
   retryIndexProject: (projectId: string, baseUrl?: string) =>
     callInternal('cmd_rag_retry_index_project', { projectId, baseUrl }),
   /**
-   * Performs a semantic search over indexed content.
-   * @param args - { projectId, query, topK?, threshold?, baseUrl? }
-   * @returns Array of SearchResult with matched chunks and scores
-   */
-  search: (args: CommandMap['cmd_rag_search']['args']) => callInternal('cmd_rag_search', args),
-  /**
    * Fetches all chunk records for a specific file within a project.
    * @param projectId - The project identifier
    * @param filePath - Absolute path to the file

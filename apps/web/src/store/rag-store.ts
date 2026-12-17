@@ -3,7 +3,7 @@
 import { createWithEqualityFn } from 'zustand/traditional';
 import { shallow } from 'zustand/shallow';
 import { persist, createJSONStorage } from 'zustand/middleware';
-import type { RagProject, IndexProgress, IndexSummary, SearchResult } from '@musaed/contracts';
+import type { RagProject, IndexProgress, IndexSummary } from '@musaed/contracts';
 import { createTauriStorage } from '@/lib/tauri-storage';
 import { useUIStore } from '@/store/ui-store';
 import { ragMigrations, validateRag } from '@/lib/migrations';
@@ -17,9 +17,6 @@ export interface RagState {
   projects: Record<string, RagProject>;
   projectIds: string[];
   activeProjectId: string | null;
-  searchResults: SearchResult[];
-  isSearching: boolean;
-  searchError: string | null;
 
   /**
    * Per-project summary of the most recent indexing run (diff counts and
@@ -37,9 +34,6 @@ export interface RagState {
   setActiveProjectId: (id: string | null) => void;
   setIndexProgress: (projectId: string, progress: IndexProgress | null) => void;
   setIndexSummary: (projectId: string, summary: IndexSummary) => void;
-  setSearchResults: (results: SearchResult[]) => void;
-  setIsSearching: (isSearching: boolean) => void;
-  setSearchError: (error: string | null) => void;
   /** Resync projectIds from project keys — guards against partialize desync. */
   normalize: () => void;
   reset: () => void;
@@ -49,9 +43,6 @@ const initialState = {
   projects: {} as Record<string, RagProject>,
   projectIds: [] as string[],
   activeProjectId: null as string | null,
-  searchResults: [] as SearchResult[],
-  isSearching: false,
-  searchError: null as string | null,
   indexSummaries: {} as Record<string, IndexSummary>,
 };
 
@@ -152,12 +143,6 @@ export const useRagStore = createWithEqualityFn<RagState>()(
           indexSummaries: { ...state.indexSummaries, [projectId]: summary },
         })),
 
-      setSearchResults: (results: SearchResult[]) => set({ searchResults: results }),
-
-      setIsSearching: (isSearching: boolean) => set({ isSearching }),
-
-      setSearchError: (error: string | null) => set({ searchError: error }),
-
       normalize: () =>
         set((state: RagState) => {
           const validIds = state.projectIds.filter((id) => id in state.projects);
@@ -187,7 +172,7 @@ export const useRagStore = createWithEqualityFn<RagState>()(
         }
       },
       skipHydration: true,
-      // Only persist these fields — search results and indexing progress are ephemeral
+      // Only persist these fields — indexing progress and per-run summaries are ephemeral
       partialize: (state: RagState) => ({
         projects: state.projects,
         projectIds: state.projectIds,
@@ -220,12 +205,6 @@ export const useActiveRagProject = () => {
   const projects = useRagStore((state) => state.projects);
   return activeProjectId ? projects[activeProjectId] : null;
 };
-export const useRagSearchResults = () => useRagStore((state) => state.searchResults);
-export const useSetRagSearchResults = () => useRagStore((state) => state.setSearchResults);
-export const useIsRagSearching = () => useRagStore((state) => state.isSearching);
-export const useSetIsRagSearching = () => useRagStore((state) => state.setIsSearching);
-export const useRagSearchError = () => useRagStore((state) => state.searchError);
-export const useSetRagSearchError = () => useRagStore((state) => state.setSearchError);
 export const useSetRagIndexProgress = () => useRagStore((state) => state.setIndexProgress);
 export const useRagIndexSummaries = () => useRagStore((state) => state.indexSummaries);
 export const useSetRagIndexSummary = () => useRagStore((state) => state.setIndexSummary);

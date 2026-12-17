@@ -158,7 +158,6 @@ pub fn run() -> Result<(), tauri::Error> {
             rag::commands::cmd_rag_index_project,
             rag::commands::cmd_rag_reindex_project,
             rag::commands::cmd_rag_retry_index_project,
-            rag::commands::cmd_rag_search,
             rag::commands::cmd_rag_get_file_chunks,
             rag::commands::cmd_rag_list_files,
             rag::commands::cmd_rag_set_embedding_model,

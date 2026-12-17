@@ -3,7 +3,7 @@ use crate::payloads::ApiResponse;
 use crate::rag::services::projects;
 use crate::rag::services::*;
 use crate::rag::store::RagStore;
-use crate::rag::types::{AssembledContext, ChunkRecord, FileRecord, RagProject, SearchResult};
+use crate::rag::types::{AssembledContext, ChunkRecord, FileRecord, RagProject};
 use std::sync::Arc;
 use tauri::State;
 use tauri::{AppHandle, Runtime};
@@ -144,41 +144,6 @@ pub async fn cmd_rag_retry_index_project<R: Runtime>(
         app_handle,
     };
     Ok(start_indexing(req).await)
-}
-
-// ====================== SEARCH COMMANDS ======================
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)] // IPC contract dictates the argument list
-pub async fn cmd_rag_search<R: Runtime>(
-    window: tauri::WebviewWindow<R>,
-    project_id: String,
-    query: String,
-    top_k: Option<usize>,
-    threshold: Option<f32>,
-    base_url: Option<String>,
-    state: State<'_, Arc<RwLock<RagStore>>>,
-    _app_handle: AppHandle,
-) -> Result<ApiResponse<Vec<SearchResult>>, String> {
-    if let Err(e) = crate::rate_limiter::check(window.label(), "cmd_rag_search") {
-        return Ok(ApiResponse {
-            success: false,
-            data: None,
-            error: Some(e),
-        });
-    }
-    let req = SearchRequest {
-        project_id,
-        query,
-        top_k,
-        threshold,
-        base_url,
-        state,
-    };
-    let start = std::time::Instant::now();
-    let res = search(req).await;
-    crate::metrics::record_search(start.elapsed().as_millis() as u64);
-    Ok(res)
 }
 
 #[tauri::command]

@@ -13,7 +13,6 @@ import {
   LogClearTokenSchema,
   VALIDATION_LIMITS,
   RagProjectSchema,
-  SearchResultSchema,
   ChunkRecordSchema,
   FileRecordSchema,
   RAG_VALIDATION_LIMITS,
@@ -362,22 +361,6 @@ const CommandInputSchemas: {
     projectId: z.string().min(1),
     baseUrl: z.string().optional(),
   }),
-  cmd_rag_search: z.object({
-    projectId: z.string().min(1),
-    query: z.string().min(1).max(RAG_VALIDATION_LIMITS.MAX_SEARCH_QUERY_LEN),
-    topK: z
-      .number()
-      .int()
-      .min(RAG_VALIDATION_LIMITS.MIN_TOP_K)
-      .max(RAG_VALIDATION_LIMITS.MAX_TOP_K)
-      .optional(),
-    threshold: z
-      .number()
-      .min(RAG_VALIDATION_LIMITS.MIN_THRESHOLD)
-      .max(RAG_VALIDATION_LIMITS.MAX_THRESHOLD)
-      .optional(),
-    baseUrl: z.string().optional(),
-  }),
   cmd_rag_get_file_chunks: z.object({
     projectId: z.string().min(1),
     filePath: z.string().min(1).max(MAX_FILE_PATH_LEN),
@@ -526,7 +509,6 @@ const CommandReturnSchemas: {
   cmd_rag_abort_index: z.boolean(),
   cmd_rag_reindex_project: z.boolean(),
   cmd_rag_retry_index_project: z.boolean(),
-  cmd_rag_search: z.array(SearchResultSchema),
   cmd_rag_get_file_chunks: z.array(ChunkRecordSchema),
   cmd_rag_list_files: z.array(FileRecordSchema),
   cmd_rag_set_embedding_model: z.boolean(),

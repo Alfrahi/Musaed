@@ -16,15 +16,14 @@ Manages the Ollama model library — browsing installed models, pulling new mode
 
 ### Hooks
 
-| Export                     | Source                              | Description                                             |
-| -------------------------- | ----------------------------------- | ------------------------------------------------------- |
-| `useModelPulling`          | `hooks/useModelPulling.ts`          | Pull model progress tracking and cancellation           |
-| `useModelActions`          | `hooks/useModelActions.ts`          | Install, delete, and select models                      |
-| `useModelCapabilities`     | `hooks/useModelCapabilities.ts`     | Query model capabilities (context length, vision, etc.) |
-| `useEmbeddingModels`       | `hooks/useEmbeddingModels.ts`       | Manage embedding models for RAG                         |
-| `useLibraryInitialization` | `hooks/useLibraryInitialization.ts` | Initialize library from Rust backend at boot            |
-| `useLibraryTauriEvents`    | `hooks/useLibraryTauriEvents.ts`    | Subscribe to Tauri events for library updates           |
-| `useModelContextWindow`    | `hooks/useModelContextWindow.ts`    | Get model context window information                    |
+| Export                     | Source                              | Description                                   |
+| -------------------------- | ----------------------------------- | --------------------------------------------- |
+| `useModelPulling`          | `hooks/useModelPulling.ts`          | Pull model progress tracking and cancellation |
+| `useModelActions`          | `hooks/useModelActions.ts`          | Install, delete, and select models            |
+| `useEmbeddingModels`       | `hooks/useEmbeddingModels.ts`       | Manage embedding models for RAG               |
+| `useLibraryInitialization` | `hooks/useLibraryInitialization.ts` | Initialize library from Rust backend at boot  |
+| `useLibraryTauriEvents`    | `hooks/useLibraryTauriEvents.ts`    | Subscribe to Tauri events for library updates |
+| `useModelContextWindow`    | `hooks/useModelContextWindow.ts`    | Get model context window information          |
 
 ### Types
 
@@ -42,7 +41,6 @@ Manages the Ollama model library — browsing installed models, pulling new mode
 
 | Component             | Description                                                                                                                                                                    |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `InstalledModelCard`  | Card variant for an already-installed model                                                                                                                                    |
 | `LibrarySearchHeader` | Search/filter header for the model library                                                                                                                                     |
 | `ModelParamsPanel`    | Per-model sampling parameter sliders (temperature, top-p, context length, etc.). Now mounted inline inside the `ModelSelector` dropdown rather than the global settings modal. |
 

@@ -29,14 +29,12 @@ vi.mock('@/lib/i18n', () => ({
 const zeroStats = { count: 0, meanMs: 0, p95Ms: 0, p99Ms: 0 };
 const emptySnapshot = {
   chatLatency: zeroStats,
-  searchLatency: zeroStats,
   ragIndexDuration: zeroStats,
 };
 // Fractional values on purpose: the panel must round mean/p95/p99 uniformly.
 const populatedSnapshot = {
   chatLatency: { count: 3, meanMs: 250.6, p95Ms: 480.2, p99Ms: 512.9 },
-  searchLatency: { count: 1, meanMs: 120.4, p95Ms: 120.4, p99Ms: 120.4 },
-  ragIndexDuration: zeroStats,
+  ragIndexDuration: { count: 1, meanMs: 120.4, p95Ms: 120.4, p99Ms: 120.4 },
 };
 
 describe('BackendMetricsPanel', () => {
@@ -65,7 +63,6 @@ describe('BackendMetricsPanel', () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect(screen.getByText('settings.backendMetrics.chatLatency')).toBeInTheDocument();
-    expect(screen.getByText('settings.backendMetrics.searchLatency')).toBeInTheDocument();
     expect(screen.getByText('settings.backendMetrics.ragIndex')).toBeInTheDocument();
     expect(screen.getByText('settings.backendMetrics.samples {"count":3}')).toBeInTheDocument();
 

@@ -41,7 +41,7 @@ describe('IPC Latency Budgets', () => {
   it('exports an IPC_LATENCY_BUDGETS map with all known commands', () => {
     expect(IPC_LATENCY_BUDGETS.cmd_ollama_check_health).toBeTypeOf('number');
     expect(IPC_LATENCY_BUDGETS.cmd_ollama_get_models).toBeTypeOf('number');
-    expect(IPC_LATENCY_BUDGETS.cmd_rag_search).toBeTypeOf('number');
+    expect(IPC_LATENCY_BUDGETS.cmd_rag_assemble_context).toBeTypeOf('number');
     expect(IPC_LATENCY_BUDGETS.cmd_conversations_list).toBeTypeOf('number');
     expect(IPC_LATENCY_BUDGETS.cmd_ollama_chat).toBeGreaterThan(0);
   });

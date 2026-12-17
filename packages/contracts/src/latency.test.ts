@@ -23,11 +23,11 @@ describe('Contracts: IPC Latency Budgets', () => {
   });
 
   it('heavy RAG ops have looser budgets than status checks', () => {
-    expect(IPC_LATENCY_BUDGETS.cmd_rag_search).toBeGreaterThan(
+    expect(IPC_LATENCY_BUDGETS.cmd_rag_index_project).toBeGreaterThan(
       IPC_LATENCY_BUDGETS.cmd_rag_list_projects
     );
     expect(IPC_LATENCY_BUDGETS.cmd_rag_assemble_context).toBeGreaterThanOrEqual(
-      IPC_LATENCY_BUDGETS.cmd_rag_search
+      IPC_LATENCY_BUDGETS.cmd_rag_index_project
     );
   });
 });

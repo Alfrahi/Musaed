@@ -54,8 +54,8 @@ test.describe('RTL Visual Regression', () => {
     // Wait for the dynamically-imported chat window to finish loading on the
     // homepage. Its `ssr: false` loading fallback renders an `animate-spin`
     // spinner that would otherwise still be animating when the screenshot is
-    // taken, producing an oscillating pixel diff. The library/settings routes
-    // render their own dialogs instead, so this wait is homepage-only.
+    // taken, producing an oscillating pixel diff. The homepage is the only
+    // route, so this wait is homepage-only.
     const path = new URL(page.url()).pathname;
     if (path === '/' || path === '') {
       await page.waitForSelector('[data-testid="chat-window"]', {
@@ -172,7 +172,7 @@ test.describe('RTL Visual Regression', () => {
     // The homepage renders the framer-motion EmptyState entrance animation,
     // which Playwright's animations:'disabled' does NOT stop (it's JS-driven,
     // not CSS). Emulate reduced motion so the animation is skipped and the
-    // screenshot is deterministic. Library/settings pages are unaffected.
+    // screenshot is deterministic.
     test.describe('homepage', () => {
       test.use({ reducedMotion: 'reduce' });
 
@@ -183,24 +183,6 @@ test.describe('RTL Visual Regression', () => {
 
         await takeSnapshot({ name: 'ltr-homepage', fullPage: true });
       });
-    });
-
-    test('should capture LTR library baseline', async () => {
-      await navigateTo('/library', 'ltr');
-
-      const dir = await page.evaluate(() => document.documentElement.dir);
-      expect(dir).toBe('ltr');
-
-      await takeSnapshot({ name: 'ltr-library', fullPage: true });
-    });
-
-    test('should capture LTR settings baseline', async () => {
-      await navigateTo('/settings', 'ltr');
-
-      const dir = await page.evaluate(() => document.documentElement.dir);
-      expect(dir).toBe('ltr');
-
-      await takeSnapshot({ name: 'ltr-settings', fullPage: true });
     });
   });
 
@@ -228,24 +210,6 @@ test.describe('RTL Visual Regression', () => {
 
         await takeSnapshot({ name: 'rtl-homepage', fullPage: true });
       });
-    });
-
-    test('should capture RTL library screenshot', async () => {
-      await navigateTo('/library', 'rtl');
-
-      const dir = await page.evaluate(() => document.documentElement.dir);
-      expect(dir).toBe('rtl');
-
-      await takeSnapshot({ name: 'rtl-library', fullPage: true });
-    });
-
-    test('should capture RTL settings screenshot', async () => {
-      await navigateTo('/settings', 'rtl');
-
-      const dir = await page.evaluate(() => document.documentElement.dir);
-      expect(dir).toBe('rtl');
-
-      await takeSnapshot({ name: 'rtl-settings', fullPage: true });
     });
 
     test('should verify mirror-rtl icons are transformed', async () => {

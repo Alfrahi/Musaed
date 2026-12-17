@@ -82,7 +82,6 @@ const BackendMetricsPanel = () => {
   const rows: MetricRow[] | null = snapshot
     ? [
         { labelKey: 'settings.backendMetrics.chatLatency', stats: snapshot.chatLatency },
-        { labelKey: 'settings.backendMetrics.searchLatency', stats: snapshot.searchLatency },
         { labelKey: 'settings.backendMetrics.ragIndex', stats: snapshot.ragIndexDuration },
       ]
     : null;

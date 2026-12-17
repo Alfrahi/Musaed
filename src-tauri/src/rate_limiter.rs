@@ -207,19 +207,11 @@ impl RateLimiter {
             },
         );
 
-        // ── Read / search / network-probe commands ──────────────────────
+        // ── Read / network-probe commands ────────────────────────────────
         // These were previously unlimited (fail-open). Each triggers either a
         // disk read, an Ollama round-trip, or a DB scan, so a compromised
         // renderer could invoke them without bound. Limits are generous
         // enough for normal interactive use but bound the amplification.
-
-        limiter.set_command_config(
-            "cmd_rag_search",
-            RateLimitConfig {
-                max_requests: 10,
-                window_ms: 1000, // 10 searches per second — each is an Ollama embed round-trip
-            },
-        );
 
         limiter.set_command_config(
             "cmd_rag_assemble_context",
@@ -628,7 +620,6 @@ mod tests {
         // rate-limit config (not fall through to the unlimited default).
         let limiter = RateLimiter::new();
         let expensive = [
-            "cmd_rag_search",
             "cmd_rag_assemble_context",
             "cmd_rag_get_file_chunks",
             "cmd_fs_read_file",
@@ -671,15 +662,6 @@ mod tests {
         assert!(!limiter.command_configs.contains_key(unknown));
         assert!(!UNLIMITED_COMMANDS.contains(&unknown));
         assert!(limiter.check_rate_limit("w", unknown).is_ok());
-    }
-
-    #[test]
-    fn test_rag_search_is_rate_limited() {
-        let limiter = RateLimiter::new();
-        for _ in 0..10 {
-            assert!(limiter.check_rate_limit("w", "cmd_rag_search").is_ok());
-        }
-        assert!(limiter.check_rate_limit("w", "cmd_rag_search").is_err());
     }
 
     #[test]

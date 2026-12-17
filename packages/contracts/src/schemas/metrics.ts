@@ -4,8 +4,8 @@ import { z } from 'zod';
  * Performance metrics contracts.
  *
  * `cmd_metrics_snapshot` returns a rolling-window snapshot of latencies
- * recorded in-process (chat time-to-first-token, RAG search, RAG indexing)
- * and drains the samples on each call.
+ * recorded in-process (chat time-to-first-token, RAG indexing) and drains
+ * the samples on each call.
  *
  * Mirrors `src-tauri/src/metrics/mod.rs` — the Rust structs use
  * `#[serde(rename_all = "camelCase")]`, so the wire shape matches exactly.
@@ -23,7 +23,6 @@ export const MetricStatsSchema = z.object({
 
 export const MetricsSnapshotSchema = z.object({
   chatLatency: MetricStatsSchema,
-  searchLatency: MetricStatsSchema,
   ragIndexDuration: MetricStatsSchema,
 });
 

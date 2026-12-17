@@ -64,7 +64,9 @@ pub fn validate_add_project(
     Ok(())
 }
 
-/// Validates the input for `cmd_rag_search`.
+/// Validates the shared search-input fields (project, query, topK,
+/// threshold) on behalf of `validate_assemble_context`, which reuses them
+/// for the retrieval step of context assembly.
 pub fn validate_search(
     project_id: &str,
     query: &str,

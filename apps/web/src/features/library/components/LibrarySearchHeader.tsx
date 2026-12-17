@@ -14,7 +14,6 @@ interface LibrarySearchHeaderProps {
   setActiveTab: (tab: 'featured' | 'installed') => void;
   searchQuery: string;
   setSearchQuery: (query: string) => void;
-  isRefreshing: boolean;
   onRefresh: () => void;
   onClose: () => void;
   installedCount: number;
@@ -28,7 +27,6 @@ const HeaderBar = ({
   titleId,
   subtitle,
   onRefresh,
-  isRefreshing,
   onClose,
   refreshTitle,
 }: {
@@ -36,11 +34,10 @@ const HeaderBar = ({
   titleId: string;
   subtitle: string;
   onRefresh: () => void;
-  isRefreshing: boolean;
   onClose: () => void;
   refreshTitle: string;
 }) => (
-  <div className="border-be flex items-center justify-between border-zinc-100 px-4 py-3 dark:border-zinc-800">
+  <div className="flex items-center justify-between border-be border-zinc-100 px-4 py-3 dark:border-zinc-800">
     <div className="flex items-center gap-3">
       <div className="shadow-pro flex h-9 w-9 items-center justify-center rounded-md bg-blue-600 text-white shadow-blue-500/20">
         <HardDrive size={18} />
@@ -59,10 +56,7 @@ const HeaderBar = ({
         variant="ghost"
         size="icon"
         onClick={onRefresh}
-        className={cn(
-          'rounded-md text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800',
-          isRefreshing && 'animate-spin text-blue-500'
-        )}
+        className="rounded-md text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
         title={refreshTitle}
       >
         <RefreshCw size={18} />
@@ -183,7 +177,6 @@ const LibrarySearchHeader = ({
   setActiveTab,
   searchQuery,
   setSearchQuery,
-  isRefreshing,
   onRefresh,
   onClose,
   installedCount,
@@ -199,11 +192,10 @@ const LibrarySearchHeader = ({
         titleId={titleId}
         subtitle={t('library.localIntelligence')}
         onRefresh={onRefresh}
-        isRefreshing={isRefreshing}
         onClose={onClose}
         refreshTitle={t('library.refreshModels')}
       />
-      <div className="border-be space-y-4 border-zinc-100 bg-zinc-50/50 py-4 ps-8 pe-8 dark:border-zinc-800 dark:bg-zinc-900/50">
+      <div className="space-y-4 border-be border-zinc-100 bg-zinc-50/50 py-4 ps-8 pe-8 dark:border-zinc-800 dark:bg-zinc-900/50">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <TabBar
             activeTab={activeTab}

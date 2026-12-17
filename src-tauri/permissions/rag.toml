@@ -1,6 +1,6 @@
 [[permission]]
 identifier = "allow-rag-commands"
-description = "Enables RAG project management, indexing, and search commands."
+description = "Enables RAG project management, indexing, and context assembly commands."
 commands.allow = [
     "cmd_rag_add_project",
     "cmd_rag_remove_project",
@@ -9,7 +9,6 @@ commands.allow = [
     "cmd_rag_index_project",
     "cmd_rag_abort_index",
     "cmd_rag_reindex_project",
-    "cmd_rag_search",
     "cmd_rag_assemble_context",
     "cmd_rag_get_file_chunks",
     "cmd_rag_list_files",

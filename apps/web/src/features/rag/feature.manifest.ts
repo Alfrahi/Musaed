@@ -9,13 +9,7 @@ const manifest: FeatureManifest = {
   name: 'rag',
   version: '1.0.0',
   publicApi: {
-    hooks: [
-      'useRagProjects',
-      'useRagIndexing',
-      'useRagSearch',
-      'useRagAssembleContext',
-      'useRagFileBrowser',
-    ],
+    hooks: ['useRagProjects', 'useRagIndexing', 'useRagAssembleContext', 'useRagFileBrowser'],
     components: [
       'ProjectList',
       'AddProjectDialog',
@@ -35,7 +29,6 @@ const manifest: FeatureManifest = {
     'cmd_rag_abort_index',
     'cmd_rag_reindex_project',
     'cmd_rag_retry_index_project',
-    'cmd_rag_search',
     'cmd_rag_assemble_context',
     'cmd_rag_get_file_chunks',
     'cmd_rag_list_files',
@@ -52,12 +45,7 @@ const manifest: FeatureManifest = {
    */
   latencyProfiles: {
     interactive: ['cmd_rag_list_projects', 'cmd_rag_list_files'],
-    heavy: [
-      'cmd_rag_index_project',
-      'cmd_rag_reindex_project',
-      'cmd_rag_search',
-      'cmd_rag_assemble_context',
-    ],
+    heavy: ['cmd_rag_index_project', 'cmd_rag_reindex_project', 'cmd_rag_assemble_context'],
   },
   stateSchemas: {
     ragStore: 3,
@@ -108,15 +96,10 @@ const manifest: FeatureManifest = {
       retry: 'exponential',
       messageKey: 'error.genericError',
     },
-    cmd_rag_search: {
-      fallback: 'Show empty search results with error banner',
-      retry: 'once',
-      messageKey: 'error.rag.title',
-    },
     cmd_rag_assemble_context: {
       fallback: 'Continue chat without RAG context — non-blocking',
       retry: 'none',
-      messageKey: 'chat.ragContextFailed',
+      messageKey: 'error.genericError',
     },
     cmd_rag_get_file_chunks: {
       fallback: 'Show empty chunk list in FileChunkViewer',

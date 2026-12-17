@@ -226,7 +226,6 @@ export const menuBarApi = {
 export const metricsApi = {
   snapshot: vi.fn().mockResolvedValue({
     chatLatency: { count: 0, meanMs: 0, p95Ms: 0, p99Ms: 0 },
-    searchLatency: { count: 0, meanMs: 0, p95Ms: 0, p99Ms: 0 },
     ragIndexDuration: { count: 0, meanMs: 0, p95Ms: 0, p99Ms: 0 },
   }),
 };

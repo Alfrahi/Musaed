@@ -14,7 +14,6 @@ use crate::payloads::ApiResponse;
 
 pub struct Metrics {
     pub chat_latency_ms: Mutex<Vec<u64>>,
-    pub search_latency_ms: Mutex<Vec<u64>>,
     pub rag_index_duration_ms: Mutex<Vec<u64>>,
     /// request_id → chat start time; consumed on first token or error.
     chat_starts: Mutex<HashMap<String, Instant>>,
@@ -25,7 +24,6 @@ static METRICS: OnceLock<Metrics> = OnceLock::new();
 pub fn metrics() -> &'static Metrics {
     METRICS.get_or_init(|| Metrics {
         chat_latency_ms: Mutex::new(Vec::new()),
-        search_latency_ms: Mutex::new(Vec::new()),
         rag_index_duration_ms: Mutex::new(Vec::new()),
         chat_starts: Mutex::new(HashMap::new()),
     })
@@ -35,10 +33,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Poisoning only happens after a panic while holding the guard; recover
     // the data instead of cascading panics across unrelated commands.
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-pub fn record_search(elapsed_ms: u64) {
-    lock(&metrics().search_latency_ms).push(elapsed_ms);
 }
 
 pub fn record_rag_index(elapsed_ms: u64) {
@@ -78,7 +72,6 @@ pub struct MetricStats {
 #[serde(rename_all = "camelCase")]
 pub struct MetricsSnapshot {
     pub chat_latency: MetricStats,
-    pub search_latency: MetricStats,
     pub rag_index_duration: MetricStats,
 }
 
@@ -121,7 +114,6 @@ pub fn cmd_metrics_snapshot() -> ApiResponse<MetricsSnapshot> {
         success: true,
         data: Some(MetricsSnapshot {
             chat_latency: stats(drain(&m.chat_latency_ms)),
-            search_latency: stats(drain(&m.search_latency_ms)),
             rag_index_duration: stats(drain(&m.rag_index_duration_ms)),
         }),
         error: None,

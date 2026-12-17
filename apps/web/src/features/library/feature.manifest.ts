@@ -13,7 +13,6 @@ const manifest: FeatureManifest = {
     hooks: [
       'useModelPulling',
       'useModelActions',
-      'useModelCapabilities',
       'useEmbeddingModels',
       'useLibraryInitialization',
       'useLibraryTauriEvents',
