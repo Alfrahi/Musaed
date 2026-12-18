@@ -791,9 +791,13 @@ export async function callInternal<K extends keyof CommandMap>(
         throw new IpcError(sanitized);
       }
       if (!options?.quiet) {
-        toast.error(
-          translate('error.backendError', getActiveLanguage(), { message: sanitized.message })
-        );
+        if (sanitized.code === BackendErrorCode.FileTooLarge) {
+          toast.error(translate('error.fileTooLarge', getActiveLanguage()));
+        } else {
+          toast.error(
+            translate('error.backendError', getActiveLanguage(), { message: sanitized.message })
+          );
+        }
       }
       return null;
     }

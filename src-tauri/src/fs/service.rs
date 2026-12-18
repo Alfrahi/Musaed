@@ -3,7 +3,7 @@ pub(crate) use crate::path_guard::lenient_canonicalize;
 use crate::payloads::{ApiResponse, BackendError};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Registry of filesystem locations the user has explicitly exposed to the
 /// app this session — via native file dialogs (`cmd_dialog_open_file`,
@@ -14,8 +14,8 @@ use std::sync::Mutex;
 /// ponytail ceiling: grants are in-memory only (re-pick required each
 /// launch) and a symlink swapped mid-operation could still redirect one
 /// access; both acceptable for a single-user offline desktop app.
-#[derive(Default)]
-pub struct FsAccessGrants(Mutex<HashSet<PathBuf>>);
+#[derive(Clone, Default)]
+pub struct FsAccessGrants(Arc<Mutex<HashSet<PathBuf>>>);
 
 impl FsAccessGrants {
     pub fn grant_paths<I: IntoIterator<Item = String>>(&self, paths: I) {
@@ -112,21 +112,62 @@ fn require_granted_file(
     std::fs::File::open(&resolved).map_err(|_| FsAccessError::Unresolvable(raw.to_string()))
 }
 
+enum ReadFileError {
+    Io(std::io::Error),
+    TooLarge,
+}
+
+fn read_bounded(file: std::fs::File) -> Result<Vec<u8>, ReadFileError> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    std::io::BufReader::new(file)
+        .take(crate::generated_validation::MAX_FILE_READ_LEN as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(ReadFileError::Io)?;
+    if bytes.len() > crate::generated_validation::MAX_FILE_READ_LEN {
+        return Err(ReadFileError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+fn read_failure<T>(path: &str, err: ReadFileError) -> ApiResponse<T> {
+    match err {
+        ReadFileError::Io(e) => io_failure("read file", path, e),
+        ReadFileError::TooLarge => ApiResponse {
+            success: false,
+            data: None,
+            error: Some(BackendError::new(
+                error_codes::FILE_TOO_LARGE,
+                format!(
+                    "File exceeds the {} byte read limit",
+                    crate::generated_validation::MAX_FILE_READ_LEN
+                ),
+            )),
+        },
+    }
+}
+
 pub(crate) fn read_text_file_impl(grants: &FsAccessGrants, path: &str) -> ApiResponse<String> {
     let file = match require_granted_file(grants, path) {
         Ok(f) => f,
         Err(e) => return failure(e),
     };
-
-    use std::io::Read;
-    let mut content = String::new();
-    match std::io::BufReader::new(file).read_to_string(&mut content) {
-        Ok(_) => ApiResponse {
+    let bytes = match read_bounded(file) {
+        Ok(bytes) => bytes,
+        Err(e) => return read_failure(path, e),
+    };
+    match String::from_utf8(bytes) {
+        Ok(content) => ApiResponse {
             success: true,
             data: Some(content),
             error: None,
         },
-        Err(e) => io_failure("read file", path, e),
+        Err(e) => io_failure(
+            "read file",
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+        ),
     }
 }
 
@@ -135,20 +176,17 @@ pub(crate) fn read_file_base64_impl(grants: &FsAccessGrants, path: &str) -> ApiR
         Ok(f) => f,
         Err(e) => return failure(e),
     };
+    let bytes = match read_bounded(file) {
+        Ok(bytes) => bytes,
+        Err(e) => return read_failure(path, e),
+    };
 
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    match std::io::BufReader::new(file).read_to_end(&mut bytes) {
-        Ok(_) => {
-            use base64::Engine;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            ApiResponse {
-                success: true,
-                data: Some(encoded),
-                error: None,
-            }
-        }
-        Err(e) => io_failure("read file", path, e),
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    ApiResponse {
+        success: true,
+        data: Some(encoded),
+        error: None,
     }
 }
 
@@ -312,6 +350,50 @@ mod tests {
         use base64::Engine;
         let expected = base64::engine::general_purpose::STANDARD.encode(&data);
         assert_eq!(resp.data.unwrap(), expected);
+    }
+
+    #[test]
+    fn test_reads_accept_files_at_size_limit() {
+        let tmp = NamedTempFile::new().unwrap();
+        let data = vec![b'x'; crate::generated_validation::MAX_FILE_READ_LEN];
+        std::fs::write(tmp.path(), &data).unwrap();
+        let path = tmp.path().to_string_lossy().to_string();
+        let grants = grant(&[tmp.path()]);
+
+        let text = read_text_file_impl(&grants, &path);
+        assert!(text.success);
+        assert_eq!(text.data.unwrap().len(), data.len());
+
+        let binary = read_file_base64_impl(&grants, &path);
+        assert!(binary.success);
+    }
+
+    #[test]
+    fn test_read_text_rejects_files_over_size_limit() {
+        let tmp = NamedTempFile::new().unwrap();
+        let data = vec![b'x'; crate::generated_validation::MAX_FILE_READ_LEN + 1];
+        std::fs::write(tmp.path(), data).unwrap();
+        let path = tmp.path().to_string_lossy().to_string();
+        let grants = grant(&[tmp.path()]);
+
+        let resp = read_text_file_impl(&grants, &path);
+        assert!(!resp.success);
+        assert!(resp.data.is_none());
+        assert_eq!(resp.error.unwrap().code, error_codes::FILE_TOO_LARGE);
+    }
+
+    #[test]
+    fn test_read_file_base64_rejects_files_over_size_limit() {
+        let tmp = NamedTempFile::new().unwrap();
+        let data = vec![0xff; crate::generated_validation::MAX_FILE_READ_LEN + 1];
+        std::fs::write(tmp.path(), data).unwrap();
+        let path = tmp.path().to_string_lossy().to_string();
+        let grants = grant(&[tmp.path()]);
+
+        let resp = read_file_base64_impl(&grants, &path);
+        assert!(!resp.success);
+        assert!(resp.data.is_none());
+        assert_eq!(resp.error.unwrap().code, error_codes::FILE_TOO_LARGE);
     }
 
     #[test]

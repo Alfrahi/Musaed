@@ -85,9 +85,14 @@ pub async fn rollback(
             }
         }
     };
-    let store = conversation_store.lock().await;
-    let mut conn = store.lock_conn();
-    match rollback_to_version(&mut conn, target, to_version) {
+    let res = tokio::task::spawn_blocking(move || {
+        let store = conversation_store.blocking_lock();
+        let mut conn = store.lock_conn();
+        rollback_to_version(&mut conn, target, to_version).map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
         Ok(result) => ApiResponse {
             success: result.success,
             data: Some(RunMigrationsResponse {
@@ -130,9 +135,14 @@ pub async fn status(
             }
         }
     };
-    let store = conversation_store.lock().await;
-    let conn_guard = store.lock_conn();
-    match version_tracker::get_current_version(&conn_guard, target) {
+    let res = tokio::task::spawn_blocking(move || {
+        let store = conversation_store.blocking_lock();
+        let conn_guard = store.lock_conn();
+        version_tracker::get_current_version(&conn_guard, target).map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
         Ok(current_version) => {
             let latest_version = get_latest_version(target);
             ApiResponse {

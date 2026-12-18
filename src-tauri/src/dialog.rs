@@ -1,8 +1,19 @@
 use crate::fs::FsAccessGrants;
-use crate::payloads::ApiResponse;
+use crate::payloads::{ApiResponse, BackendError};
 use serde::Deserialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use tokio::sync::oneshot;
+
+async fn wait_for_dialog<T: Send + 'static>(
+    register: impl FnOnce(oneshot::Sender<T>),
+) -> Result<T, String> {
+    let (sender, receiver) = oneshot::channel();
+    register(sender);
+    receiver
+        .await
+        .map_err(|e| format!("Native dialog did not return a response: {e}"))
+}
 
 /// Dialog kinds accepted by `cmd_dialog_ask`. Serde deserialization rejects
 /// unknown kinds at the IPC boundary — no silent coercion to a default kind
@@ -47,18 +58,29 @@ pub async fn cmd_dialog_ask(
 ) -> ApiResponse<bool> {
     let dialog_kind = kind.unwrap_or(DialogKind::Confirm);
 
-    let confirmed = app
-        .dialog()
-        .message(message)
-        .title(title)
-        .kind(dialog_kind.to_message_kind())
-        .buttons(MessageDialogButtons::OkCancel)
-        .blocking_show();
+    let confirmed = wait_for_dialog(|sender| {
+        app.dialog()
+            .message(message)
+            .title(title)
+            .kind(dialog_kind.to_message_kind())
+            .buttons(MessageDialogButtons::OkCancel)
+            .show(move |confirmed| {
+                let _ = sender.send(confirmed);
+            });
+    })
+    .await;
 
-    ApiResponse {
-        success: true,
-        data: Some(confirmed),
-        error: None,
+    match confirmed {
+        Ok(confirmed) => ApiResponse {
+            success: true,
+            data: Some(confirmed),
+            error: None,
+        },
+        Err(e) => ApiResponse {
+            success: false,
+            data: None,
+            error: Some(BackendError::new(crate::error_codes::DIALOG_ERROR, e)),
+        },
     }
 }
 
@@ -114,29 +136,49 @@ pub async fn cmd_dialog_open_file(
 
     let result: Option<Vec<String>> = if is_dir {
         if is_multi {
-            builder.blocking_pick_folders().map(|paths| {
+            wait_for_dialog(|sender| {
+                builder.pick_folders(move |paths| {
+                    let _ = sender.send(paths);
+                });
+            })
+            .await?
+            .map(|paths| {
                 paths
                     .iter()
                     .filter_map(|p| p.as_path().map(|pb| pb.to_string_lossy().to_string()))
                     .collect()
             })
         } else {
-            builder
-                .blocking_pick_folder()
-                .and_then(|p| p.as_path().map(|pb| vec![pb.to_string_lossy().to_string()]))
+            wait_for_dialog(|sender| {
+                builder.pick_folder(move |path| {
+                    let _ = sender.send(path);
+                });
+            })
+            .await?
+            .and_then(|p| p.as_path().map(|pb| vec![pb.to_string_lossy().to_string()]))
         }
     } else {
         if is_multi {
-            builder.blocking_pick_files().map(|paths| {
+            wait_for_dialog(|sender| {
+                builder.pick_files(move |paths| {
+                    let _ = sender.send(paths);
+                });
+            })
+            .await?
+            .map(|paths| {
                 paths
                     .iter()
                     .filter_map(|p| p.as_path().map(|pb| pb.to_string_lossy().to_string()))
                     .collect()
             })
         } else {
-            builder
-                .blocking_pick_file()
-                .and_then(|p| p.as_path().map(|pb| vec![pb.to_string_lossy().to_string()]))
+            wait_for_dialog(|sender| {
+                builder.pick_file(move |path| {
+                    let _ = sender.send(path);
+                });
+            })
+            .await?
+            .and_then(|p| p.as_path().map(|pb| vec![pb.to_string_lossy().to_string()]))
         }
     };
 
@@ -191,7 +233,14 @@ pub async fn cmd_dialog_save_file(
         builder = builder.set_file_name(path);
     }
 
-    match builder.blocking_save_file() {
+    let result = wait_for_dialog(|sender| {
+        builder.save_file(move |path| {
+            let _ = sender.send(path);
+        });
+    })
+    .await?;
+
+    match result {
         Some(path) => {
             let path_str = path.as_path().map(|pb| pb.to_string_lossy().to_string());
             if let Some(selected) = &path_str {

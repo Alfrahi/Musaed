@@ -23,10 +23,10 @@ import { translate } from '@/lib/i18n';
  * Registered backend error code → locale key mapping.
  *
  * This table is the per-code message contract, not a description of a
- * production dispatch table: the IPC transport currently renders every
- * backend error through the generic `error.backendError` wrapper carrying
- * the backend's own message, and no per-code key selection exists yet. The
- * table pins, per code, which existing key must be available in both locales
+ * production dispatch table: the IPC transport renders most backend errors
+ * through the generic `error.backendError` wrapper carrying the backend's own
+ * message, while dedicated cases can select their registered key directly.
+ * The table pins, per code, which existing key must be available in both locales
  * so that user-facing error display (now and when per-code rendering lands)
  * always has a translated message to resolve. Codes without a dedicated
  * user-facing key map to that generic wrapper or the generic failure key.

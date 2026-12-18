@@ -19,8 +19,17 @@ vi.unmock('@/lib/ipc');
 import { invoke } from '@tauri-apps/api/core';
 import toast from 'react-hot-toast';
 // Import the real IPC bridge implementation to test
-import { checkIsTauri, ollamaApi, chatApi, dialogApi, storeApi, conversationApi } from '@/lib/ipc';
+import {
+  checkIsTauri,
+  ollamaApi,
+  chatApi,
+  dialogApi,
+  storeApi,
+  conversationApi,
+  fsApi,
+} from '@/lib/ipc';
 import { BackendErrorCode, DEFAULT_SETTINGS, VALIDATION_LIMITS } from '@musaed/contracts';
+import { translate } from '@/lib/i18n';
 
 const validChatArgs = {
   baseUrl: 'http://localhost:11434',
@@ -98,6 +107,21 @@ describe('IPC Bridge', () => {
 
     const result = await ollamaApi.getModels('http://localhost:11434');
     expect(result).toBeNull();
+  });
+
+  it('shows a translated error when a file read exceeds the size limit', async () => {
+    vi.mocked(invoke).mockResolvedValue({
+      success: false,
+      error: {
+        code: BackendErrorCode.FileTooLarge,
+        message: 'File exceeds the 10485760 byte read limit',
+      },
+    });
+
+    const result = await fsApi.readTextFile('/granted/large.txt');
+
+    expect(result).toBeNull();
+    expect(toast.error).toHaveBeenCalledWith(translate('error.fileTooLarge', 'en'));
   });
 
   it('rejects malformed response envelopes with a typed IPC error', async () => {

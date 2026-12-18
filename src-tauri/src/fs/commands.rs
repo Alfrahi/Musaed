@@ -25,7 +25,10 @@ pub async fn cmd_fs_read_text_file(
             error: Some(e),
         });
     }
-    Ok(read_text_file_impl(grants.inner(), &path))
+    let grants = grants.inner().clone();
+    tokio::task::spawn_blocking(move || read_text_file_impl(&grants, &path))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Reads a binary file from a user-granted location and returns its contents
@@ -43,7 +46,10 @@ pub async fn cmd_fs_read_file(
             error: Some(e),
         });
     }
-    Ok(read_file_base64_impl(grants.inner(), &path))
+    let grants = grants.inner().clone();
+    tokio::task::spawn_blocking(move || read_file_base64_impl(&grants, &path))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Writes text content to a file inside a user-granted location.
@@ -61,5 +67,8 @@ pub async fn cmd_fs_write_text_file(
             error: Some(e),
         });
     }
-    Ok(write_text_file_impl(grants.inner(), &path, content))
+    let grants = grants.inner().clone();
+    tokio::task::spawn_blocking(move || write_text_file_impl(&grants, &path, content))
+        .await
+        .map_err(|e| e.to_string())
 }
