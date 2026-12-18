@@ -33,7 +33,7 @@ import { readSendState } from './send-state';
 import { toOllamaPayloadImages } from '../image-attachment';
 
 import { persistMessage as persistMessageWithRetry } from '@/lib/message-persistence';
-import type { FileAttachment } from '@/features/conversation/hooks/useAttachmentUtils';
+import type { FileAttachment } from '@/features/conversation/utils/attachment-utils';
 import type { ChatRagSource } from '@/features/conversation/hooks/useChatRag';
 
 /** Translation function shape from the i18n layer. */

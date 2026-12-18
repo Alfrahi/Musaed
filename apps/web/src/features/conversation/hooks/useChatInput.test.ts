@@ -7,9 +7,9 @@
 // reactive store subscriptions are genuinely verified.
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { KeyboardEvent } from 'react';
-import { renderHook, act } from './shared/setup';
-import { mockAllDependencies } from './shared/mocks';
-import { mockStores } from './shared/mocks';
+import { renderHook, act } from '@/tests/support/setup';
+import { mockAllDependencies } from '@/tests/support/mocks';
+import { mockStores } from '@/tests/support/mocks';
 
 // Stable send-pipeline double so tests can assert whether a send was
 // attempted through the hook's keyboard/button routes. Resolves true by

@@ -1,5 +1,5 @@
 import { useUIStore } from '@/store/ui-store';
-import type { FileAttachment } from '../hooks/useAttachmentUtils';
+import type { FileAttachment } from './attachment-utils';
 import type { Message } from '@musaed/contracts';
 
 /** Send-function shape the conversation hooks receive from useChatSend. */

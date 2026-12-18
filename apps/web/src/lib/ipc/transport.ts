@@ -68,7 +68,7 @@ export {
  * that command-enum consumers (e.g., feature manifests, diagnostics UI, CI
  * budget checks) can read the same map.
  *
- * @see STANDARDS.md §15 Performance Rules — IPC latency budgets per feature
+ * @see STANDARDS.md §17.1 Budgets — IPC latency budgets per feature
  */
 export { IPC_LATENCY_BUDGETS };
 export type { IpcCallStat, IpcStats };
@@ -167,7 +167,7 @@ if (typeof window !== 'undefined') {
  *   every invoked command is registered. Breaking-change detection itself is
  *   delegated to `pnpm validate:contracts --strict`, which cross-checks Rust
  *   #[tauri::command] signatures against the CommandMap declared in
- *   `packages/contracts/src/command-versions.ts` at CI time.
+ *   `packages/contracts/src/command-registry.ts` at CI time.
  */
 
 /**

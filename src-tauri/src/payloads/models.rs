@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -53,7 +52,7 @@ pub struct ModelValidation {
 /// `packages/contracts/src/schemas/ollama.ts` — keep both sides in
 /// lockstep; `pnpm validate:contracts --strict` cross-checks the
 /// `ModelValidation` return type end-to-end.
-#[derive(Debug, Serialize, Deserialize, Clone, Type, Default, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelDefaultParams {
     pub temperature: Option<f64>,

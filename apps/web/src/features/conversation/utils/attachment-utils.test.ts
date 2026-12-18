@@ -3,7 +3,7 @@ import {
   validateFileSize,
   handleTauriFileUploadInternal,
   handleTauriImageUploadInternal,
-} from './useAttachmentUtils';
+} from './attachment-utils';
 import { fileNameFromPath } from '@/lib/utils';
 import { describe, it, expect, vi } from 'vitest';
 import { dialogApi, fsApi } from '@/lib/ipc';

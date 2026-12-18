@@ -5,7 +5,7 @@ import { checkIsTauri, listenDragDrop } from '@/lib/ipc';
 
 /**
  * Distinguishes image files from other files by extension.
- * Mirrors the IMAGE_EXTENSIONS set in useAttachmentUtils.ts so the same
+ * Mirrors the IMAGE_EXTENSIONS set in utils/attachment-utils.ts so the same
  * classification logic applies to both the file-picker button and drag-drop.
  */
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg']);

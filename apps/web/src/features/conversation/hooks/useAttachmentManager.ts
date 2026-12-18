@@ -9,7 +9,7 @@ import {
   handleTauriFileUploadInternal,
   processImagePaths,
   processFilePaths,
-} from './useAttachmentUtils';
+} from '../utils/attachment-utils';
 
 /**
  * Manages image and file attachments for the chat input.

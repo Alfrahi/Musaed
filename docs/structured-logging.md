@@ -1,6 +1,6 @@
 # Structured Logging System
 
-Append-only structured logging with a bounded read-back path for the diagnostics UI. Implements the observability model from STANDARDS.md §14.
+Append-only structured logging with a bounded read-back path for the diagnostics UI. Implements the observability model from STANDARDS.md §13.
 
 ## Architecture
 

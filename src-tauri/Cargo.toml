@@ -74,9 +74,6 @@ base64 = "0.23"
 # RAG — UUID for project/chunk IDs
 uuid = { version = "1", features = ["v4", "serde"] }
 
-# TypeScript type generation
-specta = { version = "2.0.0-rc.25", features = ["serde_json", "derive"] }
-
 [profile.release]
 opt-level = 3
 lto = true

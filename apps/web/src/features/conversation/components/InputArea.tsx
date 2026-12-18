@@ -10,7 +10,7 @@ import { ModelSelector } from '@/features/library';
 import { RagContextBadge } from '@/features/rag';
 import { Button } from '@/components/ui/button';
 import TokenContextBar from './TokenContextBar';
-import type { FileAttachment } from '@/features/conversation/hooks/useAttachmentUtils';
+import type { FileAttachment } from '@/features/conversation/utils/attachment-utils';
 
 /** Attach action buttons (image + file upload). */
 const AttachButtons = ({

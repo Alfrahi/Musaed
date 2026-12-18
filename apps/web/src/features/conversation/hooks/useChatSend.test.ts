@@ -5,8 +5,8 @@
 //  - returns sendMessage / editAndResend functions with the right signatures
 //  - delegates to ChatSendService with the right params
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { renderHook, act } from './shared/setup';
-import { mockAllDependencies } from './shared/mocks';
+import { renderHook, act } from '@/tests/support/setup';
+import { mockAllDependencies } from '@/tests/support/mocks';
 
 // Mock the sibling hooks so the facade's compose boundary is tested in
 // isolation.

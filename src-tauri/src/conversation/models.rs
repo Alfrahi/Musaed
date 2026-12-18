@@ -1,11 +1,10 @@
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 /// Structured error payload attached to a `Message` when streaming or
 /// persistence fails. Mirrors `packages/contracts/src/schemas/conversation.ts`
 /// (`message.error`) so the frontend can render the banner without falling
 /// back to the legacy `[Error:` substring heuristic.
-#[derive(Debug, Serialize, Deserialize, Clone, Type)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageError {
     pub code: String,
@@ -13,7 +12,7 @@ pub struct MessageError {
 }
 
 /// Conversation data structures that match the TypeScript contracts
-#[derive(Debug, Serialize, Deserialize, Clone, Type)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Conversation {
     pub id: String,
@@ -25,7 +24,7 @@ pub struct Conversation {
     pub messages: Vec<Message>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Type)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSettings {
     pub temperature: f64,
@@ -58,7 +57,7 @@ include!(concat!(
     "/src/generated_defaults.rs"
 ));
 
-#[derive(Debug, Serialize, Deserialize, Clone, Type)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub id: String,
@@ -96,7 +95,7 @@ pub struct Message {
     pub error: Option<MessageError>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Type)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct RagSource {
     pub file_path: String,
@@ -108,7 +107,7 @@ pub struct RagSource {
 
 /// A message matched by a full-text search, bundled with its parent
 /// conversation metadata so the frontend can group results by conversation.
-#[derive(Debug, Serialize, Deserialize, Clone, Type)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageSearchResult {
     pub message: Message,

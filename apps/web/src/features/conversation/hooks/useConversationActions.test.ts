@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
-import { mockAllDependencies, mockUtils } from './shared/mocks';
+import { mockAllDependencies, mockUtils } from '@/tests/support/mocks';
 import { useConversationActions } from './useConversationActions';
 
 beforeEach(() => {

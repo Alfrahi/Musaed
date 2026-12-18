@@ -8,12 +8,12 @@ import { callInternal } from './transport';
  * and `apps/web/package.json` are aligned to match it so the installer,
  * About modal, and sidebar all show the same string.
  *
- * Declared as a SHARED_COMMAND in `packages/contracts/src/command-versions.ts`
+ * Declared as a SHARED_COMMAND in `packages/contracts/src/command-registry.ts`
  * so any feature can consume it without declaring an IPC endpoint in its
  * feature manifest.
  *
- * @see STANDARDS.md §5  IPC System
- * @see STANDARDS.md §10 IPC + Rust contract alignment
+ * @see STANDARDS.md §7.2 Contract source of truth
+ * @see STANDARDS.md §7.4 Contract changes
  */
 export const appApi = {
   /**

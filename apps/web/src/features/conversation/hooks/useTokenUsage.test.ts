@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook } from '@testing-library/react';
 import { DEFAULT_MODEL_PARAMS } from '@musaed/contracts';
-import { mockAllDependencies, mockIpc, mockStores } from './shared/mocks';
+import { mockAllDependencies, mockIpc, mockStores } from '@/tests/support/mocks';
 import type { Message } from '@musaed/contracts';
 
 // Mock `useModelContextWindow` so we can control the context window
@@ -10,7 +10,7 @@ vi.mock('@/features/library', () => ({
   useModelContextWindow: vi.fn(),
 }));
 
-// `useResolvedModelParams` is mocked in shared/mocks.ts (same module registry);
+// `useResolvedModelParams` is mocked in tests/support/mocks.ts (same module registry);
 // tests control it via vi.mocked(...).mockReturnValue below.
 import { useResolvedModelParams } from '@/store/model-params-store';
 

@@ -41,7 +41,7 @@ const manifest: FeatureManifest = {
     'cmd_conversations_list',
     'cmd_message_append',
     'cmd_message_delete',
-    // Attachment handling — `hooks/useAttachmentUtils.ts` opens native file
+    // Attachment handling — `utils/attachment-utils.ts` opens native file
     // dialogs and reads file contents (images as base64, text as UTF-8) via
     // the IPC-layer `dialogApi`/`fsApi` namespaces. Feature-scoped, not shared.
     'cmd_dialog_open_file',

@@ -8,7 +8,7 @@ import { type BackendError } from './errors';
 // Core re-exports for the contracts package
 export * from './errors';
 export * from './constants';
-export * from './command-versions';
+export * from './command-registry';
 export * from './latency';
 export * from './migrations';
 export type * from './manifest';
@@ -40,9 +40,10 @@ export interface ApiResponse<T> {
 // IPC versioning
 // Breaking-change detection is delegated to `pnpm validate:contracts --strict`,
 // which cross-checks Rust #[tauri::command] signatures against the TypeScript
-// CommandMap at CI time. See STANDARDS.md §5 and scripts/validate-contracts.mjs.
+// CommandMap at CI time. See STANDARDS.md §7.4 and scripts/validate-contracts.mjs.
 
-// Rust → TypeScript type generation: the `specta::Type` derives on the payload
-// models (src-tauri/src/payloads/models.rs, rag/types.rs, conversation/models.rs)
-// exist for a future exporter (e.g. specta-typescript). No generated file is
-// produced yet; the previous placeholder was removed as dead output.
+// Rust → TypeScript type sync: there is deliberately no generated-type
+// exporter. Field-level drift is caught by the checked-in serde round-trip
+// fixtures instead (src-tauri/tests/serde_fixtures.rs +
+// serde-fixtures.test.ts in this package), which pin the exact wire JSON of
+// the core structs against the zod schemas on both sides.

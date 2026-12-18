@@ -11,12 +11,13 @@
  * `pnpm validate:contracts --strict` (scripts/validate-contracts.mjs), which
  * cross-checks argument count, names, types, and return types. There is no
  * runtime `_v1`/`_v2` command-name versioning scheme; the versioning
- * scaffolding that prior revisions of STANDARDS.md §5 described was removed
+ * scaffolding that prior revisions of STANDARDS.md described was removed
  * because it was never enforced and gave a false impression of a versioned
- * contract.
+ * contract. The `COMMAND_VERSIONS` export name is retained for continuity;
+ * it is a flat membership set of command names, not version metadata.
  *
- * @see STANDARDS.md §5 IPC System
- * @see STANDARDS.md §10 IPC + Rust contract alignment
+ * @see STANDARDS.md §7.2 Contract source of truth
+ * @see STANDARDS.md §7.4 Contract changes
  */
 
 import type { OllamaModel, OllamaHealth, ModelValidation } from './types/ollama';
@@ -164,7 +165,7 @@ export type CommandName = keyof typeof COMMAND_VERSIONS;
  * `scripts/validate-contracts.mjs` verifies against the Rust
  * `#[tauri::command]` signatures at CI time. Args are declared inline (not
  * via shared interfaces) so the validator can cross-check field names
- * against the Rust signatures (STANDARDS §10).
+ * against the Rust signatures (STANDARDS §7.4).
  */
 export interface CommandMap {
   cmd_ollama_get_models: { args: { baseUrl: string }; return: OllamaModel[] };

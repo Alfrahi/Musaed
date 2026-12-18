@@ -4,7 +4,7 @@
  * Contract Validation: Rust commands ↔ TypeScript CommandMap
  *
  * Parses every `#[tauri::command]` function from the Rust backend and every
- * entry in `CommandMap` from `packages/contracts/src/command-versions.ts`, then cross-references
+ * entry in `CommandMap` from `packages/contracts/src/command-registry.ts`, then cross-references
  * them to detect:
  *
  *  1. Rust commands with no TypeScript counterpart (unreachable from frontend)
@@ -22,14 +22,17 @@
  *   pnpm validate:contracts --fix      # not implemented (manual fix required)
  *
  * This is the automated contract validation tool required by the Musaed
- * engineering standards (STANDARDS.md §10).
+ * engineering standards (STANDARDS.md §7.4, §7.5).
  *
  * NOTE: The `--strict` tier is opt-in because full schema-level validation
- * would require adopting `specta::serde_types!` on the Rust side. Until then,
- * this validator performs conservative structural matching (primitives,
- * containers, optionals) and treats unresolved struct/enum types as compatible
- * when both sides reference the same identifier (e.g. `RagProject` on both
- * sides). Field-level drift inside those structs is not detected here.
+ * would require a type-level exporter (e.g. `specta::serde_types!`) on the
+ * Rust side. Until then, this validator performs conservative structural
+ * matching (primitives, containers, optionals) and treats unresolved
+ * struct/enum types as compatible when both sides reference the same
+ * identifier (e.g. `RagProject` on both sides). Field-level drift inside
+ * those structs is covered separately by the checked-in serde round-trip
+ * fixtures (`src-tauri/tests/serde_fixtures.rs` +
+ * `packages/contracts/src/serde-fixtures.test.ts`).
  */
 
 import { readFileSync, readdirSync } from 'node:fs';
@@ -40,7 +43,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 
 const RUST_SRC_DIR = resolve(ROOT, 'src-tauri/src');
-const COMMAND_VERSIONS_TS = resolve(ROOT, 'packages/contracts/src/command-versions.ts');
+const COMMAND_REGISTRY_TS = resolve(ROOT, 'packages/contracts/src/command-registry.ts');
 
 // ---------------------------------------------------------------------------
 // 1. Parse Rust commands
@@ -346,19 +349,19 @@ function canonicalStateType(raw) {
 // ---------------------------------------------------------------------------
 
 /**
- * Parse the `CommandMap` interface from command-versions.ts.
+ * Parse the `CommandMap` interface from command-registry.ts.
  *
  * Returns a Map of command_name → { argCount, argNames }
  */
 function parseTsCommandMap() {
-  const content = readFileSync(COMMAND_VERSIONS_TS, 'utf-8');
+  const content = readFileSync(COMMAND_REGISTRY_TS, 'utf-8');
 
   // Extract the CommandMap interface block — find the opening brace
   // after "export interface CommandMap" and extract everything up to
   // the matching closing brace.
   const ifaceStart = content.indexOf('export interface CommandMap {');
   if (ifaceStart === -1) {
-    console.error('❌ Could not find CommandMap interface in command-versions.ts');
+    console.error('❌ Could not find CommandMap interface in command-registry.ts');
     process.exit(1);
   }
 

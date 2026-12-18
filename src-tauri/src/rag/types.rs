@@ -1,11 +1,10 @@
 //! RAG-specific payload types shared between Tauri commands and the frontend.
 
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 // ====================== PROJECT ======================
 
-#[derive(Debug, Serialize, Deserialize, Clone, Type)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct RagProject {
     pub id: String,
@@ -22,7 +21,7 @@ pub struct RagProject {
     pub status: ProjectStatus,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Type)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum ProjectStatus {
     Idle,
@@ -46,7 +45,7 @@ impl ProjectStatus {
 
 // ====================== INDEXING ======================
 
-#[derive(Debug, Serialize, Deserialize, Clone, Type)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexProgress {
     pub project_id: String,
@@ -56,7 +55,7 @@ pub struct IndexProgress {
     pub message: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Type)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum IndexPhase {
     DiscoveringFiles,
@@ -112,7 +111,7 @@ pub struct IndexError {
 
 // ====================== SEARCH ======================
 
-#[derive(Debug, Serialize, Deserialize, Clone, Type)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchResult {
     pub chunk_id: i64,
@@ -214,7 +213,7 @@ pub struct RawChunk {
     pub metadata: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Type)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum ChunkType {
     Code,

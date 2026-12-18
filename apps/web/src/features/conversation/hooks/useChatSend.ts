@@ -8,7 +8,7 @@ import { useStreamingStore, selectIsLiveStreaming } from '@/store/streaming-stor
 import { coordinateStartStream } from '@/store/coordination';
 import { useModelContextWindow } from '@/features/library';
 import { useTranslation } from '@/lib/i18n';
-import { type FileAttachment } from './useAttachmentUtils';
+import { type FileAttachment } from '../utils/attachment-utils';
 import { useChatRag, type ChatRagSource } from './useChatRag';
 import { ChatSendService } from '../services/ChatSendService';
 

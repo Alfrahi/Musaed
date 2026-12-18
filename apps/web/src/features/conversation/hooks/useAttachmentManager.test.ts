@@ -45,7 +45,7 @@ const { mockProcessImagePaths, mockProcessFilePaths } = vi.hoisted(() => ({
   mockProcessFilePaths: vi.fn(),
 }));
 
-vi.mock('./useAttachmentUtils', () => ({
+vi.mock('../utils/attachment-utils', () => ({
   handleTauriImageUploadInternal: vi.fn(),
   handleTauriFileUploadInternal: vi.fn(),
   processImagePaths: mockProcessImagePaths,

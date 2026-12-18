@@ -91,7 +91,7 @@ A privacy-first, fully offline native desktop AI assistant built on **Tauri 2**,
 | **Vector Store & Database**        | SQLite (Bundled `rusqlite` 0.40), `sqlite-vec` 0.1                             |
 | **Code Chunking & File Traversal** | Tree-sitter 0.26 (9 language grammars), `ignore` 0.4 (Ripgrep engine)          |
 | **Search & Deduplication**         | Custom BM25 ranking + SQLite FTS5 (trigram), `xxhash-rust` 0.8 (XXH3 hashing)  |
-| **Contracts & Validation**         | Shared `@musaed/contracts`, Zod 4.6.5, Specta 2.0                              |
+| **Contracts & Validation**         | Shared `@musaed/contracts`, Zod 4.6.5                                          |
 | **Testing & CI Quality**           | Vitest 5.0.0, Playwright 1.63.0, Cargo Test, Clippy, dependency-cruiser 18.3.0 |
 
 ---
@@ -167,7 +167,7 @@ All scripts are executed via `pnpm` and `cargo`:
 | `pnpm build`                                                                                    | Compiles the Tauri production binary                                                    |
 | `pnpm prod:build`                                                                               | Full production build: executes validation, i18n check, static export, and Tauri build  |
 | `pnpm test`                                                                                     | Runs frontend unit tests via Vitest                                                     |
-| `pnpm --filter web test:integration`                                                            | Runs the frontend integration suite via Vitest (no test files yet)                      |
+| `pnpm --filter web test:integration`                                                            | Runs the frontend integration suite via Vitest                                          |
 | `pnpm lint`                                                                                     | Runs ESLint across `apps/web/src`                                                       |
 | `pnpm type-check`                                                                               | Runs TypeScript compiler checks across all workspace projects                           |
 | `pnpm arch-check`                                                                               | Validates architectural boundaries and feature imports with dependency-cruiser          |
@@ -259,8 +259,8 @@ pnpm gate
 
 Powered by **Vitest** and **React Testing Library**:
 
-- Unit tests co-located with feature components and hooks.
-- A dedicated integration suite (`vitest.integration.config.ts`) is being introduced; it currently matches no test files, so `pnpm --filter web test:integration` passes without executing any tests until the suite is populated.
+- Unit tests co-located with feature components and hooks, with coverage thresholds enforced in CI.
+- A dedicated integration suite (`vitest.integration.config.ts`) runs the `*.integration.test.ts` files, which drive the real Zustand stores and stream-lifecycle coordination with only the IPC transport mocked. The suite never passes vacuously: it is configured to fail when no integration files match.
 
 ### 2. Visual Regression Testing (RTL / LTR)
 
@@ -281,7 +281,7 @@ Powered by **Cargo Test**:
 Every commit and pull request is verified by a 5-stage GitHub Actions pipeline (`.github/workflows/ci.yml`):
 
 1. **Validate**: ESLint, TypeScript `type-check`, boundary analysis (`arch-check`), i18n parity, contract alignment (`validate:contracts --strict`), IPC ACL mapping, and no-TODO checks.
-2. **Test**: Frontend unit tests, plus `pnpm audit` (fails on moderate+ advisories). The integration step runs the dedicated integration config, which does not yet contain any test files (the suite is being introduced).
+2. **Test**: Frontend unit tests, plus `pnpm audit` (fails on moderate+ advisories). The integration step runs the dedicated integration suite (`*.integration.test.ts`).
 3. **Rust**: `cargo fmt`, `cargo clippy` (-D warnings), `cargo test`, and `cargo audit` (RustSec advisory database).
 4. **Visual Tests**: Playwright visual regression tests covering Arabic RTL and English LTR views.
 5. **Build**: Static export validation and full native Tauri build compilation.

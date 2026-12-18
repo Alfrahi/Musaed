@@ -2,8 +2,8 @@
 // host (HomeClient) unmounts, so backend tasks don't stream into a dead
 // listener set until completion/timeout.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { renderHook } from './shared/setup';
-import { mockAllDependencies, mockStores, mockUtils } from './shared/mocks';
+import { renderHook } from '@/tests/support/setup';
+import { mockAllDependencies, mockStores, mockUtils } from '@/tests/support/mocks';
 
 import { useAbortStreamsOnUnmount } from './useAbortStreamsOnUnmount';
 

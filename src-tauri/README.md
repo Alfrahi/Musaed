@@ -8,7 +8,7 @@ The Rust backend for Musaed — a Tauri 2 application serving as the system trut
 src-tauri/
 ├── Cargo.toml            # Crate: musaed (lib name: musaed_lib)
 ├── tauri.conf.json       # Tauri config (productName: Musaed, identifier: com.musaed.desktop)
-├── build.rs              # Tauri build script (specta type generation)
+├── build.rs              # Tauri build script
 └── src/
     ├── main.rs           # Entry point (calls musaed_lib::run())
     ├── lib.rs            # App setup — plugins, state, command registration, tray, menu bar
@@ -19,6 +19,7 @@ src-tauri/
     ├── rate_limiter.rs   # Rate limiting for IPC commands
     ├── validation.rs     # Stateless input-validation helpers
     ├── generated_validation.rs # Generated validation constants (codegen)
+    ├── generated_defaults.rs   # Generated Rust defaults from shared TS constants (codegen)
     ├── error_codes.rs    # Error code definitions
     ├── ollama_url.rs     # Ollama URL parsing/normalization
     ├── path_guard.rs     # Path traversal guard
@@ -32,12 +33,15 @@ src-tauri/
     │   ├── mod.rs
     │   ├── commands.rs
     │   └── service.rs
-    ├── shared/           # Shared utilities (cache eviction, shutdown coordination)
+    ├── shared/           # Shared utilities (request cache, retry, shutdown coordination)
     │   ├── mod.rs
     │   ├── retry.rs
     │   ├── shared_consts.rs
     │   ├── url.rs
     │   └── state/
+    │       ├── abort_registry.rs   # Stream abort registry
+    │       ├── http.rs             # Shared HTTP client state
+    │       └── request_cache.rs    # Bounded request cache
     ├── payloads/         # Shared request/response payload types
     │   ├── mod.rs
     │   ├── chat.rs
@@ -74,7 +78,8 @@ src-tauri/
     │   ├── error.rs
     │   ├── types.rs
     │   ├── services/     # RAG services (project management)
-    │   └── store/        # RAG SQLite store (connection, projects, files, chunks, embeddings, stats)
+    │   └── store/        # RAG SQLite store (connection, projects, files, chunks,
+    │                      # search internals, row mapping, BM25 statistics, stats)
     ├── conversation/     # Conversation domain
     │   ├── mod.rs
     │   ├── commands.rs   # CRUD + search commands
@@ -130,7 +135,7 @@ All commands are registered in `lib.rs` via `tauri::generate_handler![]`. Every 
 - Returns `ApiResponse<T>` or `Result<ApiResponse<T>, BackendError>`
 - Validates all inputs
 
-Command names follow the `cmd_<domain>_<action>` convention and are mirrored in the TypeScript `COMMAND_VERSIONS` registry (`packages/contracts/src/command-versions.ts`).
+Command names follow the `cmd_<domain>_<action>` convention and are mirrored in the TypeScript `COMMAND_VERSIONS` registry (`packages/contracts/src/command-registry.ts`).
 
 ## Migration system
 
@@ -193,13 +198,27 @@ Integration tests live in `src-tauri/tests/`:
 - `integration_migrations_ipc.rs` — migration IPC command integration tests
 - `integration_rag_indexing.rs` — RAG indexing integration tests
 - `legacy_tracker_table.rs` — legacy version-table migration tests
+- `serde_fixtures.rs` — serializes representative Rust models and compares the JSON against checked-in fixtures that the contracts package parses with the matching zod schemas
 
 Unit tests are `#[cfg(test)]` modules within each source file.
+
+## Logging crates
+
+The backend currently uses two logging facades side by side: `log` in the
+file-logger infrastructure (`logging/logger.rs`, `lib.rs`, `dialog.rs`) and
+`tracing` (+ `tracing-subscriber`) in the domain services for structured
+spans/fields. Both compile to the same append-only log file. Consolidating on
+a single facade (`tracing` with a `log` compatibility bridge, or `log` alone
+with field formatting at call sites) would remove the dual dependency, but it
+is a mechanical, wide-touching change with no behavioral payoff today — both
+crates work, are actively maintained, and the sanitizer + rotation pipeline is
+facade-agnostic. Revisit only when a concrete need (e.g. span-based
+correlation) justifies the churn.
 
 ## Related documentation
 
 - [Root README](../README.md)
-- [STANDARDS.md §6 — Rust Architecture Rules](../STANDARDS.md)
+- [STANDARDS.md §8 — Rust Backend Architecture](../STANDARDS.md)
 - [Migration Framework](../docs/migration-framework.md)
 - [Tauri IPC Enforcement](../docs/tauri-ipc-enforcement.md)
 - [Structured Logging](../docs/structured-logging.md)
