@@ -10,7 +10,7 @@ import { callInternal } from './transport';
 export const storeApi = {
   /**
    * Loads a store file.
-   * @param file - Store filename (e.g. "logs.json")
+   * @param file - Store filename (e.g. "settings-state.json")
    * @returns true if the store was loaded successfully
    */
   load: (file: string) => callInternal('cmd_store_load', { file }),

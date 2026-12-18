@@ -1,8 +1,7 @@
 //! Structured tracing domain module for Musaed.
 //!
-//! This module provides production-grade structured logging with trace context
-//! propagation across IPC boundaries. It implements the observability model
-//! defined in STANDARDS.md §14.
+//! This module provides production-grade structured logging for the
+//! observability model defined in STANDARDS.md §14.
 //!
 //! ## Architecture
 //!
@@ -12,15 +11,15 @@
 //!
 //! ## Features
 //!
-//! - Trace ID propagation across IPC boundaries
-//! - Span hierarchy with parent-child relationships
+//! - Append-only structured trace entries (fire-and-forget, no span state)
 //! - Structured JSON logging with required fields:
-//!   - traceId, spanId, parentSpanId
+//!   - traceId, spanId
 //!   - feature, action, level, status
 //!   - latencyMs, timestamp, source
 //!   - context (optional key-value metadata)
-//! - Async-safe file writing with buffering
+//! - Async-safe file writing with buffering and size-based rotation
 //! - Sanitization of sensitive data in log output
+//! - Bounded read-back of the log tail for the diagnostics UI
 
 pub mod commands;
 
@@ -32,14 +31,12 @@ pub mod service;
 
 pub mod tokens;
 
-pub use logger::{get_log_path, init_file_logger, ChannelLogger, TracingLayer};
+pub use logger::{get_log_path, init_file_logger, read_log_tail, ChannelLogger, TracingLayer};
 
 pub use service::emit_trace;
 
-use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 // ============================================================================
 // Type Definitions
@@ -104,18 +101,6 @@ impl std::fmt::Display for TraceSource {
             TraceSource::Ipc => write!(f, "ipc"),
         }
     }
-}
-
-/// Context for propagating trace metadata across IPC boundaries.
-/// Serialized as camelCase to match the frontend `TraceContextSchema` contract.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TraceContext {
-    pub trace_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_span_id: Option<String>,
-    pub feature: String,
-    pub action: String,
 }
 
 /// A completed structured trace entry for observability.
@@ -183,12 +168,3 @@ pub struct TraceEntryInput {
     #[serde(default)]
     pub context: Option<HashMap<String, serde_json::Value>>,
 }
-
-// ============================================================================
-// Active Trace Registry
-// ============================================================================
-
-/// Registry for active spans, allowing lookup by trace_id for context propagation.
-/// Maps trace_id → (span_id, feature, action)
-static ACTIVE_SPANS: LazyLock<DashMap<String, (String, String, String)>> =
-    LazyLock::new(DashMap::new);

@@ -108,15 +108,13 @@ export const titleApi = {
 // ── logApi (lib/ipc/log.ts) ─────────────────────────────────────────────
 export const logApi = {
   append: vi.fn().mockResolvedValue(undefined),
+  read: vi.fn().mockResolvedValue([]),
   clear: vi.fn().mockResolvedValue(undefined),
 };
 
 // ── traceApi (lib/ipc/trace.ts) ─────────────────────────────────────────
 export const traceApi = {
   append: vi.fn().mockResolvedValue(undefined),
-  start: vi.fn().mockResolvedValue(null),
-  complete: vi.fn().mockResolvedValue(undefined),
-  getContext: vi.fn().mockResolvedValue(null),
 };
 
 // ── dialogApi (lib/ipc/dialog.ts) ───────────────────────────────────────

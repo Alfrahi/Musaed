@@ -32,6 +32,9 @@ const LOG_ROTATION_KEEP: usize = 3;
 pub enum LogMsg {
     Line(String),
     Flush,
+    /// Flush request that acknowledges on the carried sender once the
+    /// writer thread has drained every message queued ahead of it.
+    FlushAck(tokio::sync::oneshot::Sender<()>),
 }
 
 /// Visitor to collect fields from a tracing event.
@@ -108,11 +111,26 @@ impl ChannelLogger {
             let _ = logger.tx.send(LogMsg::Line(line));
         }
     }
+}
 
-    /// Request a flush of pending log writes.
-    pub fn flush(&self) {
-        let _ = self.tx.send(LogMsg::Flush);
-    }
+/// Whether the channel logger has been installed by app setup. Callers use
+/// this to skip flush-waiting entirely before initialization (the state can
+/// never change mid-run) instead of misreading it as "channel full".
+pub fn channel_logger_available() -> bool {
+    LOGGER.get().is_some()
+}
+
+/// Requests a flush and returns a receiver that resolves once the writer
+/// thread has flushed everything queued ahead of the request. Returns
+/// `None` when the channel is momentarily full — callers that need the
+/// ack must retry until their deadline, because a full channel drains as
+/// the writer consumes messages. Returns `None` only after the caller has
+/// ruled out the uninitialized case via [`channel_logger_available`].
+pub fn flush_channel_logger_acked() -> Option<tokio::sync::oneshot::Receiver<()>> {
+    let logger = LOGGER.get()?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    logger.tx.try_send(LogMsg::FlushAck(tx)).ok()?;
+    Some(rx)
 }
 
 impl log::Log for ChannelLogger {
@@ -203,6 +221,14 @@ fn writer_thread(mut file: std::fs::File, log_path: PathBuf, rx: mpsc::Receiver<
                 let _ = file.flush();
                 unflushed = 0;
             }
+            LogMsg::FlushAck(ack) => {
+                let _ = file.flush();
+                unflushed = 0;
+                // Acknowledge only after the flush so the waiter knows the
+                // bytes are on disk. A dropped receiver (timed-out waiter)
+                // is not an error.
+                let _ = ack.send(());
+            }
         }
     }
 }
@@ -217,6 +243,57 @@ pub fn get_log_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Path
     let log_dir = data_dir.join("musaed").join("logs");
     std::fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
     Ok(log_dir.join("musaed.log"))
+}
+
+/// Reads the most recent `max_lines` lines from the log file, scanning at
+/// most `max_bytes` from the end of the file. Returns an empty Vec when the
+/// file does not exist yet or cannot be read; a diagnostics read must never
+/// fail loudly just because the log file is missing or locked.
+///
+/// When the scan window starts mid-file, the first segment of the window can
+/// be a torn line (or a torn multi-byte character, converted lossily). The
+/// byte preceding the window is probed to tell that case apart from a window
+/// that happens to open exactly on a line boundary: a torn segment is
+/// dropped, a boundary-aligned window keeps its complete first line.
+pub fn read_log_tail(log_path: &Path, max_lines: usize, max_bytes: u64) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(log_path) else {
+        return Vec::new();
+    };
+    let len = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(_) => return Vec::new(),
+    };
+    let start = len.saturating_sub(max_bytes);
+    // Probe the byte just before the window. If it is a newline, the window
+    // opens exactly at a line boundary and its first line is complete; any
+    // other byte (or a failed probe, conservatively) means the first segment
+    // is a continuation of an older line and must be dropped.
+    let mut boundary_aligned = false;
+    if start > 0 {
+        let mut probe = [0u8; 1];
+        if file.seek(SeekFrom::Start(start - 1)).is_ok() && file.read_exact(&mut probe).is_ok() {
+            boundary_aligned = probe[0] == b'\n';
+        }
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return Vec::new();
+        }
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let content = String::from_utf8_lossy(&bytes);
+
+    let mut lines: Vec<String> = content.lines().map(Into::into).collect();
+    if start > 0 && !boundary_aligned && !lines.is_empty() {
+        lines.remove(0);
+    }
+    if lines.len() > max_lines {
+        lines.drain(..lines.len() - max_lines);
+    }
+    lines
 }
 
 /// Initializes the file logger and returns the channel sender.
@@ -261,4 +338,129 @@ pub fn init_file_logger<R: tauri::Runtime>(
     log::info!("✅ File logger initialized at: {}", log_path_display);
 
     Ok(LOGGER.get().unwrap().tx.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes the given content to a temp log file. The returned guard
+    /// removes the directory (and the file) when it goes out of scope.
+    fn temp_log(content: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("musaed.log");
+        std::fs::write(&path, content).expect("write log fixture");
+        (dir, path)
+    }
+
+    #[test]
+    fn read_log_tail_returns_missing_file_as_empty() {
+        let path = std::env::temp_dir().join("musaed-log-tail-missing-does-not-exist.log");
+        let _ = std::fs::remove_file(&path);
+        assert!(read_log_tail(&path, 10, 1024).is_empty());
+    }
+
+    #[test]
+    fn read_log_tail_returns_lines_in_original_order() {
+        let (_dir, path) = temp_log(b"line-1\nline-2\nline-3\n");
+        let lines = read_log_tail(&path, 10, 1024);
+        assert_eq!(lines, vec!["line-1", "line-2", "line-3"]);
+    }
+
+    #[test]
+    fn read_log_tail_limits_to_the_requested_line_count() {
+        let (_dir, path) = temp_log(b"line-1\nline-2\nline-3\nline-4\n");
+        let lines = read_log_tail(&path, 2, 1024);
+        assert_eq!(lines, vec!["line-3", "line-4"]);
+    }
+
+    #[test]
+    fn read_log_tail_drops_line_torn_by_the_byte_window() {
+        let first = "a".repeat(64);
+        let content = format!("{first}\nline-2\nline-3\n");
+        let (_dir, path) = temp_log(content.as_bytes());
+        // The window opens inside line one, so the torn segment must not
+        // appear in the result.
+        let lines = read_log_tail(&path, 10, (content.len() - first.len()) as u64);
+        assert_eq!(lines, vec!["line-2", "line-3"]);
+    }
+
+    #[test]
+    fn read_log_tail_keeps_first_line_when_window_lands_on_line_boundary() {
+        // "aaa\n" is 4 bytes; a window starting at byte 4 opens exactly on
+        // the boundary after the first line, so "bbb" is complete and must
+        // be kept, not discarded as a torn segment.
+        let content = b"aaa\nbbb\nccc\n";
+        let (_dir, path) = temp_log(content);
+        let lines = read_log_tail(&path, 10, (content.len() - 4) as u64);
+        assert_eq!(lines, vec!["bbb", "ccc"]);
+    }
+
+    #[test]
+    fn read_log_tail_handles_multi_byte_content_without_panic() {
+        let mut content: Vec<u8> = Vec::new();
+        for i in 0..50 {
+            writeln!(content, "[2026-01-01 00:00:{:02}] سطر عربي رقم {i}", i % 60).unwrap();
+        }
+        let (_dir, path) = temp_log(&content);
+        // A generous byte window returns the requested line count with the
+        // Arabic text intact.
+        let lines = read_log_tail(&path, 10, 4096);
+        assert_eq!(lines.len(), 10);
+        assert!(lines.iter().all(|l| l.contains("سطر عربي")));
+        // A tighter byte window returns fewer, still-complete lines.
+        let short = read_log_tail(&path, 10, 256);
+        assert!(short.len() < 10);
+        assert!(short.iter().all(|l| l.contains("سطر عربي")));
+    }
+
+    #[test]
+    fn read_log_tail_without_trailing_newline_keeps_last_line() {
+        let (_dir, path) = temp_log(b"line-1\nline-2");
+        let lines = read_log_tail(&path, 10, 1024);
+        assert_eq!(lines, vec!["line-1", "line-2"]);
+    }
+
+    #[test]
+    fn read_log_tail_on_empty_file_is_empty() {
+        let (_dir, path) = temp_log(b"");
+        assert!(read_log_tail(&path, 10, 1024).is_empty());
+    }
+
+    #[test]
+    fn flush_ack_resolves_only_after_pending_lines_reach_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("musaed.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .expect("open log");
+        let (tx, rx) = mpsc::sync_channel::<LogMsg>(64);
+        let writer_log_path = log_path.clone();
+        std::thread::spawn(move || writer_thread(file, writer_log_path, rx));
+
+        // Queue lines without flushing, then request the acknowledged flush.
+        for i in 0..8 {
+            tx.send(LogMsg::Line(format!("pending-{i}\n"))).unwrap();
+        }
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        tx.send(LogMsg::FlushAck(ack_tx)).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), ack_rx)
+                    .await
+                    .expect("flush ack timed out")
+                    .expect("ack sender dropped");
+            });
+
+        let on_disk = std::fs::read_to_string(&log_path).unwrap();
+        for i in 0..8 {
+            assert!(on_disk.contains(&format!("pending-{i}")));
+        }
+    }
 }

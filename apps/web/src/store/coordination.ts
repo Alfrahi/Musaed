@@ -8,7 +8,6 @@ import { useModelParamsStore } from '@/store/model-params-store';
 // import { useConversationStore } from '@/store/conversation-store'; // persistence moved to Rust
 import { useStreamingStore } from '@/store/streaming-store';
 import { useMessageStore } from '@/store/message-store';
-import { traceStoreMutation } from '@/lib/store-tracing';
 import { persistMessage } from '@/lib/message-persistence';
 import { translate } from '@/lib/i18n';
 import { logger } from '@/lib/logger';
@@ -131,19 +130,6 @@ export function flushAndStop(conversationId: string, expectedRequestId?: string)
       // Mark as flushed to prevent duplicate flushes (race condition guard)
       streamingStore.markFlushed(conversationId);
     }
-
-    traceStoreMutation({
-      feature: 'streaming',
-      action: 'flushAndStop',
-      level: 'INFO',
-      message: `flushAndStop for ${conversationId}`,
-      context: {
-        conversationId,
-        contentLen: result.content.length,
-        metricKeys: Object.keys(result.metrics),
-      },
-      throttleMs: 0,
-    });
   }
 }
 
@@ -449,19 +435,6 @@ export function stopStream(
   if (Object.keys(activeStreams).length === 0) {
     useUIStore.getState().setStreaming(false);
   }
-
-  traceStoreMutation({
-    feature: 'streaming',
-    action: 'stopStream',
-    level: 'INFO',
-    message: `stopStream(${reason}) for ${conversationId}`,
-    context: {
-      conversationId,
-      reason,
-      streamsRemaining: Object.keys(activeStreams).length,
-    },
-    throttleMs: 0,
-  });
 }
 
 /**

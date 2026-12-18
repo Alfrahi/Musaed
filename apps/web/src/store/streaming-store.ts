@@ -3,7 +3,6 @@
 import { createWithEqualityFn } from 'zustand/traditional';
 import { shallow } from 'zustand/shallow';
 import { type Message } from '@musaed/contracts';
-import { traceStoreMutation, traceAppendToken, resetTokenCounter } from '@/lib/store-tracing';
 
 /** Internal buffer for efficient stream accumulation. */
 interface StreamingBuffer {
@@ -13,7 +12,7 @@ interface StreamingBuffer {
 /**
  * Body of `flushToConversation`, lifted out of the store-creator arrow so
  * the creator stays under the project's per-function line limit. Reads the
- * buffer, clears the flushed entries, and emits a §14 store-mutation trace.
+ * buffer and clears the flushed entries.
  */
 function runFlushToConversation(
   conversationId: string,
@@ -56,20 +55,6 @@ function runFlushToConversation(
       pendingMetrics: remainingMetrics,
       flushedStreams: new Set([...state.flushedStreams, conversationId]),
     };
-  });
-
-  resetTokenCounter(conversationId);
-  traceStoreMutation({
-    feature: 'streaming',
-    action: 'flushToConversation',
-    level: 'DEBUG',
-    message: `flushToConversation for ${conversationId}`,
-    context: {
-      conversationId,
-      contentLen: content.length,
-      metricKeys: Object.keys(metrics),
-    },
-    throttleMs: 0,
   });
 
   return { content, metrics };
@@ -131,8 +116,6 @@ const _useStreamingStore = createWithEqualityFn<StreamingState>()(
     flushedStreams: new Set<string>(),
 
     appendToken: (conversationId, token, requestId) => {
-      const currentLen = get().liveContent[conversationId]?.content.length ?? 0;
-      traceAppendToken(conversationId, currentLen);
       set((state) => {
         // Gate on the requestId to prevent tokens from a stale stream
         // being appended to a newer stream (or after stop). If the
@@ -204,7 +187,6 @@ const _useStreamingStore = createWithEqualityFn<StreamingState>()(
     },
 
     clearStream: (conversationId) => {
-      resetTokenCounter(conversationId);
       set((state) => {
         const { [conversationId]: _content, ...remainingContent } = state.liveContent;
         const { [conversationId]: _metrics, ...remainingMetrics } = state.pendingMetrics;
@@ -221,9 +203,6 @@ const _useStreamingStore = createWithEqualityFn<StreamingState>()(
     },
 
     clearAll: () => {
-      for (const id of Object.keys(get().liveContent)) {
-        resetTokenCounter(id);
-      }
       set({
         liveContent: {},
         pendingMetrics: {},

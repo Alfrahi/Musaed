@@ -31,12 +31,6 @@ vi.mock('@/lib/logger', () => ({
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
 }));
 
-vi.mock('@/lib/store-tracing', () => ({
-  traceStoreMutation: vi.fn(),
-  traceAppendToken: vi.fn(),
-  resetTokenCounter: vi.fn(),
-}));
-
 vi.mock('@/features/library', () => ({
   useModelContextWindow: () => ({
     contextWindow: 4096,

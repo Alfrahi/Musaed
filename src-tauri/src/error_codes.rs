@@ -87,10 +87,8 @@ pub const OPEN_URL_ERROR: &str = "OPEN_URL_ERROR";
 pub const MIGRATION_ERROR: &str = "MIGRATION_ERROR";
 
 // ── Trace / logging ───────────────────────────────────
-pub const INVALID_TRACE_ID: &str = "INVALID_TRACE_ID";
-pub const INVALID_FEATURE: &str = "INVALID_FEATURE";
-pub const INVALID_ACTION: &str = "INVALID_ACTION";
-pub const SPAN_NOT_FOUND: &str = "SPAN_NOT_FOUND";
+// Trace entries carry validation failures under VALIDATION_ERROR, and log
+// management uses INVALID_INPUT / INVALID_TOKEN below; no dedicated codes.
 
 // ── Confirmation tokens (destructive ops: log clear) ──
 pub const INVALID_TOKEN: &str = "INVALID_TOKEN";
@@ -161,10 +159,6 @@ mod tests {
             TRAY_ERROR,
             MENU_BAR_ERROR,
             MIGRATION_ERROR,
-            INVALID_TRACE_ID,
-            INVALID_FEATURE,
-            INVALID_ACTION,
-            SPAN_NOT_FOUND,
             INVALID_TOKEN,
             TOKEN_EXPIRED,
         ];

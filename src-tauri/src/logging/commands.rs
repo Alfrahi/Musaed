@@ -1,7 +1,7 @@
 //! Thin-adapter command handlers for Trace Domain.
 //!
-//! All business logic — sanitization, span management, token TTL, log writing
-//! — is delegated to sibling modules (`sanitizer`, `tokens`, `service`,
+//! All business logic — sanitization, token TTL, log writing, log reads —
+//! is delegated to sibling modules (`sanitizer`, `tokens`, `service`,
 //! `logger`). Each `#[tauri::command]` here is a thin adapter per
 //! STANDARDS.md §6: validate inputs at the boundary, delegate, return the
 //! ApiResponse. No business logic lives in this file.
@@ -10,12 +10,12 @@ use super::{
     logger::ChannelLogger,
     sanitizer,
     tokens::{self, TokenValidation},
-    TraceContext, TraceEntryInput, TraceStatus,
+    TraceEntryInput,
 };
 use crate::error_codes;
-use crate::payloads::ApiResponse;
+use crate::payloads::{ApiResponse, BackendError};
 use crate::validation::{validation_error, MAX_LOG_CLEAR_TOKEN_LEN, MAX_LOG_ENTRY_LEN};
-use std::collections::HashMap;
+use std::time::Duration;
 use tracing;
 
 // ---------------------------------------------------------------------------
@@ -114,8 +114,10 @@ pub async fn cmd_logs_clear<R: tauri::Runtime>(
         }
     }
 
-    // Flush pending writes before truncating the file.
-    ChannelLogger::global().flush();
+    // Wait (bounded) for the writer to drain pending writes before
+    // truncating, so a channel backlog cannot be written back to the file
+    // after the clear.
+    flush_pending_logs().await;
 
     let _ = tokio::task::spawn_blocking(move || match super::logger::get_log_path(&app) {
         Ok(path) => {
@@ -130,6 +132,116 @@ pub async fn cmd_logs_clear<R: tauri::Runtime>(
         success: true,
         data: Some(()),
         error: None,
+    }
+}
+
+/// Maximum number of log lines returned by `cmd_logs_read`. Bounds the IPC
+/// payload so the diagnostics view stays cheap regardless of on-disk size.
+const LOG_READ_MAX_LINES: usize = 1000;
+
+/// Upper bound on how many bytes the log-tail read scans from the end of the
+/// file. Sized to match the writer's rotation threshold (5 MiB, see
+/// `LOG_MAX_FILE_BYTES` in `logger.rs`) so the window covers the current
+/// file even at its pre-rotation maximum and the line cap — not the byte
+/// cap — is what limits the result.
+const LOG_READ_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// How long the read/clear paths wait for the writer thread to acknowledge
+/// a flush before proceeding anyway. Kept well under the command latency
+/// budget so a stuck writer cannot turn a diagnostics read into a timeout.
+const LOG_FLUSH_ACK_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// How often the flush-wait loop retries enqueueing the ack request while
+/// the channel is full. The writer drains continuously, so capacity frees
+/// quickly; the loop is bounded by [`LOG_FLUSH_ACK_TIMEOUT`] regardless.
+const LOG_FLUSH_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Requests an acknowledged flush of the channel logger and waits (bounded
+/// by [`LOG_FLUSH_ACK_TIMEOUT`]) for the writer to drain everything queued
+/// ahead of it. When the channel is full, the enqueue is retried until the
+/// deadline instead of skipping the wait — otherwise a burst of log writes
+/// would defeat the freshness guarantee for reads and let a clear truncate
+/// a file the writer is about to write the backlog back into. A missing
+/// logger (pre-setup) cannot change mid-run and skips the wait entirely.
+async fn flush_pending_logs() {
+    use std::time::Instant;
+
+    if !super::logger::channel_logger_available() {
+        return;
+    }
+    let deadline = Instant::now() + LOG_FLUSH_ACK_TIMEOUT;
+    loop {
+        if let Some(ack) = super::logger::flush_channel_logger_acked() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(remaining, ack).await;
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(LOG_FLUSH_RETRY_INTERVAL).await;
+    }
+}
+
+/// Returns the most recent lines of the rotating log file (oldest first).
+///
+/// The read is bounded by [`LOG_READ_MAX_LINES`] and [`LOG_READ_MAX_BYTES`]
+/// and runs on the blocking thread pool like the clear path, since both
+/// touch the filesystem. The pending channel writes are flushed (and the
+/// flush acknowledged, bounded by [`LOG_FLUSH_ACK_TIMEOUT`]) first so a
+/// refresh sees the entries logged immediately before the call.
+///
+/// A missing log file is a successful empty read; a failure to resolve the
+/// log location is a real error the frontend reports, so a broken
+/// diagnostics surface is distinguishable from an empty log.
+#[tauri::command]
+pub async fn cmd_logs_read<R: tauri::Runtime>(
+    window: tauri::Window<R>,
+    app: tauri::AppHandle<R>,
+) -> ApiResponse<Vec<String>> {
+    if let Err(e) = crate::rate_limiter::check(window.label(), "cmd_logs_read") {
+        return ApiResponse {
+            success: false,
+            data: None,
+            error: Some(e),
+        };
+    }
+    flush_pending_logs().await;
+    let read_result =
+        tokio::task::spawn_blocking(move || match super::logger::get_log_path(&app) {
+            Ok(path) => Ok(super::logger::read_log_tail(
+                &path,
+                LOG_READ_MAX_LINES,
+                LOG_READ_MAX_BYTES,
+            )),
+            Err(e) => {
+                tracing::error!("Failed to resolve log path: {}", e);
+                Err(e)
+            }
+        })
+        .await;
+    match read_result {
+        Ok(Ok(lines)) => ApiResponse {
+            success: true,
+            data: Some(lines),
+            error: None,
+        },
+        Ok(Err(e)) => ApiResponse {
+            success: false,
+            data: None,
+            error: Some(BackendError::new(error_codes::FILE_SYSTEM_ERROR, e)),
+        },
+        Err(join_err) => {
+            tracing::error!("Log tail read task failed: {}", join_err);
+            ApiResponse {
+                success: false,
+                data: None,
+                error: Some(BackendError::new(
+                    error_codes::INTERNAL_ERROR,
+                    "Failed to read the log file",
+                )),
+            }
+        }
     }
 }
 
@@ -148,31 +260,4 @@ pub async fn cmd_trace_append(window: tauri::Window, input: TraceEntryInput) -> 
         };
     }
     crate::logging::service::append(input).await
-}
-
-/// Start a new trace span and return its context for IPC propagation.
-#[tauri::command]
-pub async fn cmd_trace_start(
-    trace_id: String,
-    feature: String,
-    action: String,
-) -> ApiResponse<TraceContext> {
-    crate::logging::service::start(trace_id, feature, action).await
-}
-
-/// Complete an active trace span with a status.
-#[tauri::command]
-pub async fn cmd_trace_complete(
-    trace_id: String,
-    status: TraceStatus,
-    message: Option<String>,
-    context: Option<HashMap<String, serde_json::Value>>,
-) -> ApiResponse<()> {
-    crate::logging::service::complete(trace_id, status, message, context).await
-}
-
-/// Get the current trace context for an active trace.
-#[tauri::command]
-pub async fn cmd_trace_get_context(trace_id: String) -> ApiResponse<TraceContext> {
-    crate::logging::service::get_context(trace_id).await
 }

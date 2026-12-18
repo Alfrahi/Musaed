@@ -51,19 +51,20 @@ All components are internal — **not** re-exported from `index.ts` (per DDD rul
 
 ## IPC Endpoints
 
-| Command                        | Purpose                            |
-| ------------------------------ | ---------------------------------- |
-| `cmd_ollama_verify_service`    | Verify Ollama service connectivity |
-| `cmd_logs_request_clear_token` | Request log clearance token        |
-| `cmd_logs_clear`               | Clear all logs                     |
-| `cmd_store_load`               | Load store data                    |
-| `cmd_store_get`                | Get store value                    |
-| `cmd_store_set`                | Set store value                    |
-| `cmd_store_save`               | Save store data                    |
-| `cmd_dialog_save_file`         | Save file dialog                   |
-| `cmd_fs_write_text_file`       | Write text file                    |
-| `cmd_dialog_open_file`         | Open file dialog                   |
-| `cmd_fs_read_text_file`        | Read text file                     |
+| Command                        | Purpose                                |
+| ------------------------------ | -------------------------------------- |
+| `cmd_ollama_verify_service`    | Verify Ollama service connectivity     |
+| `cmd_logs_read`                | Read the tail of the rotating log file |
+| `cmd_logs_request_clear_token` | Request log clearance token            |
+| `cmd_logs_clear`               | Clear all logs                         |
+| `cmd_store_load`               | Load store data                        |
+| `cmd_store_get`                | Get store value                        |
+| `cmd_store_set`                | Set store value                        |
+| `cmd_store_save`               | Save store data                        |
+| `cmd_dialog_save_file`         | Save file dialog                       |
+| `cmd_fs_write_text_file`       | Write text file                        |
+| `cmd_dialog_open_file`         | Open file dialog                       |
+| `cmd_fs_read_text_file`        | Read text file                         |
 
 ## State Schemas
 
@@ -72,7 +73,10 @@ All components are internal — **not** re-exported from `index.ts` (per DDD rul
 | `settingsStore`     | 5       | `musaed-settings-storage`                    |
 | `conversationStore` | 4       | (read-only access for conversation settings) |
 | `modelStore`        | 1       | `musaed-model-storage`                       |
-| `logs`              | —       | `logs.json`                                  |
+
+Logs are not a persisted Zustand store: the Log Viewer reads the backend's
+rotating log file through `cmd_logs_read`, and clearing goes through the
+token-confirmed `cmd_logs_clear`.
 
 ## Dependencies
 

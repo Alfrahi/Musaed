@@ -40,6 +40,7 @@ export interface IpcCallStat {
  *     or contention with a chat-model reload can take tens of seconds)
  *   - Conversation persistence: 1000–3000 ms
  *   - Logging & tracing fire-and-forget: 500–1000 ms
+ *   - Log tail read (bounded to the last N lines of the log file): 1000 ms
  */
 export const IPC_LATENCY_BUDGETS: Readonly<Record<string, LatencyBudgetMs>> = {
   /** Lightweight status checks — must return near-instantly */
@@ -62,12 +63,10 @@ export const IPC_LATENCY_BUDGETS: Readonly<Record<string, LatencyBudgetMs>> = {
   cmd_ollama_generate_title: 120_000,
   /** Logging & tracing — fire-and-forget, low limit */
   cmd_logs_append: 500,
+  cmd_logs_read: 1000,
   cmd_logs_request_clear_token: 500,
   cmd_logs_clear: 1000,
   cmd_trace_append: 500,
-  cmd_trace_start: 500,
-  cmd_trace_complete: 500,
-  cmd_trace_get_context: 500,
   /** UI dialogs — user-interactive, blocks until user dismisses native dialog */
   cmd_dialog_ask: 10_000,
   cmd_dialog_open_file: 60_000,

@@ -1,26 +1,30 @@
 # Structured Logging System
 
-Production-grade structured logging system with trace context propagation across IPC boundaries. Implements the observability model from STANDARDS.md §14.
+Append-only structured logging with a bounded read-back path for the diagnostics UI. Implements the observability model from STANDARDS.md §14.
 
 ## Architecture
 
 ```
 ┌──────────────────────────┐     ┌─────────────┐     ┌──────────────────┐     ┌──────────────┐
-│  Frontend (TypeScript)   │ → │  IPC Layer  │ → │  Rust Commands   │ → │  File + Console │
-│  logger.ts / ipc/trace.ts│     │  ipc.ts     │     │  logging/        │     │  Logs         │
+│  Frontend (TypeScript)   │ → │  IPC Layer  │ → │  Rust Commands   │ → │  Rotating     │
+│  logger.ts / ipc/trace.ts│     │  ipc.ts     │     │  logging/        │     │  log file     │
 └──────────────────────────┘     └─────────────┘     └──────────────────┘     └──────────────┘
+                                                          │  ▲
+                                       cmd_logs_read ─────┘  └── LogViewer (settings)
 ```
 
-## Required Log Fields
+The model is deliberately append-only: every entry is written once to the rotating log file and never mutated or deleted by the app itself. There is no server-side span registry or trace-context state; correlation across entries is achieved purely through the `traceId` field each entry carries. The only read path is the bounded tail read consumed by the Log Viewer, and the only destructive operation is the token-confirmed clear.
 
-Every trace entry MUST include:
+## Log Entry Fields
+
+Every structured trace entry includes:
 
 ```typescript
 {
-  timestamp: string;      // ISO 8601 format
-  traceId: string;        // UUID v4 - groups related spans
-  spanId: string;         // UUID v4 - unique span identifier
-  parentSpanId?: string;  // UUID v4 - for nested spans
+  timestamp: string;      // ISO 8601, assigned by the backend on receipt
+  traceId: string;        // UUID v4 — groups related entries
+  spanId: string;         // UUID v4, assigned by the backend when omitted
+  parentSpanId?: string;  // optional, caller-supplied
   feature: string;        // Feature domain (e.g., "chat", "rag", "ollama")
   action: string;         // Action name (e.g., "sendMessage", "indexProject")
   level: LogLevel;        // DEBUG | INFO | WARN | ERROR
@@ -34,35 +38,32 @@ Every trace entry MUST include:
 
 ## Frontend Usage
 
-### Trace API (span lifecycle)
+### Trace API (append-only)
 
-The frontend trace API lives in `apps/web/src/lib/ipc/trace.ts` and exposes four IPC-backed operations:
+The frontend trace API lives in `apps/web/src/lib/ipc/trace.ts` and exposes a single operation:
 
 ```typescript
 import { traceApi } from '@/lib/ipc/trace';
 
-// Start a span and register it for context propagation
-const context = await traceApi.start(traceId, 'chat', 'sendMessage');
-
-// Complete the span with a status
-await traceApi.complete(traceId, 'success', 'Message sent', { messageId: 'msg-123' });
-
-// Retrieve the current context for an active trace
-const ctx = await traceApi.getContext(traceId);
+// Append a complete structured entry (fire-and-forget)
+await traceApi.append({
+  traceId, // generated via generateTraceId()
+  feature: 'chat',
+  action: 'sendMessage',
+  level: 'INFO',
+  status: 'success',
+  latencyMs: 45,
+  message: 'Message sent',
+  source: 'frontend',
+  context: { messageId: 'msg-123' },
+});
 ```
 
-`traceApi` methods:
-
-| Method       | Signature                                       | Purpose                                         |
-| ------------ | ----------------------------------------------- | ----------------------------------------------- |
-| `append`     | `append(input: TraceEntryInput)`                | Append a complete trace entry to the log stream |
-| `start`      | `start(traceId, feature, action)`               | Start a span and register it for propagation    |
-| `complete`   | `complete(traceId, status, message?, context?)` | Complete an active span with a status           |
-| `getContext` | `getContext(traceId)`                           | Get the current context for an active trace     |
+The IPC latency layer uses the same pipeline: `callInternal` dispatches a `budget_violation` entry through `cmd_trace_append` whenever a command exceeds its latency budget (throttled per command), which is what feeds the violations panel in the diagnostics UI.
 
 ### One-Off Logging
 
-For simple, non-span logging use the `logger` utility in `apps/web/src/lib/logger.ts`. It sanitizes messages (redacts paths/URLs via the contract's `sanitizeError`), truncates at 2048 chars, and persists to the backend log buffer when running inside Tauri:
+For simple, non-structured logging use the `logger` utility in `apps/web/src/lib/logger.ts`. It sanitizes messages (redacts paths/URLs via the contract's `sanitizeError`), truncates at 2048 chars, and persists through `cmd_logs_append` when running inside Tauri:
 
 ```typescript
 import { logger } from '@/lib/logger';
@@ -73,57 +74,17 @@ logger.warn('...');
 logger.debug('...'); // suppressed in production builds
 ```
 
-### Store-Mutation Tracing
-
-Store mutations are traced through `traceStoreMutation` in `apps/web/src/lib/store-tracing.ts`. It is throttled per `feature:action[:suffix]` key so a churning mutation does not flood the trace store:
-
-```typescript
-import { traceStoreMutation } from '@/lib/store-tracing';
-
-traceStoreMutation({
-  feature: 'conversation',
-  action: 'setCurrentConversationId',
-  level: 'INFO',
-  message: 'Active conversation changed',
-  context: { conversationId },
-});
-```
-
-The streaming hot path uses `traceAppendToken(conversationId, contentLen)`, which emits a DEBUG trace entry every Nth token per conversation instead of on a pure time window.
-
 Trace IDs are generated with `generateTraceId()` from `apps/web/src/lib/trace-id.ts` (UUID v4, with a deterministic fallback for environments without `crypto.randomUUID`).
 
 ## Backend Usage (Rust)
 
-The Rust tracing domain lives in `src-tauri/src/logging/` (module `crate::logging`). It defines the types `LogLevel`, `TraceStatus`, `TraceSource`, `TraceContext`, `TraceEntry`, and `TraceEntryInput` in `mod.rs`, and the thin-adapter service functions in `service.rs`.
+The Rust logging domain lives in `src-tauri/src/logging/` (module `crate::logging`). It defines the types `LogLevel`, `TraceStatus`, `TraceSource`, `TraceEntry`, and `TraceEntryInput` in `mod.rs`, and the thin-adapter service functions in `service.rs`.
 
-### Service functions
+### Appending a trace entry
 
-The Tauri commands (`cmd_trace_append`, `cmd_trace_start`, `cmd_trace_complete`, `cmd_trace_get_context`) delegate to the service layer:
+The `cmd_trace_append` command validates the input (`validate_trace_input`: UUID trace id, feature/action/message lengths, context field/value caps), assigns `timestamp` and a `spanId` when the caller omitted one, serializes the entry to a JSON line, and writes it through the channel logger.
 
-```rust
-use crate::logging::{TraceEntryInput, TraceStatus, TraceSource, LogLevel};
-
-// Append a complete entry (frontend entry point)
-let input = TraceEntryInput {
-    trace_id: "550e8400-e29b-41d4-a716-446655440000".into(),
-    span_id: None,
-    parent_span_id: None,
-    feature: "chat".into(),
-    action: "sendMessage".into(),
-    level: LogLevel::Info,
-    status: Some(TraceStatus::Success),
-    latency_ms: Some(45),
-    message: "Message sent".into(),
-    source: TraceSource::Frontend,
-    context: None,
-};
-let res = crate::logging::service::append(input).await;
-```
-
-### Emitting a trace
-
-Backend code emits a trace entry through `emit_trace`, which serializes the entry to a JSON line and writes it through the project-wide channel logger:
+Backend code emits a trace entry through `emit_trace`:
 
 ```rust
 use crate::logging::{emit_trace, TraceEntry, LogLevel, TraceSource};
@@ -132,53 +93,63 @@ let entry = TraceEntry { /* ... */ };
 emit_trace(entry);
 ```
 
-### Trace context propagation
+### Log file infrastructure
 
-`TraceContext` carries `traceId`, `parentSpanId`, `feature`, and `action` across the IPC boundary. Active spans are registered in a global registry (`ACTIVE_SPANS`) keyed by `trace_id`, so `start`/`complete`/`get_context` can correlate spans.
+`logger.rs` owns the channel-based writer: log lines flow through a bounded channel to a dedicated writer thread that flushes periodically and rotates the file (`musaed.log` → `musaed.log.1` → `musaed.log.2`) at 5 MiB, keeping three backups. `get_log_path` resolves the log file location (`<app_data_dir>/musaed/logs/musaed.log`) and is shared by the read and clear commands.
 
-## IPC Trace Propagation
+Frontend-originated entries are written with a `[FRONTEND]` prefix and pass through `sanitizer::sanitize_log_entry` first, so cross-origin injection into the log stream is visible and sensitive content is redacted.
 
-The four trace commands are the single path for trace context across the IPC boundary:
+## IPC Surface
 
-- `cmd_trace_append` — append a complete entry
-- `cmd_trace_start` — start a span, return its context
-- `cmd_trace_complete` — complete an active span
-- `cmd_trace_get_context` — read the current context for an active trace
+Three command groups cover the whole log lifecycle:
+
+- `cmd_logs_append` / `cmd_trace_append` — write plain log lines / structured entries
+- `cmd_logs_read` — read the tail of the rotating log file (bounded server-side to the most recent lines)
+- `cmd_logs_request_clear_token` + `cmd_logs_clear` — two-step destructive clear: the frontend requests a single-use, TTL-bounded confirmation token and must present it to clear the file. The clear waits up to 250 ms for pending channel writes to be flushed — retrying the flush request while the channel is full — before truncating, so the backlog cannot reappear after the clear.
+
+## Reading Logs (Log Viewer)
+
+The settings Log Viewer fetches the real log file through `cmd_logs_read`:
+
+1. The command waits up to 250 ms for the writer thread to acknowledge a flush of pending channel writes (retrying the flush request while the channel is full), then reads at most 5 MiB from the end of the file — the writer's rotation threshold, so the window covers the current file — on the blocking thread pool and returns at most the last 1000 lines (oldest first). Lines torn by the scan window are dropped so the viewer only shows complete lines. A missing log file is an empty result; a failure to resolve the log location is reported as an error so the UI can toast it.
+2. `useLogActions.fetchLogs` puts the returned lines into the viewer state; the Log Viewer parses each line as JSON when possible (structured trace entries render with level badges and context blocks) and falls back to raw text otherwise (plain backend/frontend log lines).
 
 ## Validation Limits
 
-All trace entries are validated against these constraints (see `src-tauri/src/generated_validation.rs`):
+Trace entries are validated against these constraints (see `src-tauri/src/generated_validation.rs`):
 
-| Field            | Limit       | Description                             |
-| ---------------- | ----------- | --------------------------------------- |
-| `feature`        | 1-64 chars  | Feature domain name                     |
-| `action`         | 1-128 chars | Action name                             |
-| `message`        | 1-10 KiB    | Human-readable message                  |
-| `context` fields | ≤50         | Number of key-value pairs               |
-| `context` value  | ≤2 KiB      | Per-value string length                 |
-| `traceId`        | ≤36 chars   | Length-checked (not strict UUID format) |
+| Field            | Limit       | Description               |
+| ---------------- | ----------- | ------------------------- |
+| `feature`        | 1-64 chars  | Feature domain name       |
+| `action`         | 1-128 chars | Action name               |
+| `message`        | 1-10 KiB    | Human-readable message    |
+| `context` fields | ≤50         | Number of key-value pairs |
+| `context` value  | ≤2 KiB      | Per-value string length   |
+| `traceId`        | —           | Must parse as a UUID      |
 
 ## Best Practices
 
 ### DO
 
-✅ Use `traceApi.start`/`complete` for span lifecycle management
+✅ Append structured entries for lifecycle events worth diagnosing later
 ✅ Add contextual metadata that helps debugging
 ✅ Keep feature names consistent across your codebase
-✅ Use `traceStoreMutation` for store churn (it is throttled for you)
-✅ Complete spans in all code paths (success AND error)
+✅ Treat every entry as complete on its own — there is no open/close span state to pair
 
 ### DON'T
 
 ❌ Log sensitive data (PII, credentials, tokens)
-❌ Create spans without completing them
 ❌ Use trace logging for business logic
-❌ Mix trace API with direct `logApi.append()` calls
+❌ Mix the structured trace API with direct `logApi.append()` calls
 ❌ Omit the `feature` or `action` fields
 
 ## Log Output Format
 
-Logs are written as JSON lines to the log file:
+The log file contains a mix of line formats:
+
+- Plain backend log lines: `[2026-12-18 15:20:47.123] INFO - message text`
+- Frontend log lines: `[2026-12-18 15:20:47.123] [FRONTEND] sanitized message`
+- Structured trace entries as single-line JSON:
 
 ```json
 {
@@ -198,7 +169,7 @@ Logs are written as JSON lines to the log file:
 
 ## Analysis and Querying
 
-The structured format enables powerful analysis:
+The structured format enables direct analysis on disk:
 
 ```bash
 # Find all errors in chat feature
@@ -215,10 +186,9 @@ grep '"traceId":"550e8400-e29b-41d4-a716-446655440000"' musaed.log
 
 The structured logging system integrates with:
 
-- **File-based persistence**: All traces written to `<app_data_dir>/musaed/logs/musaed.log` (resolved by `get_log_path` in `src-tauri/src/logging/logger.rs`), with rotation (`musaed.log.1`, `musaed.log.2`, …)
-- **Console output**: Debug builds echo trace entries to stdout/stderr with `[TRACE:LEVEL]` prefixes
-- **Trace correlation**: Parent-child spans linked via `parentSpanId`
-- **Cross-IPC tracing**: Frontend → Backend → Domain modules correlated
+- **File-based persistence**: All entries written to `<app_data_dir>/musaed/logs/musaed.log` (resolved by `get_log_path` in `src-tauri/src/logging/logger.rs`), with rotation (`musaed.log.1`, `musaed.log.2`, …)
+- **Console output**: Debug builds echo entries to stdout/stderr with `[TRACE:LEVEL]` prefixes
+- **Diagnostics UI**: The settings Log Viewer reads the file tail through `cmd_logs_read`; the IPC latency/violations panel subscribes to the in-process violation records emitted alongside the persisted trace entries
 
 ## Error Handling
 

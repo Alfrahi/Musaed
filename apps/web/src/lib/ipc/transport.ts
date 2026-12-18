@@ -351,23 +351,12 @@ const CommandInputSchemas: {
     language: z.string().min(1),
   }),
   cmd_logs_append: z.object({ entry: LogEntrySchema }),
+  cmd_logs_read: undefined,
   cmd_logs_request_clear_token: undefined,
   cmd_logs_clear: z.object({ token: LogClearTokenSchema }),
 
   // Tracing command input schemas
   cmd_trace_append: z.object({ input: StructuralTraceInputSchema }),
-  cmd_trace_start: z.object({
-    traceId: z.string().min(1),
-    feature: z.string().min(1).max(VALIDATION_LIMITS.MAX_FEATURE_NAME_LEN),
-    action: z.string().min(1).max(VALIDATION_LIMITS.MAX_ACTION_NAME_LEN),
-  }),
-  cmd_trace_complete: z.object({
-    traceId: z.string().min(1),
-    status: z.string().min(1),
-    message: z.string().optional(),
-    context: z.record(z.string(), z.unknown()).optional(),
-  }),
-  cmd_trace_get_context: z.object({ traceId: z.string().min(1) }),
 
   // Dialog command input schemas
   cmd_dialog_ask: z.object({
@@ -621,7 +610,6 @@ const VOID_RETURN_COMMANDS: { [K in VoidReturnCommands]: true } = {
   cmd_logs_append: true,
   cmd_logs_clear: true,
   cmd_trace_append: true,
-  cmd_trace_complete: true,
   cmd_message_append: true,
   cmd_message_delete: true,
   cmd_conversation_delete: true,

@@ -21,7 +21,7 @@
 
 import type { OllamaModel, OllamaHealth, ModelValidation } from './types/ollama';
 import type { ChatMessage } from './types/chat';
-import type { ChatOptions, TraceEntryInput, TraceContext, TraceStatus } from './schemas/validation';
+import type { ChatOptions, TraceEntryInput } from './schemas/validation';
 import type { FileFilter } from './types/ui';
 import type { RagProject, ChunkRecord, FileRecord, AssembledContext } from './types/rag';
 import type { Conversation, Message } from './types/conversation';
@@ -52,14 +52,12 @@ export const COMMAND_VERSIONS = {
 
   // Logging
   cmd_logs_append: true,
+  cmd_logs_read: true,
   cmd_logs_request_clear_token: true,
   cmd_logs_clear: true,
 
   // Tracing
   cmd_trace_append: true,
-  cmd_trace_start: true,
-  cmd_trace_complete: true,
-  cmd_trace_get_context: true,
 
   // RAG
   cmd_rag_add_project: true,
@@ -203,25 +201,15 @@ export interface CommandMap {
     return: string;
   };
   cmd_logs_append: { args: { entry: string }; return: void };
+  // Read the tail of the rotating backend log file. Bounded server-side:
+  // only the last N lines are returned, so the payload size stays constant
+  // regardless of how large the on-disk log has grown.
+  cmd_logs_read: { args: Record<string, never>; return: string[] };
   cmd_logs_request_clear_token: { args: Record<string, never>; return: string };
   cmd_logs_clear: { args: { token: string }; return: void };
 
   // Tracing commands
   cmd_trace_append: { args: { input: TraceEntryInput }; return: void };
-  cmd_trace_start: {
-    args: { traceId: string; feature: string; action: string };
-    return: TraceContext;
-  };
-  cmd_trace_complete: {
-    args: {
-      traceId: string;
-      status: TraceStatus;
-      message?: string;
-      context?: Record<string, unknown>;
-    };
-    return: void;
-  };
-  cmd_trace_get_context: { args: { traceId: string }; return: TraceContext };
 
   // Dialog commands
   cmd_dialog_ask: {

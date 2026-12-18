@@ -23,6 +23,7 @@ const manifest: FeatureManifest = {
   },
   ipcEndpoints: [
     'cmd_ollama_verify_service',
+    'cmd_logs_read',
     'cmd_logs_request_clear_token',
     'cmd_logs_clear',
     // Storage-backed log/state export & import — `hooks/useStorageActions.ts`
@@ -44,7 +45,7 @@ const manifest: FeatureManifest = {
    * @see STANDARDS.md §15 Performance Rules — IPC latency budgets per feature
    */
   latencyProfiles: {
-    interactive: ['cmd_ollama_verify_service', 'cmd_logs_clear'],
+    interactive: ['cmd_ollama_verify_service', 'cmd_logs_read', 'cmd_logs_clear'],
     background: [],
   },
   stateSchemas: {
@@ -62,6 +63,11 @@ const manifest: FeatureManifest = {
       fallback: 'Show connection error banner; keep current settings intact',
       retry: 'once',
       messageKey: 'error.ollamaError',
+    },
+    cmd_logs_read: {
+      fallback: 'Show error toast; viewer keeps previously loaded lines',
+      retry: 'once',
+      messageKey: 'error.genericError',
     },
     cmd_logs_request_clear_token: {
       fallback: 'Show error toast; logs remain viewable',

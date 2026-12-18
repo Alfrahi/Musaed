@@ -67,9 +67,6 @@ const UNLIMITED_COMMANDS: &[&str] = &[
     // Log/trace management (already rate-limited on the append path)
     "cmd_logs_request_clear_token",
     "cmd_logs_clear",
-    "cmd_trace_start",
-    "cmd_trace_complete",
-    "cmd_trace_get_context",
 ];
 
 /// Upper bound on the number of distinct `(window_label, command)` keys the
@@ -234,6 +231,14 @@ impl RateLimiter {
             RateLimitConfig {
                 max_requests: 30,
                 window_ms: 1000, // 30 binary reads per second — disk read + base64 encode
+            },
+        );
+
+        limiter.set_command_config(
+            "cmd_logs_read",
+            RateLimitConfig {
+                max_requests: 30,
+                window_ms: 1000, // 30 tail reads per second — disk read, byte-bounded
             },
         );
 

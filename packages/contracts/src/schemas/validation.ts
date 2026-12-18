@@ -82,17 +82,6 @@ export const LogLevelSchema = z.enum(['DEBUG', 'INFO', 'WARN', 'ERROR']);
 export const TraceStatusSchema = z.enum(['success', 'error', 'cancelled', 'timeout']);
 export type TraceStatus = z.infer<typeof TraceStatusSchema>;
 
-export const TraceContextSchema = z.object({
-  traceId: z.string().uuid('Invalid traceId format'),
-  parentSpanId: z.string().uuid('Invalid spanId format').optional(),
-  feature: z
-    .string()
-    .min(1)
-    .max(VALIDATION_LIMITS.MAX_FEATURE_NAME_LEN, 'Feature name exceeds limit'),
-  action: z.string().min(1).max(VALIDATION_LIMITS.MAX_ACTION_NAME_LEN, 'Action name exceeds limit'),
-});
-export type TraceContext = z.infer<typeof TraceContextSchema>;
-
 /**
  * Input payload for creating a new trace entry (cmd_trace_append).
  * Mirrors Rust `TraceEntryInput` (src-tauri/src/logging/mod.rs).

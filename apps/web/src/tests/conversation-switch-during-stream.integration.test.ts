@@ -52,12 +52,6 @@ vi.mock('@/lib/logger', () => ({
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
 }));
 
-vi.mock('@/lib/store-tracing', () => ({
-  traceStoreMutation: vi.fn(),
-  traceAppendToken: vi.fn(),
-  resetTokenCounter: vi.fn(),
-}));
-
 // ---- Real modules under test ------------------------------------------------
 // Imported AFTER the mocks so the event wiring, coordination, and all stores
 // are the production implementations.

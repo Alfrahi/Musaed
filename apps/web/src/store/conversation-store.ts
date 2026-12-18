@@ -6,7 +6,6 @@ import { shallow } from 'zustand/shallow';
 import { type Conversation } from '@musaed/contracts';
 // import { createTauriStorage } from '@/lib/tauri-storage'; // persistence moved to Rust
 // import { useUIStore } from '@/store/ui-store'; // no longer needed
-import { traceStoreMutation } from '@/lib/store-tracing';
 // import { logger } from '@/lib/logger'; // no longer needed
 import { syncLastActiveConversationId } from '@/lib/last-active-conversation';
 
@@ -119,20 +118,10 @@ export const useConversationStore = createWithEqualityFn<ConversationState>()(
     },
     setSearchQuery: (query) => set({ searchQuery: query }),
     addConversation: (conv) =>
-      set((state) => {
-        traceStoreMutation({
-          feature: 'conversation',
-          action: 'addConversation',
-          level: 'INFO',
-          message: `addConversation ${conv.id}`,
-          context: { conversationId: conv.id, title: conv.title ?? null },
-          throttleMs: 0,
-        });
-        return {
-          conversations: { ...state.conversations, [conv.id]: conv },
-          conversationIds: [conv.id, ...state.conversationIds],
-        };
-      }),
+      set((state) => ({
+        conversations: { ...state.conversations, [conv.id]: conv },
+        conversationIds: [conv.id, ...state.conversationIds],
+      })),
     updateConversation: (id, updates) =>
       set((state) => {
         const conv = state.conversations[id];

@@ -12,7 +12,9 @@ import { ModalLayout } from '@/components/ui';
 import { Button } from '@/components/ui/button';
 
 interface ParsedLog {
-  level: 'error' | 'warn' | 'info' | 'debug';
+  // Log lines come from JSON.parse of arbitrary trace entries, so the level
+  // is only assumed to be a string; styling matches case-insensitively.
+  level: string;
   timestamp: string;
   message: string;
   context?: Record<string, unknown> | unknown[] | string | number | boolean | null;
@@ -22,6 +24,22 @@ interface LogViewerProps {
   isOpen: boolean;
   onClose: () => void;
 }
+
+/**
+ * Coerces a JSON-parsed value to a display string. `undefined`/`null`
+ * (JSON.stringify returns undefined for them) collapse to an empty string;
+ * everything else renders as its JSON form so no value can reach React's
+ * children as an object or array.
+ */
+const printable = (value: unknown): string => {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value) ?? '';
+  } catch {
+    return String(value);
+  }
+};
 
 // Standalone log rendering functions.
 //
@@ -35,16 +53,26 @@ const renderParsedLog = (
   parsed: ParsedLog,
   formatDate: (date: Date, options?: Intl.DateTimeFormatOptions) => string
 ) => {
+  // All fields come from JSON.parse of arbitrary lines. Coerce to display
+  // strings before rendering: objects and arrays are invalid as React
+  // children and would throw during reconciliation, outside this function's
+  // try/catch (which only covers element construction).
+  const displayLevel = typeof parsed.level === 'string' ? parsed.level : printable(parsed.level);
+  const displayMessage =
+    typeof parsed.message === 'string' ? parsed.message : printable(parsed.message);
+  // Trace entries in the log file use uppercase level names ("INFO"),
+  // so normalize before matching for styling.
+  const level = displayLevel.toLowerCase();
   const levelClasses =
-    parsed.level === 'error'
+    level === 'error'
       ? 'text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-400/10'
-      : parsed.level === 'warn'
+      : level === 'warn'
         ? 'text-yellow-600 dark:text-yellow-400 bg-yellow-50 dark:bg-yellow-400/10'
         : 'text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-400/10';
 
   return (
     <div
-      className="caption-xs border-be flex gap-3 border-zinc-100 py-3 ps-6 pe-6 font-mono dark:border-zinc-800/50"
+      className="caption-xs flex gap-3 border-be border-zinc-100 py-3 ps-6 pe-6 font-mono dark:border-zinc-800/50"
       role="listitem"
     >
       <span className="shrink-0 text-zinc-400 dark:text-zinc-600">
@@ -62,10 +90,10 @@ const renderParsedLog = (
           levelClasses
         )}
       >
-        {parsed.level}
+        {displayLevel}
       </span>
       <div className="min-w-0 flex-1">
-        <span className="break-words text-zinc-700 dark:text-zinc-300">{parsed.message}</span>
+        <span className="break-words text-zinc-700 dark:text-zinc-300">{displayMessage}</span>
         {parsed.context !== undefined && parsed.context !== null && (
           <pre
             className="caption-xs mbs-1.5 overflow-x-auto rounded-md border border-zinc-100 bg-zinc-50 p-2 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-800/50 dark:text-zinc-400"
@@ -117,7 +145,7 @@ const LogViewerHeader = ({
   clearLogs,
   onClose,
 }: LogViewerHeaderProps) => (
-  <div className="border-be flex shrink-0 items-center justify-between border-zinc-100 px-4 py-3 dark:border-zinc-800">
+  <div className="flex shrink-0 items-center justify-between border-be border-zinc-100 px-4 py-3 dark:border-zinc-800">
     <div className="flex items-center gap-3">
       <div className="flex h-9 w-9 items-center justify-center rounded-md border border-zinc-200 bg-zinc-100 text-zinc-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400">
         <Terminal size={18} aria-hidden="true" />
@@ -171,7 +199,7 @@ interface LogViewerFooterProps {
 }
 
 const LogViewerFooter = ({ t, onClose }: LogViewerFooterProps) => (
-  <div className="border-bs flex shrink-0 items-center justify-between border-zinc-100 bg-zinc-50/50 px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900/80">
+  <div className="flex shrink-0 items-center justify-between border-bs border-zinc-100 bg-zinc-50/50 px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900/80">
     <span className="caption-md font-medium text-zinc-400">{t('logs.logStorageInfo')}</span>
     <Button
       variant="secondary"
@@ -229,7 +257,7 @@ const IpcViolationsList = ({ t, formatDate }: IpcViolationsListProps) => {
 
   return (
     <section
-      className="border-be shrink-0 border-zinc-100 dark:border-zinc-800"
+      className="shrink-0 border-be border-zinc-100 dark:border-zinc-800"
       aria-label={t('logs.ipcViolations.title')}
     >
       <div className="flex items-center gap-2 bg-yellow-50/60 px-6 py-2 dark:bg-yellow-400/5">
@@ -255,7 +283,7 @@ const IpcViolationsList = ({ t, formatDate }: IpcViolationsListProps) => {
             <li
               key={entry.traceId}
               role="listitem"
-              className="caption-xs border-be last:border-be-0 flex gap-3 border-zinc-50 py-2 ps-6 pe-6 font-mono dark:border-zinc-800/50"
+              className="caption-xs flex gap-3 border-be border-zinc-50 py-2 ps-6 pe-6 font-mono last:border-be-0 dark:border-zinc-800/50"
             >
               <span className="shrink-0 text-zinc-400 dark:text-zinc-600">
                 [
