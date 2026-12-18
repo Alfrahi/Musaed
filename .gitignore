@@ -6,6 +6,9 @@ pnpm-debug.log*
 
 # Build outputs
 .next/
+test-results/
+playwright-report/
+blob-report/
 out/
 dist/
 
@@ -18,6 +21,9 @@ src-tauri/Cargo.lock.bak
 # Next.js static export
 apps/web/out/
 apps/web/.next/
+test-results/
+playwright-report/
+blob-report/
 
 # Environment files (never commit secrets)
 .env
