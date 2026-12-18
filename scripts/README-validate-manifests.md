@@ -1,34 +1,55 @@
 # validate-manifests.mjs
 
-This script validates the consistency between feature manifests (`feature.manifest.ts`) and their corresponding stores and barrel exports, addressing the critical issues from the architecture review.
+This script validates the consistency between feature manifests
+(`feature.manifest.ts`) and the actual feature sources — stores and barrel
+exports. Every file is parsed with the TypeScript compiler API (no text
+scraping), so formatting, comments, and re-export styles cannot hide drift,
+and a malformed manifest fails loud instead of silently shrinking a check to
+a no-op.
 
 ## What it validates
 
-1. **stateSchemas consistency**: Ensures the version declared in the manifest matches the actual store version (`version:` literal or `*_VERSION` constant).
-2. **publicApi consistency**: Ensures hooks, components, and utils declared in the manifest are actually exported in `index.ts`. Supports both named and `default as` re-export patterns from `./components/*`, `./hooks/*`, `./utils/*`, and `@/store/*`.
-3. **failureModes warning**: Warns (does not fail) when a feature declares IPC endpoints but no `failureModes` in its manifest (STANDARDS.md §13).
-4. **IPC endpoint drift check** (`checkIpcEndpointDrift`): Verifies in both directions that a feature's manifest and its source agree on IPC usage:
-   - every endpoint declared in the manifest must be used — either by the feature's own source, or by a shared-infrastructure module (`@/lib/*`, `@/store/*`, `@/hooks/*`) that the feature imports (e.g. the message persistence wrapper shared with the stream coordinator in `src/store`). Attribution is import-scoped: a call living in shared code counts only for features that actually import that module, so it can never mask a stale declaration in some other feature;
-   - every endpoint the feature's own source calls must be declared in its manifest. Direction 2 inspects the feature's own source only, so consumption routed exclusively through a shared wrapper is not mechanically enforced (enforcing it would, for example, force the composition root to declare the endpoints its shared shortcuts call, contradicting its documented delegation). By convention, a feature consuming an endpoint through a wrapper declares it; the wrapper's call site is covered by the declaring feature's direction-1 check.
+1. **Manifest presence/structure**: every feature directory must declare a
+   `feature.manifest.ts` carrying the `FeatureManifest` contract fields
+   (`name`, `publicApi` with hooks/components/utils, `ipcEndpoints`,
+   `dependencies`; `stateSchemas`/`failureModes` optional) as plain object
+   literals with string-literal arrays, and `name` must match the directory.
+2. **publicApi ↔ barrel consistency**: the names declared under `publicApi`
+   must exactly match the runtime value exports of the feature's `index.ts`
+   barrel, in both directions (a declared-but-unexported name fails, and so
+   does an exported-but-undeclared name). Every export style is enumerated:
+   named re-exports, bare `export { ... }` of local bindings, default
+   exports, namespace re-exports, and recursive `export * from '...'`.
+   Type-only re-exports carry no runtime surface, and the barrel's re-export
+   of its own `feature.manifest` module is architectural metadata (consumed
+   by the composition root), so neither counts as a public-API export.
+3. **stateSchemas consistency**: the version declared in the manifest must
+   match the actual store version (the persist config's `version:` literal or
+   a `<NAME>_VERSION` constant in the store file).
+4. **failureModes note (non-blocking)**: warns (does not fail) when a feature
+   declares IPC endpoints but no `failureModes` in its manifest
+   (STANDARDS.md §13 — a SHOULD-level documentation expectation).
 
-## Findings addressed
+## Deliberately not checked here
 
-### Critical Issue: Feature manifest vs. store version drift
+- **IPC endpoint usage vs. declarations**: `ipcEndpoints` and `failureModes`
+  are documentation. Call-site scraping was removed as fragile and
+  duplicative of the authoritative IPC gates: command/contract alignment is
+  machine-checked by `pnpm validate:contracts --strict`, command ⇄
+  permission coverage by `pnpm validate:acl`, and command registration by
+  the transport itself.
+- **Cross-feature dependency rules**: `scripts/codegen-feature-deps.mjs`
+  extracts each manifest's `dependencies:` array into
+  `apps/web/src/generated-feature-deps.json`, and `.dependency-cruiser.js`
+  derives the per-feature import rules from that generated file. That
+  pipeline is guarded by `scripts/dep-cruiser-guard.test.mjs`
+  (`pnpm test:arch`), so a manifest edit without regenerating the dependency
+  metadata fails CI independently of this script.
 
-- **Problem**: Manifests declared `stateSchemas` versions that didn't match the actual store versions.
-- **Example (now fixed)**: `conversation/feature.manifest.ts` declared `conversationStore: 3` but `conversation-store.ts` has `version: 1`.
-- **Solution**: The validator parses `stateSchemas` from each manifest, reads the `version:` (or `*_VERSION` constant) from the matching store file, and fails on mismatch. The mismatches surfaced by the validator have been corrected in the manifests.
+## Special cases handled
 
-### Critical Issue: persistenceSchemas manifest claimed non-existent store names
-
-- **Problem**: Manifests declared `persistenceSchemas` with versioned names that didn't match actual store names.
-- **Example (now fixed)**: `conversation/feature.manifest.ts` declared `'musaed-conversation-storage-v2'` but the store uses `'musaed-conversation-storage'`.
-- **Resolution**: `persistenceSchemas` was removed from all manifests and the validator after Phase 3 #10 removed `persist` middleware — the field is no longer relevant since stores no longer self-declare a `name:` literal.
-
-### Special cases handled
-
-- **modelStore**: Version check reads the `MODEL_STORE_VERSION` constant.
-- **messageStore**: Skipped for version checks because message state lives in the Rust backend (in-memory cache only).
+- **messageStore**: skipped for version checks because message state lives in
+  the Rust backend (the frontend keeps an in-memory cache only).
 
 ## How to use
 
@@ -38,42 +59,32 @@ node scripts/validate-manifests.mjs
 
 # The script is also integrated into the CI pipeline via:
 pnpm validate:manifests
-pnpm validate   # runs lint + type-check + i18n:check + validate:manifests
+pnpm validate   # runs lint + type-check + i18n + validate:manifests
+
+# Self-tests (live tree + synthetic fixtures pinning each check's behavior).
+# Also wired into CI and the `gate` script next to the validator itself:
+pnpm test:manifests
 ```
 
 ## What happens when validation fails
 
 When inconsistencies are found:
 
-1. The script outputs detailed error messages showing exactly what doesn't match.
+1. The script outputs detailed error messages showing exactly what doesn't
+   match.
 2. The script exits with a non-zero status code.
 3. CI fails, preventing the inconsistencies from being merged.
 
-## Example output (all checks passing)
+## Examples of errors the validator catches
 
 ```
-Validating feature: conversation
-  ✅ Version match for conversationStore: 1
-  ⚠️  messageStore is handled by Rust backend, skipping version check
-  ✅ Version match for streamingStore: 2
-  ✅ Hook 'useChatActions' is exported
-  ✅ Util 'initializeConversations' is exported
-
-Validating feature: library
-  ✅ Version match for modelStore: 1
-  ✅ Component 'ModelLibrary' is exported
-  ✅ Component 'ModelCard' is exported
-  ✅ Component 'ModelSelector' is exported
-
-✅ All validations passed.
+❌ Public API 'exportToMarkdown' is declared in the manifest but not exported from index.ts.
+❌ Export 'undeclaredProbe' from index.ts is not declared in the manifest publicApi.
+❌ Version mismatch for conversationStore: manifest declares 3, store has 1.
+❌ Feature directory 'search' has no feature.manifest.ts.
+❌ search: `dependencies` is required by the FeatureManifest contract.
 ```
 
-## Example of the errors the validator catches
-
-```
-❌ Version mismatch for conversationStore: manifest declares 3, store has 1
-❌ Component 'ProjectList' declared in manifest but not exported in index.ts
-❌ Store file not found: conversation-store.ts
-```
-
-This script ensures that the architecture contract defined in STANDARDS.md §19 (Architecture Drift Prevention) is actually enforced, preventing silent drift between manifests and implementation.
+This script ensures that the architecture contract defined in STANDARDS.md
+§19 (Architecture Drift Prevention) is actually enforced, preventing silent
+drift between manifests and implementation.

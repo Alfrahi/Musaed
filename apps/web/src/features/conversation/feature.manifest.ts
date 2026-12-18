@@ -10,6 +10,7 @@ const manifest: FeatureManifest = {
   version: '1.0.0',
   publicApi: {
     hooks: [
+      'useAbortStreamsOnUnmount',
       'useChatSend',
       'useConversationActions',
       'useConversationInitialization',

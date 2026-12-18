@@ -50,6 +50,9 @@ jobs:
       - name: Contract validator self-tests
         run: pnpm test:contracts
 
+      - name: Manifest validator self-tests
+        run: pnpm test:manifests
+
       - name: i18n compliance
         run: pnpm --filter web i18n:check
 
