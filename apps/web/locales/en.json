@@ -206,6 +206,7 @@
     "noProjects": "No projects added yet",
     "indexed": "Indexed",
     "error": "Error",
+    "cancelled": "Cancelled",
     "indexSummaryFiles": "{added} new · {modified} modified · {deleted} deleted · {unchanged} unchanged",
     "indexSummarySkipped": "{count} file(s) skipped (non-UTF-8 or unreadable)",
     "chunks": "{count, plural, =0 {No chunks} one {1 chunk} other {# chunks}}",
@@ -222,7 +223,8 @@
       "embeddingChunks": "Generating embeddings",
       "storingChunks": "Storing chunks",
       "completed": "Complete",
-      "failed": "Failed"
+      "failed": "Failed",
+      "cancelled": "Cancelled"
     },
     "retryMessages": {
       "retryAttempt": "Retry attempt {attempt} of {max}",
@@ -358,6 +360,7 @@
     "invalidRequest": "Invalid request: {message}",
     "backendError": "Error: {message}",
     "messageSaveFailed": "Failed to save message to history",
+    "streamStalled": "The response stopped unexpectedly. Please try again.",
     "modelPullFailed": "Model pull failed"
   },
   "a11y": {

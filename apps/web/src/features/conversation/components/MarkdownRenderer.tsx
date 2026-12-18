@@ -27,6 +27,8 @@ const MermaidRenderer = dynamic(() => import('./MermaidRenderer'), {
   ),
 });
 
+const KaTeXStyles = dynamic(() => import('./KaTeXStyles'), { ssr: false });
+
 interface MarkdownRendererProps {
   /** Markdown content to render (may contain LaTeX) */
   content: string;
@@ -68,7 +70,7 @@ const useMarkdownComponents = (
   useMemo(
     () => ({
       p: ({ children }: { children?: React.ReactNode }) => (
-        <div className="mbe-4 last:mbe-0 leading-relaxed" dir="auto">
+        <div className="mbe-4 leading-relaxed last:mbe-0" dir="auto">
           {children}
         </div>
       ),
@@ -170,7 +172,12 @@ const MarkdownRenderer = ({ content }: MarkdownRendererProps) => {
     [content, remarkPlugins, rehypePlugins, components]
   );
 
-  return rendered;
+  return (
+    <>
+      {globalSettings.enableLatex && <KaTeXStyles />}
+      {rendered}
+    </>
+  );
 };
 
 export default React.memo(MarkdownRenderer);

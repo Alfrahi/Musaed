@@ -11,9 +11,9 @@ use crate::payloads::{BackendError, ChatMessage, ChatOptions, OllamaOptions};
 use crate::rate_limiter::RATE_LIMITER;
 use crate::shared::{
     acquire_global_permit, ollama_endpoint, request_cache_try_insert, retry_with_backoff,
-    ABORT_HANDLES, CONCURRENT_SEMAPHORE, HTTP_CLIENT, INITIAL_REQUEST_TIMEOUT_SECS,
-    MAX_TOTAL_IMAGE_SIZE_BYTES, MAX_TOTAL_MESSAGE_CONTENT_SIZE, REQUEST_CACHE,
-    STREAM_ABSOLUTE_TIMEOUT_SECS, STREAM_IDLE_TIMEOUT_SECS,
+    AbortHandleGuard, AbortHandleRegistry, ABORT_HANDLES, CONCURRENT_SEMAPHORE, HTTP_CLIENT,
+    INITIAL_REQUEST_TIMEOUT_SECS, MAX_TOTAL_IMAGE_SIZE_BYTES, MAX_TOTAL_MESSAGE_CONTENT_SIZE,
+    REQUEST_CACHE, STREAM_ABSOLUTE_TIMEOUT_SECS, STREAM_IDLE_TIMEOUT_SECS,
 };
 use crate::validation::{
     is_valid_model_name, is_valid_request_id, validate_chat_message, validate_chat_options,
@@ -98,6 +98,8 @@ impl OllamaChatService {
 
         let cancel_token = Arc::new(CancellationToken::new());
         ABORT_HANDLES.insert(req.request_id.clone(), cancel_token.clone());
+        let abort_cleanup =
+            AbortHandleGuard::new(req.request_id.clone(), AbortHandleRegistry::Chat);
 
         // Cancelling drops the request, any retry backoff, or an in-flight
         // error-body read. Returning also drops both semaphore permits.
@@ -119,6 +121,10 @@ impl OllamaChatService {
         tokio::spawn(async move {
             let _permit = permit;
             let _global = _global_permit;
+            // Unconditionally drops the abort handle at task exit, including
+            // the panic-unwind path where the explicit removal below is not
+            // reached.
+            let _abort_cleanup = abort_cleanup;
 
             tracing::debug!("Starting streaming for request_id: {}", request_id);
 
@@ -148,6 +154,13 @@ impl OllamaChatService {
                     &BackendError::new(error_codes::STREAM_TIMEOUT, "Chat stream timed out")
                         .with_request_id(request_id.clone()),
                 );
+            }
+
+            // A stream that ends without a first token never consumed the
+            // start-time entry (no first-token or error event); release it so
+            // the metrics map cannot accumulate dead request ids.
+            if token_count == 0 {
+                crate::metrics::abandon_chat(&request_id);
             }
 
             tracing::info!(

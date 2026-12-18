@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import dynamic from 'next/dynamic';
 import Image from 'next/image';
 import { useIsHydrated, useActiveModal, useOpenModal, useCloseModal } from '@/store/hooks';
-import { useGlobalSettings } from '@/store/settings-store';
+import { useLanguage } from '@/store/settings-store';
 import { Sliders, Library } from 'lucide-react';
 import { AnimatePresence } from 'framer-motion';
 import { useTranslation } from '@/lib/i18n';
@@ -138,7 +138,7 @@ export const AppHeader = ({
 );
 
 const HomeClient = () => {
-  const globalSettings = useGlobalSettings();
+  const language = useLanguage();
   const isHydrated = useIsHydrated();
   const activeModal = useActiveModal();
   const openModal = useOpenModal();
@@ -146,7 +146,7 @@ const HomeClient = () => {
   const { initializeApp } = useAppInitialization();
   const { reconnect } = useOllamaConnection();
   const [mounted, setMounted] = useState(false);
-  const { t, isRtl } = useTranslation(globalSettings.language);
+  const { t, isRtl } = useTranslation(language);
 
   useTauriEvents();
   useAbortStreamsOnUnmount();

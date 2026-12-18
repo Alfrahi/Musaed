@@ -43,6 +43,11 @@ describe('deriveProjectStatus', () => {
       expect(result.status).toBe('error');
     });
 
+    it('returns "cancelled" when phase is "cancelled"', () => {
+      const result = deriveProjectStatus(makeProgress('cancelled'), baseProject);
+      expect(result.status).toBe('cancelled');
+    });
+
     it('returns "indexing" for any active phase', () => {
       const activePhases: IndexProgress['phase'][] = [
         'discoveringFiles',

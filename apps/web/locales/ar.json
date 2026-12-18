@@ -206,6 +206,7 @@
     "noProjects": "لا توجد مشاريع مضافة حالياً",
     "indexed": "تمت الفهرسة",
     "error": "خطأ",
+    "cancelled": "تم الإلغاء",
     "indexSummaryFiles": "{added} جديد · {modified} معدّل · {deleted} محذوف · {unchanged} دون تغيير",
     "indexSummarySkipped": "تم تخطي {count} ملف (غير UTF-8 أو غير قابل للقراءة)",
     "chunks": "{count, plural, =0 {لا توجد مقاطع} one {مقطع واحد} two {مقطعان} few {# مقاطع} many {# مقطعاً} other {# مقطع}}",
@@ -222,7 +223,8 @@
       "embeddingChunks": "جاري توليد التضمينات...",
       "storingChunks": "جاري حفظ البيانات...",
       "completed": "اكتملت العملية بنجاح",
-      "failed": "فشلت عملية الفهرسة"
+      "failed": "فشلت عملية الفهرسة",
+      "cancelled": "تم الإلغاء"
     },
     "retryMessages": {
       "retryAttempt": "محاولة {attempt} من {max}",
@@ -358,6 +360,7 @@
     "invalidRequest": "طلب غير صالح: {message}",
     "backendError": "خطأ: {message}",
     "messageSaveFailed": "تعذر حفظ الرسالة في السجل",
+    "streamStalled": "توقف الرد بشكل غير متوقع. حاول مرة أخرى.",
     "modelPullFailed": "فشل تنزيل النموذج"
   },
   "a11y": {

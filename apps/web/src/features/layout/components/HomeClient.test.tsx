@@ -19,6 +19,7 @@ vi.mock('@/store/settings-store', () => {
   return {
     useSettingsStore,
     useGlobalSettings: () => state.globalSettings,
+    useLanguage: () => state.globalSettings.language,
     useSidebarCollapsed: () => state.globalSettings.sidebarCollapsed,
     useSetGlobalSettings: () => vi.fn(),
   };

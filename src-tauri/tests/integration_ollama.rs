@@ -746,6 +746,58 @@ async fn abort_handles_cleanup_after_stream_completes() {
     );
 }
 
+// A stream can end without ever producing a parseable token (for example, an
+// empty NDJSON body). The command path registered a chat-start time before the
+// request was accepted; the spawned stream task must release that entry even
+// though neither a first-token nor an error event consumed it.
+#[tokio::test]
+async fn zero_token_stream_releases_the_pending_chat_start_metric() {
+    let _guard = setup().await;
+    let mut server = mockito::Server::new_async().await;
+    let _mock = server
+        .mock("POST", "/api/chat")
+        .with_status(200)
+        .with_header("content-type", "application/x-ndjson")
+        .with_body("\n")
+        .create_async()
+        .await;
+
+    let snapshot_before = musaed_lib::metrics::cmd_metrics_snapshot();
+    let baseline_count = snapshot_before.data.unwrap().chat_latency.count;
+
+    let req_id = "zero-token-metrics-cleanup";
+    musaed_lib::metrics::begin_chat(req_id);
+
+    let result = OllamaChatService
+        .chat(chat_req(&mock_base_url(&server), req_id))
+        .await;
+    assert!(result.is_ok(), "accepted empty stream should not error");
+
+    // The service returns after spawning the stream task; wait for its
+    // registry cleanup so the metric assertion observes the task's exit path.
+    for _ in 0..100 {
+        if !ABORT_HANDLES.contains_key(req_id) && !REQUEST_CACHE.contains_key(req_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !ABORT_HANDLES.contains_key(req_id),
+        "zero-token stream must remove its abort handle"
+    );
+    assert!(
+        !REQUEST_CACHE.contains_key(req_id),
+        "zero-token stream must remove its request-cache entry"
+    );
+
+    let snapshot_after = musaed_lib::metrics::cmd_metrics_snapshot();
+    assert_eq!(
+        snapshot_after.data.unwrap().chat_latency.count,
+        baseline_count,
+        "a stream with no first token must not leave a pending start entry"
+    );
+}
+
 // ── streaming: empty lines are skipped ──────────────────────────
 
 #[tokio::test]

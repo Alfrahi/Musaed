@@ -66,7 +66,8 @@ export type { MigrationFn as StoreMigrationFn, MigrationResult } from '@/lib/mig
 // Connection management - shared Ollama connection manager
 export {
   OllamaConnectionManager,
-  getConnectionManager,
+  acquireOllamaConnectionManager,
+  releaseOllamaConnectionManager,
   ConnectionState,
   type OllamaHealth,
   type ConnectionManagerConfig,

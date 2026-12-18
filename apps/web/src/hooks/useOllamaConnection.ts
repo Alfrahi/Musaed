@@ -5,22 +5,24 @@ import {
   type OllamaConnectionManager,
   ConnectionState,
   type OllamaHealth,
-  getConnectionManager,
+  acquireOllamaConnectionManager,
+  releaseOllamaConnectionManager,
 } from '@/lib';
-import { useSettingsStore } from '@/store/settings-store';
+import { useOllamaUrl } from '@/store/settings-store';
 import { useSetOllamaConnected } from '@/store/ui-store';
 import { checkIsTauri, ollamaApi } from '@/lib/ipc';
 
 /**
  * Hook to manage and monitor the connection state with the local Ollama server.
- * It initializes an {@link OllamaConnectionManager} and keeps it in sync with
- * the global settings' `ollamaUrl`. It also updates the global connected state.
+ * It subscribes to the shared {@link OllamaConnectionManager} so every mounted
+ * consumer observes one health poller, keeps that poller aligned with the
+ * global settings' `ollamaUrl`, and updates the global connected state.
  *
  * @returns An object containing the current connection state, health info, booleans,
  * and action callbacks.
  */
 export function useOllamaConnection() {
-  const { globalSettings } = useSettingsStore();
+  const ollamaUrl = useOllamaUrl();
   const setOllamaConnected = useSetOllamaConnected();
   const [connectionState, setConnectionState] = useState<ConnectionState>(
     ConnectionState.DISCONNECTED
@@ -41,8 +43,8 @@ export function useOllamaConnection() {
         }
       : undefined;
 
-    const connectionManager = getConnectionManager({
-      baseUrl: globalSettings.ollamaUrl,
+    const connectionManager = acquireOllamaConnectionManager({
+      baseUrl: ollamaUrl,
       healthCheckIntervalMs: 30000,
       healthCheck,
     });
@@ -55,15 +57,13 @@ export function useOllamaConnection() {
       setOllamaConnected(state === ConnectionState.CONNECTED);
     });
 
-    connectionManager.startHealthChecks();
-
     return () => {
       unsubscribe();
-      connectionManager.stopHealthChecks();
+      releaseOllamaConnectionManager(connectionManager);
       // Reset stale CONNECTING state if unmounted mid-reconnect
       setConnectionState(ConnectionState.DISCONNECTED);
     };
-  }, [globalSettings.ollamaUrl, setOllamaConnected]);
+  }, [ollamaUrl, setOllamaConnected]);
 
   /**
    * Triggers a one-off manual health check and returns the result.

@@ -29,6 +29,7 @@ pub enum ProjectStatus {
     Indexing,
     Ready,
     Error,
+    Cancelled,
 }
 
 impl ProjectStatus {
@@ -38,6 +39,7 @@ impl ProjectStatus {
             ProjectStatus::Indexing => "indexing",
             ProjectStatus::Ready => "ready",
             ProjectStatus::Error => "error",
+            ProjectStatus::Cancelled => "cancelled",
         }
     }
 }
@@ -66,6 +68,7 @@ pub enum IndexPhase {
     StoringChunks,
     Completed,
     Failed,
+    Cancelled,
 }
 
 /// Per-run indexing outcome counters, attached to the completion event so the

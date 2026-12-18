@@ -10,6 +10,11 @@ import { useTranslation } from '@/lib/i18n';
 import { Button } from '@/components/ui/button';
 
 interface FileBrowserProps {
+  /** Project whose indexed files are browsed. Falls back to the active
+   *  project only for callers that intentionally browse the active project
+   *  (e.g. the citation source viewer); a project card always passes its own
+   *  id so a non-selected card does not bind to the wrong project. */
+  projectId?: string;
   onFileSelect?: (filePath: string) => void;
 }
 
@@ -74,8 +79,9 @@ const TreeNodes = ({
   </>
 );
 
-const FileBrowser = ({ onFileSelect }: FileBrowserProps) => {
+const FileBrowser = ({ projectId, onFileSelect }: FileBrowserProps) => {
   const activeProject = useActiveRagProject();
+  const targetProjectId = projectId ?? activeProject?.id;
   const { files, isLoading, errorMessage, fetchIndexedFiles, buildFileTree } = useRagFileBrowser();
   const language = useLanguage();
   const { t } = useTranslation(language);
@@ -87,14 +93,14 @@ const FileBrowser = ({ onFileSelect }: FileBrowserProps) => {
   }, [files, buildFileTree]);
 
   useEffect(() => {
-    if (activeProject?.id) {
-      fetchIndexedFiles(activeProject.id);
+    if (targetProjectId) {
+      fetchIndexedFiles(targetProjectId);
     }
-  }, [activeProject?.id, fetchIndexedFiles]);
+  }, [targetProjectId, fetchIndexedFiles]);
 
   const handleRefresh = () => {
-    if (activeProject?.id) {
-      fetchIndexedFiles(activeProject.id);
+    if (targetProjectId) {
+      fetchIndexedFiles(targetProjectId);
     }
   };
 
@@ -120,7 +126,7 @@ const FileBrowser = ({ onFileSelect }: FileBrowserProps) => {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="border-be flex items-center justify-between p-2">
+      <div className="flex items-center justify-between border-be p-2">
         <h3 className="text-body font-medium">{t('rag.indexedFiles')}</h3>
         <Button
           variant="ghost"

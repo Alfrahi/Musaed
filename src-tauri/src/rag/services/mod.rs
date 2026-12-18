@@ -22,6 +22,7 @@ use crate::rag::validation::{
     rag_validation_error, validate_assemble_context, validate_project_id,
 };
 use crate::rate_limiter::RATE_LIMITER;
+use crate::shared::{AbortHandleGuard, AbortHandleRegistry};
 use tauri::{Emitter, Runtime};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -214,6 +215,8 @@ async fn run_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<b
         existing.cancel();
     }
     crate::shared::RAG_INDEX_ABORT_HANDLES.insert(req.project_id.clone(), cancel_token.clone());
+    let _abort_cleanup =
+        AbortHandleGuard::new(req.project_id.clone(), AbortHandleRegistry::RagIndex);
 
     // Retry loop for transient failures (Ollama timeout, DB lock, etc.)
     let mut last_error = String::new();
@@ -317,6 +320,19 @@ async fn run_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<b
     }
 
     crate::shared::RAG_INDEX_ABORT_HANDLES.remove(&req.project_id);
+
+    // A user-initiated cancellation is not reported as a command error: the
+    // pipeline has already emitted the distinct `cancelled` progress phase and
+    // recorded the terminal status. Returning a non-error response keeps the
+    // default IPC error toast (and the retry affordance) out of the UI.
+    if cancel_token.is_cancelled() {
+        return ApiResponse {
+            success: true,
+            data: Some(false),
+            error: None,
+        };
+    }
+
     let index_event = IndexError {
         project_id: req.project_id.clone(),
         message: last_error.clone(),

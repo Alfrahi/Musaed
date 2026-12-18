@@ -1,6 +1,6 @@
 'use client';
 
-import { memo, useState, useEffect } from 'react';
+import { memo, useState } from 'react';
 import {
   FolderOpen,
   Trash2,
@@ -15,11 +15,9 @@ import { cn } from '@/lib/utils';
 import { IndexingProgress } from './IndexingProgress';
 import { RagExplorer } from './RagExplorer';
 import { ProjectSettings } from './ProjectSettings';
-import type { RagProject, IndexProgress as IndexProgressType } from '@musaed/contracts';
-import { listen } from '@/lib/ipc';
-import { IndexProgressSchema } from '@musaed/contracts';
+import type { RagProject } from '@musaed/contracts';
 import { truncateFilePath } from '../utils/project-helpers';
-import { useSettingsStore, useRagIndexSummaries } from '@/store';
+import { useSettingsStore, useRagIndexSummaries, useRagIndexProgress } from '@/store';
 import { useTranslation } from '@/lib/i18n';
 import { Button } from '@/components/ui/button';
 import ModalLayout from '@/components/ui/ModalLayout';
@@ -35,27 +33,6 @@ interface ProjectCardProps {
   onRemove: () => void;
 }
 
-function useProjectIndexProgress(projectId: string) {
-  const [indexProgress, setIndexProgress] = useState<IndexProgressType | null>(null);
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    const setup = async () => {
-      unlisten = await listen<IndexProgressType>(
-        'rag-index-progress',
-        (payload) => {
-          if (payload.projectId === projectId) setIndexProgress(payload);
-        },
-        IndexProgressSchema
-      );
-    };
-    setup();
-    return () => {
-      unlisten?.();
-    };
-  }, [projectId]);
-  return indexProgress;
-}
-
 const ProjectCard = ({
   project,
   isActive,
@@ -67,7 +44,7 @@ const ProjectCard = ({
   onRemove,
 }: ProjectCardProps) => {
   const isIndexing = project.status === 'indexing';
-  const indexProgress = useProjectIndexProgress(project.id);
+  const indexProgress = useRagIndexProgress(project.id);
   const language = useSettingsStore((s) => s.globalSettings.language);
   const { t } = useTranslation(language);
   const [isExplorerOpen, setIsExplorerOpen] = useState(false);
@@ -87,9 +64,12 @@ const ProjectCard = ({
     >
       <ProjectHeader project={project} isActive={isActive} onSelect={onSelect} t={t} />
       <ProjectStats project={project} t={t} />
-      {isIndexing && indexProgress && (
-        <IndexingProgress progress={indexProgress} onAbort={onAbort} onRetry={onRetry} />
-      )}
+      {indexProgress &&
+        (isIndexing ||
+          project.status === 'cancelled' ||
+          (project.status === 'error' && indexProgress.phase === 'failed')) && (
+          <IndexingProgress progress={indexProgress} onAbort={onAbort} onRetry={onRetry} />
+        )}
       <ProjectActions
         project={project}
         isIndexing={isIndexing}
@@ -113,10 +93,9 @@ const ProjectCard = ({
 
       {isSettingsOpen && (
         <SettingsModal
-          project={project}
+          projectId={project.id}
           onClose={() => setIsSettingsOpen(false)}
           titleId="rag-settings-title"
-          t={t}
         />
       )}
     </div>
@@ -191,6 +170,7 @@ const ProjectStats = ({
         )}
         {project.status === 'ready' && <span className="text-green-500">{t('rag.indexed')}</span>}
         {project.status === 'error' && <span className="text-red-500">{t('rag.error')}</span>}
+        {project.status === 'cancelled' && <span>{t('rag.cancelled')}</span>}
       </div>
       {indexSummary && (
         <div className="flex flex-col gap-0.5">
@@ -308,7 +288,7 @@ const ProjectActions = ({
         'transition-opacity'
       )}
     >
-      {!isIndexing && project.status === 'idle' && (
+      {!isIndexing && (project.status === 'idle' || project.status === 'cancelled') && (
         <button
           onClick={(e) => {
             e.stopPropagation();
@@ -380,7 +360,7 @@ type ExplorerModalProps = {
 const ExplorerModal = ({ project, onClose, titleId, t }: ExplorerModalProps) => (
   <ModalLayout isOpen onClose={onClose} titleId={titleId} maxWidth="max-w-4xl" className="h-[80vh]">
     <div className="flex h-full flex-col">
-      <div className="border-sidebar-border border-be flex shrink-0 items-center justify-between px-4 py-3">
+      <div className="border-sidebar-border flex shrink-0 items-center justify-between border-be px-4 py-3">
         <h2 id={titleId} className="text-heading font-medium">
           {project.name}
         </h2>
@@ -389,21 +369,20 @@ const ExplorerModal = ({ project, onClose, titleId, t }: ExplorerModalProps) => 
         </Button>
       </div>
       <div className="flex-1 overflow-hidden">
-        <RagExplorer />
+        <RagExplorer projectId={project.id} />
       </div>
     </div>
   </ModalLayout>
 );
 
 type SettingsModalProps = {
-  project: RagProject;
+  projectId: string;
   onClose: () => void;
   titleId: string;
-  t: (key: string) => string;
 };
 
-const SettingsModal = ({ project: _project, onClose, titleId, t: _t }: SettingsModalProps) => (
+const SettingsModal = ({ projectId, onClose, titleId }: SettingsModalProps) => (
   <ModalLayout isOpen onClose={onClose} titleId={titleId} maxWidth="max-w-2xl" className="h-[70vh]">
-    <ProjectSettings onClose={onClose} titleId={titleId} />
+    <ProjectSettings projectId={projectId} onClose={onClose} titleId={titleId} />
   </ModalLayout>
 );

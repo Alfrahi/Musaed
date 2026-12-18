@@ -10,6 +10,9 @@ import type { ChunkRecord } from '@musaed/contracts';
 import { logger } from '@/lib/logger';
 
 interface FileChunkViewerProps {
+  /** Project whose chunks are shown. Falls back to the active project only
+   *  for citation-style callers; a project-card explorer passes its own id. */
+  projectId?: string;
   filePath: string;
   /** When provided, the viewer scrolls the chunk overlapping this 1-based
    *  line into view on mount. Used by `MessageBubble` citation buttons which
@@ -67,8 +70,9 @@ const ChunkCard = ({
   </div>
 );
 
-const FileChunkViewer = ({ filePath, targetStartLine }: FileChunkViewerProps) => {
+const FileChunkViewer = ({ projectId, filePath, targetStartLine }: FileChunkViewerProps) => {
   const activeProject = useActiveRagProject();
+  const targetProjectId = projectId ?? activeProject?.id;
   const { fetchFileChunks } = useRagFileBrowser();
   const { t } = useTranslation(useLanguage());
   const [chunks, setChunks] = useState<ChunkRecord[]>([]);
@@ -76,12 +80,12 @@ const FileChunkViewer = ({ filePath, targetStartLine }: FileChunkViewerProps) =>
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!activeProject?.id || !filePath) return;
+    if (!targetProjectId || !filePath) return;
 
     setIsLoading(true);
     setErrorMessage(null);
 
-    fetchFileChunks(activeProject.id, filePath)
+    fetchFileChunks(targetProjectId, filePath)
       .then((data) => {
         setChunks(data || []);
       })
@@ -92,7 +96,7 @@ const FileChunkViewer = ({ filePath, targetStartLine }: FileChunkViewerProps) =>
       .finally(() => {
         setIsLoading(false);
       });
-  }, [activeProject?.id, filePath, fetchFileChunks]);
+  }, [targetProjectId, filePath, fetchFileChunks]);
 
   // Ref callback fired by the ChunkCard that overlaps `targetStartLine`.
   // Stable across renders — recreated only when the target line changes —
@@ -127,7 +131,7 @@ const FileChunkViewer = ({ filePath, targetStartLine }: FileChunkViewerProps) =>
 
   return (
     <div className="flex h-full flex-col">
-      <div className="border-be flex items-center justify-between p-2">
+      <div className="flex items-center justify-between border-be p-2">
         <h3 className="text-body truncate font-medium">
           {t('rag.chunksForFile')} {filePath}
         </h3>

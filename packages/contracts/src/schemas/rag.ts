@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 // RAG related schemas (types are defined in types/rag.ts)
-export const ProjectStatusSchema = z.enum(['idle', 'indexing', 'ready', 'error']);
+export const ProjectStatusSchema = z.enum(['idle', 'indexing', 'ready', 'error', 'cancelled']);
 export const IndexPhaseSchema = z.enum([
   'discoveringFiles',
   'diffingFiles',
@@ -12,6 +12,7 @@ export const IndexPhaseSchema = z.enum([
   'storingChunks',
   'completed',
   'failed',
+  'cancelled',
 ]);
 export const RagProjectSchema = z.object({
   id: z.string(),

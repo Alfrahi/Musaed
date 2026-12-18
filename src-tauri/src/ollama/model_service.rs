@@ -17,8 +17,9 @@ use crate::ollama::pull_stream::process_pull_stream;
 use crate::payloads::{BackendError, ModelValidation, OllamaModel, PullStreamError};
 use crate::rate_limiter::RATE_LIMITER;
 use crate::shared::{
-    acquire_global_permit, ollama_endpoint, retry_with_backoff, EVENT_PULL_ERROR, FAST_HTTP_CLIENT,
-    HTTP_CLIENT, PULL_ABORT_HANDLES, PULL_ABSOLUTE_TIMEOUT_SECS,
+    acquire_global_permit, ollama_endpoint, retry_with_backoff, AbortHandleGuard,
+    AbortHandleRegistry, EVENT_PULL_ERROR, FAST_HTTP_CLIENT, HTTP_CLIENT, PULL_ABORT_HANDLES,
+    PULL_ABSOLUTE_TIMEOUT_SECS,
 };
 use crate::validation::is_valid_model_name;
 use serde_json::json;
@@ -280,12 +281,17 @@ impl ModelService {
 
         let cancel_token = Arc::new(CancellationToken::new());
         PULL_ABORT_HANDLES.insert(req.name.clone(), cancel_token.clone());
+        let abort_cleanup = AbortHandleGuard::new(req.name.clone(), AbortHandleRegistry::Pull);
 
         let app = req.app.clone();
         let name = req.name.clone();
 
         tokio::spawn(async move {
             let _global = _global_permit;
+            // Unconditionally drops the abort handle at task exit, including
+            // the panic-unwind path where the explicit removal below is not
+            // reached.
+            let _abort_cleanup = abort_cleanup;
             let pull_start = Instant::now();
 
             let pull_result =

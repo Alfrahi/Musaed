@@ -31,6 +31,7 @@ pub(super) fn row_to_project(row: &Row<'_>) -> Result<RagProject, rusqlite::Erro
             "ready" => Some(ProjectStatus::Ready),
             "error" => Some(ProjectStatus::Error),
             "idle" => Some(ProjectStatus::Idle),
+            "cancelled" => Some(ProjectStatus::Cancelled),
             _ => None,
         })
         .unwrap_or_else(|| {

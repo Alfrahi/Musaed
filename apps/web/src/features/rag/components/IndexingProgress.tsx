@@ -22,6 +22,7 @@ export const IndexingProgress = ({ progress, onAbort, onRetry }: IndexingProgres
   const label = t(`rag.indexPhase.${progress.phase}`, { defaultValue: progress.phase });
   const isFailed = progress.phase === 'failed';
   const isCompleted = progress.phase === 'completed';
+  const isCancelled = progress.phase === 'cancelled';
   const isRetrying =
     progress.phase === 'discoveringFiles' && progress.current > 0 && progress.total === 3;
   const retryAttempt = activeProject?.retryAttempts ?? 0;
@@ -54,7 +55,7 @@ export const IndexingProgress = ({ progress, onAbort, onRetry }: IndexingProgres
               {t('rag.retry')}
             </Button>
           )}
-          {!isCompleted && !isFailed && !showRetryButton && (
+          {!isCompleted && !isFailed && !isCancelled && !showRetryButton && (
             <Button
               variant="ghost"
               size="sm"
@@ -74,7 +75,13 @@ export const IndexingProgress = ({ progress, onAbort, onRetry }: IndexingProgres
         <div
           className={cn(
             'duration-slow h-full rounded-full transition-all',
-            isFailed ? 'bg-red-500' : isCompleted ? 'bg-green-500' : 'bg-primary'
+            isFailed
+              ? 'bg-red-500'
+              : isCompleted
+                ? 'bg-green-500'
+                : isCancelled
+                  ? 'bg-muted-foreground'
+                  : 'bg-primary'
           )}
           style={{ width: `${percentage}%` }}
         />

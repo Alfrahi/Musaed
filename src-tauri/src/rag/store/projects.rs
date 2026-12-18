@@ -208,7 +208,7 @@ pub(super) async fn set_embedding_dimension(
     Ok(())
 }
 
-/// Set the project status (idle, indexing, ready, error).
+/// Set the project status (idle, indexing, ready, error, cancelled).
 pub(super) async fn set_status(
     store: &super::RagStore,
     id: &str,

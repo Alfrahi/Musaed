@@ -555,10 +555,14 @@ async fn test_cancel_indexing_mid_pipeline() {
         "project must not be stuck in Indexing after cancel"
     );
     if result.is_err() {
+        assert!(
+            matches!(result, Err(RagError::Cancelled(_))),
+            "a cancelled run must fail with the cancellation error, got {result:?}"
+        );
         assert_eq!(
             status,
-            ProjectStatus::Error,
-            "cancelled run must leave status Error, got {status:?}"
+            ProjectStatus::Cancelled,
+            "cancelled run must leave status Cancelled, got {status:?}"
         );
     }
 }
@@ -1708,7 +1712,7 @@ async fn test_embedder_rejects_zero_length_batch_without_known_dimension() {
 
     let mut embedder = OllamaEmbedder::new(&mock_url(&server), "test-model");
     let result = embedder
-        .embed_chunks(vec!["a".to_string(), "b".to_string()], None)
+        .embed_chunks(vec!["a".to_string(), "b".to_string()], None, None)
         .await;
 
     let err = result.expect_err("zero-length vectors must be rejected");

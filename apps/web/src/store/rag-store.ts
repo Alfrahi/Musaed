@@ -25,6 +25,13 @@ export interface RagState {
    */
   indexSummaries: Record<string, IndexSummary>;
 
+  /**
+   * Latest indexing-progress payload per project, fed by the one global
+   * `rag-index-progress` listener. Transient — excluded from `partialize`
+   * because it describes the current/last run, not durable project state.
+   */
+  indexProgress: Record<string, IndexProgress>;
+
   // Actions
   setProjects: (projects: RagProject[]) => void;
   addProject: (project: RagProject) => void;
@@ -43,6 +50,7 @@ const initialState = {
   projectIds: [] as string[],
   activeProjectId: null as string | null,
   indexSummaries: {} as Record<string, IndexSummary>,
+  indexProgress: {} as Record<string, IndexProgress>,
 };
 
 export const useRagStore = createWithEqualityFn<RagState>()(
@@ -71,11 +79,13 @@ export const useRagStore = createWithEqualityFn<RagState>()(
         set((state: RagState) => {
           const { [projectId]: _, ...rest } = state.projects;
           const { [projectId]: _summary, ...restSummaries } = state.indexSummaries;
+          const { [projectId]: _progress, ...restProgress } = state.indexProgress;
           return {
             projects: rest,
             projectIds: state.projectIds.filter((id: string) => id !== projectId),
             activeProjectId: state.activeProjectId === projectId ? null : state.activeProjectId,
             indexSummaries: restSummaries,
+            indexProgress: restProgress,
           };
         }),
 
@@ -105,6 +115,7 @@ export const useRagStore = createWithEqualityFn<RagState>()(
           if (!existing) return state;
 
           const { status, retryAttempts, lastError } = deriveProjectStatus(progress, existing);
+          const { [projectId]: _progress, ...remainingProgress } = state.indexProgress;
 
           return {
             projects: {
@@ -116,6 +127,10 @@ export const useRagStore = createWithEqualityFn<RagState>()(
                 lastError,
               },
             },
+            indexProgress:
+              progress === null
+                ? remainingProgress
+                : { ...state.indexProgress, [projectId]: progress },
           };
         }),
 
@@ -187,5 +202,7 @@ export const useActiveRagProject = () => {
   return activeProjectId ? projects[activeProjectId] : null;
 };
 export const useSetRagIndexProgress = () => useRagStore((state) => state.setIndexProgress);
+export const useRagIndexProgress = (projectId: string) =>
+  useRagStore((state) => state.indexProgress[projectId] ?? null);
 export const useRagIndexSummaries = () => useRagStore((state) => state.indexSummaries);
 export const useSetRagIndexSummary = () => useRagStore((state) => state.setIndexSummary);

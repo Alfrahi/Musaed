@@ -132,15 +132,18 @@ pub struct IndexOptions<'a> {
 /// It walks the project directory, diffs against tracked files, chunks new/modified
 /// files, generates embeddings via Ollama, and stores everything in SQLite.
 ///
-/// On failure (including cancellation), the project status is set to `Error` so the
-/// UI can offer a retry. Without this, a cancelled or failed index would leave the
-/// project stuck in `Indexing` status permanently.
+/// On a real failure, the project status is set to `Error` and a `Failed`
+/// progress phase is emitted so the UI can offer a retry. A user-initiated
+/// cancellation is not a failure: it is recorded as `Cancelled` and emitted as
+/// the distinct `Cancelled` phase. Without terminal marking, a cancelled or
+/// failed index would leave the project stuck in `Indexing` status.
 pub async fn index_project<R: tauri::Runtime>(
     store: Arc<RwLock<RagStore>>,
     opts: IndexOptions<'_>,
     cancel_token: Arc<CancellationToken>,
     app_handle: tauri::AppHandle<R>,
 ) -> RagResult<()> {
+    let terminal_handle = app_handle.clone();
     let ctx = PhaseContext {
         store,
         cancel_token,
@@ -164,18 +167,40 @@ pub async fn index_project<R: tauri::Runtime>(
     let store_clone = Arc::clone(&ctx.store);
     let project_id_clone = ctx.project_id.to_string();
 
-    // Run the pipeline; on any error (including cancellation), mark the project
-    // as Error so the UI can surface a retry affordance instead of leaving the
-    // project stuck in Indexing forever.
+    // Run the pipeline; on failure, mark the project's terminal state so the
+    // UI can distinguish a user cancellation from a retryable failure instead
+    // of leaving the project stuck in Indexing forever.
     let result = run_pipeline(ctx).await;
     if let Err(ref e) = result {
+        let (status, phase) = if matches!(e, RagError::Cancelled(_)) {
+            (ProjectStatus::Cancelled, IndexPhase::Cancelled)
+        } else {
+            (ProjectStatus::Error, IndexPhase::Failed)
+        };
         tracing::warn!(
             project_id = %project_id_clone,
             error = %e,
-            "Indexing pipeline failed — marking project as Error"
+            status = status.as_str(),
+            "Indexing pipeline reached a terminal state"
         );
-        if let Ok(s) = store_clone.try_write() {
-            let _ = s.set_status(&project_id_clone, &ProjectStatus::Error).await;
+        emit_progress(
+            &terminal_handle,
+            &project_id_clone,
+            phase,
+            0,
+            0,
+            e.to_string(),
+        );
+        // The pipeline has returned, so all phase guards are dropped. Waiting
+        // for the writer here is deliberate: a dropped `try_write` would leave
+        // the terminal status unwritten.
+        let s = store_clone.write().await;
+        if let Err(status_err) = s.set_status(&project_id_clone, &status).await {
+            tracing::error!(
+                project_id = %project_id_clone,
+                error = %status_err,
+                "Failed to record the indexing terminal status"
+            );
         }
     }
 
@@ -648,6 +673,7 @@ async fn phase_embed<R: tauri::Runtime>(
                     ),
                 );
             })),
+            Some(&ctx.cancel_token),
         )
         .await?;
 

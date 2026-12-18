@@ -38,7 +38,9 @@ export function deriveProjectStatus(
       ? 'ready'
       : progress.phase === 'failed'
         ? 'error'
-        : 'indexing'
+        : progress.phase === 'cancelled'
+          ? 'cancelled'
+          : 'indexing'
     : existing.status;
 
   return { status, retryAttempts, lastError };

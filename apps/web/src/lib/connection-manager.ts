@@ -113,6 +113,53 @@ export class OllamaConnectionManager {
   }
 }
 
-export const getConnectionManager = (config: ConnectionManagerConfig) => {
-  return new OllamaConnectionManager(config);
+/**
+ * Shared health-poll manager.
+ *
+ * Every mounted consumer needs the same Ollama health state, but each manager
+ * owns an interval. This module-scoped instance (with a mount count) lets all
+ * consumers subscribe to one poller: a manual reconnect or URL change is
+ * observed by every subscriber, and the interval runs only while at least one
+ * consumer is mounted.
+ */
+let sharedConnectionManager: OllamaConnectionManager | null = null;
+let sharedConnectionBaseUrl: string | null = null;
+let sharedConnectionRefCount = 0;
+
+/**
+ * Returns the process-wide manager for `config.baseUrl`, creating it on first
+ * use and replacing it when the base URL changes. Health polling is started
+ * immediately and reference-counted; call
+ * {@link releaseOllamaConnectionManager} from the consumer's cleanup.
+ */
+export const acquireOllamaConnectionManager = (
+  config: ConnectionManagerConfig
+): OllamaConnectionManager => {
+  if (sharedConnectionManager === null || sharedConnectionBaseUrl !== config.baseUrl) {
+    sharedConnectionManager?.stopHealthChecks();
+    sharedConnectionManager = new OllamaConnectionManager(config);
+    sharedConnectionBaseUrl = config.baseUrl;
+    // A new manager has no prior subscribers; start the count with this
+    // consumer so a stale count from the replaced manager cannot leak.
+    sharedConnectionRefCount = 1;
+    sharedConnectionManager.startHealthChecks();
+    return sharedConnectionManager;
+  }
+
+  sharedConnectionRefCount += 1;
+  sharedConnectionManager.startHealthChecks();
+  return sharedConnectionManager;
+};
+
+/**
+ * Records that a consumer unmounted. The shared interval is stopped when the
+ * last consumer is gone. A stale manager from a previous base URL is ignored
+ * defensively.
+ */
+export const releaseOllamaConnectionManager = (manager: OllamaConnectionManager | null): void => {
+  if (manager === null || manager !== sharedConnectionManager) return;
+  sharedConnectionRefCount = Math.max(0, sharedConnectionRefCount - 1);
+  if (sharedConnectionRefCount === 0) {
+    sharedConnectionManager.stopHealthChecks();
+  }
 };

@@ -6,7 +6,11 @@ import { useRagStore } from '@/store/rag-store';
 import { useModelStore } from '@/store/model-store';
 import { useModelParamsStore } from '@/store/model-params-store';
 // import { useConversationStore } from '@/store/conversation-store'; // persistence moved to Rust
-import { useStreamingStore } from '@/store/streaming-store';
+import {
+  useStreamingStore,
+  setStreamTimeoutHandler,
+  STREAM_INACTIVITY_TIMEOUT_MS,
+} from '@/store/streaming-store';
 import { useMessageStore } from '@/store/message-store';
 import { persistMessage } from '@/lib/message-persistence';
 import { translate } from '@/lib/i18n';
@@ -515,6 +519,28 @@ export function abortActiveStream(
     }
   }
 }
+
+/**
+ * Resolves a stream that has received no token-derived activity for
+ * {@link STREAM_INACTIVITY_TIMEOUT_MS}. The backend's own stream timeout
+ * normally emits a real error first; this local watchdog covers the remaining
+ * failure modes where no terminal event can arrive — in particular a failed
+ * event-listener registration or an orphaned backend stream. Cancelling the
+ * backend request stops a generation that is still running, then the normal
+ * `'error'` teardown flushes and persists whatever the stream produced.
+ */
+setStreamTimeoutHandler((conversationId, requestId) => {
+  logger.warn('Stream stalled; resolving it as an error', {
+    conversationId,
+    requestId,
+    inactivityMs: STREAM_INACTIVITY_TIMEOUT_MS,
+  });
+  cancelBackendRequest(conversationId, requestId);
+  stopStream(conversationId, 'error', requestId);
+
+  const lang = useSettingsStore.getState().globalSettings.language;
+  toast.error(translate('error.streamStalled', lang));
+});
 
 type PersistedStore = {
   persist: { rehydrate: () => Promise<unknown> | unknown };

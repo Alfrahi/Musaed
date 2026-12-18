@@ -4,7 +4,7 @@ import { useEffect, useId, useState } from 'react';
 import { useRagProjects } from '@/features/rag/hooks/useRagProjects';
 import { Loader2, Save, X } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { useActiveRagProject } from '@/store/rag-store';
+import { useRagStore } from '@/store/rag-store';
 import { useLanguage } from '@/store';
 import { ragApi } from '@/lib/ipc';
 import { useTranslation } from '@/lib/i18n';
@@ -12,6 +12,9 @@ import { Button } from '@/components/ui/button';
 import { useEmbeddingModels } from '@/features/library';
 
 interface ProjectSettingsProps {
+  /** Project being edited. The card passes its own id so settings never
+   *  bind to whichever project happens to be selected in the sidebar. */
+  projectId: string;
   onClose: () => void;
   /** id to apply to the visible heading so a wrapping ModalLayout's
    *  `aria-labelledby` resolves to this element. If omitted, an internal
@@ -70,7 +73,7 @@ const ProjectSettingsActions = ({
   isSaving: boolean;
   t: (key: string) => string;
 }) => (
-  <div className="border-bs flex shrink-0 justify-end gap-2 px-4 py-3">
+  <div className="flex shrink-0 justify-end gap-2 border-bs px-4 py-3">
     <Button variant="outline" className="text-body" onClick={onClose}>
       {t('common.cancel')}
     </Button>
@@ -81,47 +84,55 @@ const ProjectSettingsActions = ({
   </div>
 );
 
-const ProjectSettingsForm = ({ onClose }: { onClose: () => void }) => {
+const useProjectRecord = (projectId: string) =>
+  useRagStore((state) => state.projects[projectId] ?? null);
+
+const ProjectSettingsForm = ({
+  project,
+  onClose,
+}: {
+  project: NonNullable<ReturnType<typeof useProjectRecord>>;
+  onClose: () => void;
+}) => {
   const { updateProjectById } = useRagProjects();
-  const activeProject = useActiveRagProject();
   const language = useLanguage();
   const { t } = useTranslation(language);
-  const [name, setName] = useState(activeProject?.name ?? '');
+  const [name, setName] = useState(project?.name ?? '');
   const [ignorePatterns, setIgnorePatterns] = useState('');
-  const [embeddingModel, setEmbeddingModel] = useState(activeProject?.embeddingModel ?? '');
+  const [embeddingModel, setEmbeddingModel] = useState(project?.embeddingModel ?? '');
   const [isSaving, setIsSaving] = useState(false);
   const embeddingModels = useEmbeddingModels();
 
   useEffect(() => {
-    if (activeProject) {
-      setName(activeProject.name);
-      setEmbeddingModel(activeProject.embeddingModel);
-      setIgnorePatterns(activeProject.ignorePatterns.join('\n'));
+    if (project) {
+      setName(project.name);
+      setEmbeddingModel(project.embeddingModel);
+      setIgnorePatterns(project.ignorePatterns.join('\n'));
     }
-  }, [activeProject]);
+  }, [project]);
 
   const handleSave = async () => {
-    if (!activeProject?.id) return;
+    if (!project?.id) return;
     setIsSaving(true);
     try {
       const updates: { name?: string; ignorePatterns?: string[] } = {};
-      if (name !== activeProject.name) updates.name = name;
+      if (name !== project.name) updates.name = name;
 
       const newPatterns = ignorePatterns
         .split('\n')
         .map((p) => p.trim())
         .filter((p) => p.length > 0);
-      if (JSON.stringify(newPatterns) !== JSON.stringify(activeProject.ignorePatterns)) {
+      if (JSON.stringify(newPatterns) !== JSON.stringify(project.ignorePatterns)) {
         updates.ignorePatterns = newPatterns;
       }
 
       if (Object.keys(updates).length > 0) {
-        await updateProjectById(activeProject.id, updates);
+        await updateProjectById(project.id, updates);
         toast.success(t('rag.projectUpdated'));
       }
 
-      if (embeddingModel !== activeProject.embeddingModel) {
-        const success = await ragApi.setEmbeddingModel(activeProject.id, embeddingModel);
+      if (embeddingModel !== project.embeddingModel) {
+        const success = await ragApi.setEmbeddingModel(project.id, embeddingModel);
         if (success) {
           toast.success(t('rag.embeddingModelUpdated'));
         } else {
@@ -173,20 +184,20 @@ const ProjectSettingsForm = ({ onClose }: { onClose: () => void }) => {
   );
 };
 
-const ProjectSettings = ({ onClose, titleId: titleIdProp }: ProjectSettingsProps) => {
-  const activeProject = useActiveRagProject();
+const ProjectSettings = ({ projectId, onClose, titleId: titleIdProp }: ProjectSettingsProps) => {
+  const project = useProjectRecord(projectId);
   const language = useLanguage();
   const { t } = useTranslation(language);
   const generatedTitleId = useId();
   const titleId = titleIdProp ?? generatedTitleId;
 
-  if (!activeProject) {
+  if (!project) {
     return <div className="text-muted-foreground text-body p-4">{t('rag.noActiveProject')}</div>;
   }
 
   return (
     <div className="flex h-full flex-col">
-      <div className="border-be flex shrink-0 items-center justify-between border-zinc-100 px-4 py-3 dark:border-zinc-800">
+      <div className="flex shrink-0 items-center justify-between border-be border-zinc-100 px-4 py-3 dark:border-zinc-800">
         <h2 id={titleId} className="text-heading font-medium">
           {t('rag.projectSettings')}
         </h2>
@@ -199,7 +210,7 @@ const ProjectSettings = ({ onClose, titleId: titleIdProp }: ProjectSettingsProps
           <X className="h-4 w-4" />
         </Button>
       </div>
-      <ProjectSettingsForm onClose={onClose} />
+      <ProjectSettingsForm project={project} onClose={onClose} />
     </div>
   );
 };

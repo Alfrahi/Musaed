@@ -7,6 +7,7 @@ use crate::shared::{acquire_global_permit, ollama_endpoint, retry_with_backoff, 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+use tokio_util::sync::CancellationToken;
 use tracing;
 
 /// Query-embedding cache. A RAG search is bounded below by the Ollama
@@ -298,10 +299,16 @@ impl OllamaEmbedder {
 
     /// Embed many chunks with automatic batching.
     /// Calls `progress_fn` after each batch with (batch_index, total_batches, chunks_embedded).
+    ///
+    /// When `cancel` is supplied, it is checked before every batch. This keeps
+    /// a user-initiated indexing abort from waiting for the entire embedding
+    /// queue; the in-flight HTTP batch still completes, but no further batch is
+    /// sent.
     pub async fn embed_chunks(
         &mut self,
         chunks: Vec<String>,
         progress_fn: Option<EmbedProgressFn>,
+        cancel: Option<&CancellationToken>,
     ) -> RagResult<Vec<Vec<f32>>> {
         if chunks.is_empty() {
             return Ok(vec![]);
@@ -311,6 +318,14 @@ impl OllamaEmbedder {
         let mut all_embeddings = Vec::with_capacity(chunks.len());
 
         for (batch_idx, batch_start) in (0..chunks.len()).step_by(self.batch_size).enumerate() {
+            if let Some(token) = cancel {
+                if token.is_cancelled() {
+                    return Err(crate::rag::error::RagError::Cancelled(
+                        "by user request".to_string(),
+                    ));
+                }
+            }
+
             let batch_end = std::cmp::min(batch_start + self.batch_size, chunks.len());
             let batch: Vec<String> = chunks[batch_start..batch_end].to_vec();
 
@@ -394,6 +409,66 @@ mod tests {
         assert!(!needs_prefix("bge-m3"));
         assert!(!needs_prefix("mxbai-embed-large"));
         assert!(!needs_prefix("all-MiniLM-L6-v2"));
+    }
+
+    // One server round-trip is enough to verify that a cancelled token stops
+    // the batch loop: the callback fires after the first batch and cancels, so
+    // no request for the second batch may be issued.
+    #[tokio::test]
+    async fn cancelled_token_stops_the_batch_loop_after_the_current_batch() {
+        let mut server = mockito::Server::new_async().await;
+        let request_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_requests = std::sync::Arc::clone(&request_count);
+        let mock = server
+            .mock("POST", "/api/embed")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |req| {
+                server_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let parsed: serde_json::Value = req
+                    .utf8_lossy_body()
+                    .ok()
+                    .and_then(|b| serde_json::from_str(&b).ok())
+                    .unwrap_or_else(|| serde_json::json!({"input": []}));
+                let count = parsed["input"]
+                    .as_array()
+                    .map(|a| a.len())
+                    .unwrap_or(1)
+                    .max(1);
+                let embeddings: Vec<Vec<f32>> = (0..count).map(|_| vec![0.5f32; 8]).collect();
+                serde_json::json!({ "embeddings": embeddings })
+                    .to_string()
+                    .into_bytes()
+            })
+            .create_async()
+            .await;
+
+        let url = server.url().trim_end_matches('/').to_string();
+        let mut embedder = OllamaEmbedder::new(&url, "test-model");
+        let token = CancellationToken::new();
+        let cancel_from_callback = token.clone();
+        let chunks: Vec<String> = (0..65).map(|i| format!("chunk {i}")).collect();
+
+        let result = embedder
+            .embed_chunks(
+                chunks,
+                Some(Box::new(move |_batch_idx, _total, _done| {
+                    cancel_from_callback.cancel();
+                })),
+                Some(&token),
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(crate::rag::error::RagError::Cancelled(_))),
+            "expected cancellation, got {result:?}"
+        );
+        assert_eq!(
+            request_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "cancellation must prevent the second embedding request"
+        );
+        mock.assert();
     }
 
     // A stand-in /api/embed that counts requests and answers every input
