@@ -10,7 +10,18 @@ import { useMessageStore } from '@/store/message-store';
 
 const { mockPersistMessage, mockToastError, mockLoggerError, mockLoggerWarn, mockTranslate } =
   vi.hoisted(() => ({
-    mockPersistMessage: vi.fn().mockResolvedValue({ success: true, retries: 0 }),
+    // Constructor-arg default so it survives the global per-test mock reset;
+    // coordination reads the persisted result. The rest-parameter signature
+    // mirrors the real persistence wrapper so call assertions keep their
+    // argument positions.
+    mockPersistMessage: vi.fn(
+      async (
+        ..._args: unknown[]
+      ): Promise<{ success: boolean; error?: string; retries: number }> => ({
+        success: true,
+        retries: 0,
+      })
+    ),
     mockToastError: vi.fn(),
     mockLoggerError: vi.fn(),
     mockLoggerWarn: vi.fn(),

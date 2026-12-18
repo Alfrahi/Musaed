@@ -15,13 +15,17 @@ const chatRagMock = vi.hoisted(() => ({ assembleChatRag: vi.fn() }));
 // Mock ChatSendService to intercept the delegation. The mock must be a
 // constructor (callable with `new`) that returns the service mock object.
 const serviceMock = vi.hoisted(() => ({
-  sendMessage: vi.fn().mockResolvedValue(true),
-  editAndResend: vi.fn().mockResolvedValue(undefined),
+  // Both resolve via the explicit beforeEach stubs below — the global
+  // per-test mock reset strips any implementation configured here.
+  sendMessage: vi.fn(),
+  editAndResend: vi.fn(),
 }));
 
 vi.mock('./useChatRag', () => ({ useChatRag: () => chatRagMock }));
 vi.mock('../services/ChatSendService', () => ({
-  ChatSendService: vi.fn().mockImplementation(function () {
+  // Constructor-arg implementation so it survives the global per-test mock
+  // reset; plain vi.fn()s reset to a no-op.
+  ChatSendService: vi.fn(function () {
     return serviceMock;
   }),
 }));

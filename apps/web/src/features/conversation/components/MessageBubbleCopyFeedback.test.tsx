@@ -19,10 +19,10 @@ vi.mock('framer-motion', () => ({
 
 vi.mock('@/lib/ipc', () => ({
   dialogApi: {
-    ask: vi.fn().mockResolvedValue(true),
+    ask: vi.fn(async () => true),
   },
   contextMenuApi: {
-    show: vi.fn().mockResolvedValue({ selectedItem: 'copy' }),
+    show: vi.fn(async () => ({ selectedItem: 'copy' })),
   },
 }));
 
@@ -54,8 +54,9 @@ vi.mock('@/store', () => ({
 }));
 
 // Resolves like the real clipboard API — the copied feedback is gated on the
-// write promise settling.
-const writeText = vi.fn().mockResolvedValue(undefined);
+// write promise settling. Constructor-arg implementation so the default
+// survives the global per-test mock reset.
+const writeText = vi.fn(async () => undefined);
 beforeEach(() => {
   writeText.mockClear();
   Object.defineProperty(navigator, 'clipboard', {

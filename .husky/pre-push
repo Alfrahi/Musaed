@@ -4,6 +4,16 @@ echo "🛡 Musaed Pre-push (thorough)"
 
 set -e
 
+# ── 0. Rust format & lint ──────────────────────────────────
+# Clippy lives here rather than in pre-commit: measured ~4.2s warm and
+# ~0.25s as an incremental no-op for `--all-targets --all-features`, and
+# minutes on a cold target dir — too slow for every commit. Formatting
+# already ran (and auto-fixed) in pre-commit; the check here fails the push
+# if a non-Rust-aware edit left the tree unformatted. CI enforces both.
+echo "🦀 Checking Rust formatting and lint..."
+cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
+cargo clippy --all-targets --all-features --manifest-path src-tauri/Cargo.toml -- -D warnings
+
 # ── 1. Architecture boundary validation ────────────────────
 # (arch-check and test:arch each verify the generated feature-dependency
 # metadata first, so no separate codegen check is needed here)

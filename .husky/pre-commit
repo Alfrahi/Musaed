@@ -4,7 +4,12 @@ echo "🛡 Musaed Pre-commit (auto-fix enabled)"
 
 set -e
 
-# ── 1. Rust format & lint (only if .rs files changed) ──────
+# ── 1. Rust format (only if .rs files changed) ─────────────
+# Formatting stays in pre-commit because it auto-fixes and is fast (measured
+# ~0.2s). Clippy runs in pre-push instead: measured ~4.2s warm and ~0.25s
+# as an incremental no-op for `--all-targets --all-features`, and minutes on
+# a cold target dir — too slow for every commit. CI keeps full fmt+clippy
+# enforcement.
 staged_rs=$(git diff --cached --name-only --diff-filter=ACM -- 'src-tauri/**/*.rs')
 if [ -n "$staged_rs" ]; then
   echo "🦀 Running Rust formatting..."
@@ -12,9 +17,6 @@ if [ -n "$staged_rs" ]; then
 
   # Re-stage any Rust files that were reformatted
   echo "$staged_rs" | xargs git add
-
-  echo "🦀 Running Rust lint (Clippy)..."
-  cargo clippy --all-targets --all-features --manifest-path src-tauri/Cargo.toml -- -D warnings
 fi
 
 # ── 2. i18n validation (only if locale files changed) ──────

@@ -91,18 +91,20 @@ vi.mock('@/store/conversation-store', async () => {
 });
 
 vi.mock('@/lib/ipc', async () => {
+  // Constructor-arg implementations: the global per-test mock reset strips
+  // chained stubs, so defaults must be passed to vi.fn itself.
   return {
-    checkIsTauri: vi.fn().mockReturnValue(false),
+    checkIsTauri: vi.fn(() => false),
     ollamaApi: {
-      getModels: vi.fn().mockResolvedValue([]),
+      getModels: vi.fn(async () => []),
     },
     conversationApi: {
-      createConversation: vi.fn().mockResolvedValue('conv-new'),
-      deleteConversation: vi.fn().mockResolvedValue(undefined),
-      updateConversation: vi.fn().mockResolvedValue(undefined),
+      createConversation: vi.fn(async () => 'conv-new'),
+      deleteConversation: vi.fn(async () => undefined),
+      updateConversation: vi.fn(async () => undefined),
     },
     traceApi: {
-      append: vi.fn().mockResolvedValue(undefined),
+      append: vi.fn(async () => undefined),
     },
   };
 });

@@ -28,37 +28,33 @@ const mockTranslation = {
   }),
 };
 
-// Mock IPC module
+// Mock IPC module. Declarations are bare mocks; default stubs are applied by
+// `mockAllDependencies()` so they survive the global per-test mock reset and
+// every test starts from the same baseline. Tests stub overrides explicitly.
 export const mockIpc = {
   checkIsTauri: vi.fn(() => true),
   chatApi: {
-    chat: vi.fn().mockResolvedValue(true),
+    chat: vi.fn(),
     abort: vi.fn(),
   },
   conversationApi: {
     listConversations: vi.fn(),
     getConversation: vi.fn(),
-    createConversation: vi.fn().mockResolvedValue('conv1'),
+    createConversation: vi.fn(),
     appendMessage: vi.fn(),
-    deleteConversation: vi.fn().mockResolvedValue(undefined),
-    clearAllConversations: vi.fn().mockResolvedValue(undefined),
-    updateConversation: vi.fn().mockResolvedValue(undefined),
+    deleteConversation: vi.fn(),
+    clearAllConversations: vi.fn(),
+    updateConversation: vi.fn(),
   },
   ragApi: {
     search: vi.fn(),
-    assembleContext: vi
-      .fn()
-      .mockResolvedValue({ assembled_context: '', citations: [], token_count: 0 }),
+    assembleContext: vi.fn(),
   },
   ollamaApi: {
-    validateModel: vi.fn().mockResolvedValue(null),
+    validateModel: vi.fn(),
   },
   store: {
-    load: vi.fn().mockResolvedValue({
-      get: vi.fn().mockResolvedValue([]),
-      set: vi.fn(),
-      save: vi.fn(),
-    }),
+    load: vi.fn(),
   },
   logApi: {
     append: vi.fn(),
@@ -92,7 +88,7 @@ export const mockStores = {
   streamingStore: {
     appendToken: vi.fn(),
     setPendingMetrics: vi.fn(),
-    flushToConversation: vi.fn().mockReturnValue({ content: '', metrics: {} }),
+    flushToConversation: vi.fn(),
     startStream: vi.fn((conversationId: string, requestId: string) => {
       mockStores.streamingStore.activeStreams[conversationId] = requestId;
     }),
@@ -133,15 +129,12 @@ export const mockStores = {
       numCtx: 4096,
       enterToSend: true,
     },
-    getState: vi.fn().mockImplementation(() => mockStores.settingsStore),
+    getState: vi.fn(),
   },
   ragStore: {
     activeProjectId: null,
     projects: {},
-    getState: vi.fn().mockImplementation(() => ({
-      activeProjectId: null,
-      projects: {},
-    })),
+    getState: vi.fn(),
   },
 };
 
@@ -208,7 +201,7 @@ export const mockUtils = {
     flushAndStop: vi.fn(),
     abortActiveStream: vi.fn(),
   },
-  persistMessage: vi.fn().mockResolvedValue({ success: true, retries: 0 }),
+  persistMessage: vi.fn(),
   logger: {
     error: vi.fn(),
   },
@@ -222,10 +215,10 @@ export const mockUtils = {
 // value consts above are module-level, so the deferred factory closures below
 // see them initialized by the time the mocked modules are first imported.
 //
-// `mockAllDependencies()` is preserved as a no-op for backwards-compatibility
-// with test files that call it from `beforeEach`. The mocks are installed at
-// module load, so the call has no runtime effect — but the call sites should
-// be left alone to minimize churn across the test suite.
+// `mockAllDependencies()` re-applies the shared default stubs. The global test
+// setup resets all mocks (call history AND implementations) before each test,
+// so consumers call this from their `beforeEach` to restore the baseline
+// before applying test-specific overrides.
 
 vi.mock('@/lib/i18n', () => ({
   useTranslation: vi.fn((_lang: string) => mockTranslation),
@@ -302,7 +295,7 @@ vi.mock('@/store/rag-store', () => ({
 vi.mock('@/store/model-params-store', () => ({
   useModelParamsStore: selectorAware({ profiles: {} }),
   selectResolvedParams: vi.fn(() => DEFAULT_MODEL_PARAMS),
-  // Flat resolved shape (params + F-9 diagnostics); tests override via
+  // Flat resolved shape (params + diagnostics); tests override via
   // `vi.mocked(useResolvedModelParams).mockReturnValue(...)`.
   useResolvedModelParams: vi.fn(() => ({
     ...DEFAULT_MODEL_PARAMS,
@@ -317,9 +310,35 @@ vi.mock('@/lib/message-persistence', () => ({
 
 vi.mock('@/lib/logger', () => ({ logger: mockUtils.logger }));
 
-// No-op kept for backwards compatibility with test files that call
-// `mockAllDependencies()` from `beforeEach`. The mocks above are installed at
-// module load; this function is preserved only to avoid churning call sites.
+// Re-applies the shared default stubs after the per-test mock reset. Every
+// mock here resolves benignly: IPC calls succeed with empty/neutral data,
+// the streaming flush returns an empty buffer, and message persistence
+// reports success without retries.
 export function mockAllDependencies() {
-  // intentionally empty — mocks are hoisted to top level above
+  // IPC surface
+  mockIpc.chatApi.chat.mockResolvedValue(true);
+  mockIpc.conversationApi.createConversation.mockResolvedValue('conv1');
+  mockIpc.conversationApi.deleteConversation.mockResolvedValue(undefined);
+  mockIpc.conversationApi.clearAllConversations.mockResolvedValue(undefined);
+  mockIpc.conversationApi.updateConversation.mockResolvedValue(undefined);
+  mockIpc.ragApi.assembleContext.mockResolvedValue({
+    assembled_context: '',
+    citations: [],
+    token_count: 0,
+  });
+  mockIpc.ollamaApi.validateModel.mockResolvedValue(null);
+  mockIpc.store.load.mockResolvedValue({
+    get: vi.fn().mockResolvedValue([]),
+    set: vi.fn(),
+    save: vi.fn(),
+  });
+
+  // Streaming + persistence
+  mockStores.streamingStore.flushToConversation.mockReturnValue({ content: '', metrics: {} });
+  mockStores.settingsStore.getState.mockImplementation(() => mockStores.settingsStore);
+  mockStores.ragStore.getState.mockImplementation(() => ({
+    activeProjectId: null,
+    projects: {},
+  }));
+  mockUtils.persistMessage.mockResolvedValue({ success: true, retries: 0 });
 }

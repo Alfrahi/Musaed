@@ -24,7 +24,9 @@ vi.mock('@/lib/ipc', () => ({
 }));
 
 vi.mock('@/lib/message-persistence', () => ({
-  persistMessage: vi.fn().mockResolvedValue({ success: true, retries: 0 }),
+  // Constructor-arg implementation: the global per-test mock reset strips
+  // chained stubs.
+  persistMessage: vi.fn(async () => ({ success: true, retries: 0 })),
 }));
 
 vi.mock('@/lib/logger', () => ({
@@ -42,7 +44,9 @@ vi.mock('@/features/library', () => ({
 
 vi.mock('@/features/rag', () => ({
   useRagAssembleContext: () => ({
-    assembleContext: vi.fn().mockResolvedValue(null),
+    // Constructor-arg implementation: the global per-test mock reset strips
+    // chained stubs.
+    assembleContext: vi.fn(async () => null),
   }),
 }));
 

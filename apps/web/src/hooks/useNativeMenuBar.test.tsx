@@ -17,7 +17,9 @@ vi.mock('@/lib/ipc', () => ({
     };
   }),
   menuBarApi: {
-    rebuild: vi.fn().mockResolvedValue(true),
+    // Constructor-arg implementation: the global per-test mock reset strips
+    // chained stubs.
+    rebuild: vi.fn(async () => true),
   },
 }));
 

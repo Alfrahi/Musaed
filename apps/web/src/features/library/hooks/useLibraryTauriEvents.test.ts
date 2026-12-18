@@ -16,7 +16,9 @@ vi.mock('@/lib/ipc', () => ({
     return Promise.resolve(mockUnlisten);
   }),
   ollamaApi: {
-    getModels: vi.fn().mockResolvedValue([]),
+    // Constructor-arg default so it survives the global per-test mock reset
+    // (the success path gates setModels on the resolved model list).
+    getModels: vi.fn(async () => []),
   },
 }));
 

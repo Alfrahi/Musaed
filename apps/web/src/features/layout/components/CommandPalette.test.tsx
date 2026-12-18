@@ -103,8 +103,10 @@ vi.mock('@/features/conversation', () => ({
 }));
 
 // Mock IPC dialog.ask — clear-all opens a native confirmation dialog.
+// Constructor-arg implementation: the global per-test mock reset strips
+// chained stubs, so the default must be passed to vi.fn itself.
 vi.mock('@/lib/ipc', () => ({
-  dialogApi: { ask: vi.fn().mockResolvedValue(true) },
+  dialogApi: { ask: vi.fn(async () => true) },
 }));
 
 // Mock message store — used by exportCurrentChat via getState().

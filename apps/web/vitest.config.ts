@@ -24,14 +24,15 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'json', 'html'],
       exclude: ['node_modules/', 'src/tests/setup.ts'],
-      // Ratchet up as coverage improves. Baseline (2026-09): ~70% stmts,
-      // ~64% branch, ~63% funcs, ~72% lines. Thresholds sit below baseline to
-      // avoid flaky CI while still catching a wholesale coverage collapse.
+      // Ratchet up as coverage improves. Measured baseline (2026-12):
+      // 76.6% stmts, 70.6% branch, 68.4% funcs, 78.4% lines. Thresholds sit
+      // ~2 points below the measured values so ordinary variance passes
+      // while any large coverage drop fails the suite.
       thresholds: {
-        statements: 65,
-        branches: 55,
-        functions: 55,
-        lines: 65,
+        statements: 74,
+        branches: 68,
+        functions: 66,
+        lines: 76,
       },
     },
   },

@@ -30,11 +30,12 @@ vi.mock('dompurify', () => ({
   },
 }));
 
-// Mock mermaid to avoid loading the actual library
+// Mock mermaid to avoid loading the actual library. Constructor-arg
+// implementation: the global per-test mock reset strips chained stubs.
 vi.mock('mermaid', () => ({
   default: {
     initialize: vi.fn(),
-    render: vi.fn().mockResolvedValue({ svg: '<svg>diagram</svg>' }),
+    render: vi.fn(async () => ({ svg: '<svg>diagram</svg>' })),
   },
 }));
 

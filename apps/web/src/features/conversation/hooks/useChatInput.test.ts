@@ -14,9 +14,10 @@ import { mockStores } from './shared/mocks';
 // Stable send-pipeline double so tests can assert whether a send was
 // attempted through the hook's keyboard/button routes. Resolves true by
 // default (send started → the hook consumes the typed input), matching the
-// ChatSendService boolean contract.
+// ChatSendService boolean contract. The default is a constructor-arg
+// implementation so it survives the global per-test mock reset.
 const chatSendMock = vi.hoisted(() => ({
-  sendMessage: vi.fn().mockResolvedValue(true),
+  sendMessage: vi.fn(async () => true),
   editAndResend: vi.fn(),
 }));
 

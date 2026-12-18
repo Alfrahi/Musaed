@@ -38,8 +38,19 @@ vi.mock('@/lib/ipc', () => ({
   }),
 }));
 
+// Constructor-arg implementation so the default survives the global per-test
+// mock reset (coordination awaits the persisted result). The rest-parameter
+// signature mirrors the real persistence wrapper so the forwarding wrapper
+// below type-checks and call assertions keep their argument positions.
 const mockPersistMessage = vi.hoisted(() =>
-  vi.fn().mockResolvedValue({ success: true, retries: 0 })
+  vi.fn(
+    async (
+      ..._args: unknown[]
+    ): Promise<{ success: boolean; error?: string; retries: number }> => ({
+      success: true,
+      retries: 0,
+    })
+  )
 );
 
 vi.mock('@/lib/message-persistence', () => ({

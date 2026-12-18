@@ -4,8 +4,9 @@ import { useMessageActions } from './useMessageActions';
 import type { Message } from '@musaed/contracts';
 
 // Resolves like the real clipboard API — handleCopy gates the copied feedback
-// on the write promise settling.
-const writeText = vi.fn().mockResolvedValue(undefined);
+// on the write promise settling. Constructor-arg implementation so the
+// default survives the global per-test mock reset.
+const writeText = vi.fn(async () => undefined);
 
 const baseMessage: Message = {
   id: 'msg-1',

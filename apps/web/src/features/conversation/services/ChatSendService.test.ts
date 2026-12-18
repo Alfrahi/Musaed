@@ -106,18 +106,22 @@ const modelStoreState = vi.hoisted(() => ({
 }));
 
 const mockChatApi = vi.hoisted(() => ({
-  chat: vi.fn().mockResolvedValue(true),
-  // Resolves like the real callInternal promise; tests assert .catch safety.
-  abort: vi.fn().mockResolvedValue(undefined),
+  // chat resolves true via the explicit beforeEach stub below — the global
+  // per-test mock reset strips any implementation configured here.
+  chat: vi.fn(),
+  // Constructor-arg default: resolves like the real callInternal promise. The
+  // cancellation path chains `.catch` on the abort result, so the default
+  // must survive the global per-test mock reset.
+  abort: vi.fn(async () => undefined),
 }));
 
 const mockConversationApi = vi.hoisted(() => ({
-  deleteMessage: vi.fn().mockResolvedValue(undefined),
+  // Resolved via the explicit beforeEach stub below — the global per-test
+  // mock reset strips any implementation configured here.
+  deleteMessage: vi.fn(),
 }));
 
-const mockPersistMessage = vi.hoisted(() =>
-  vi.fn().mockResolvedValue({ success: true, retries: 0 })
-);
+const mockPersistMessage = vi.hoisted(() => vi.fn());
 const mockStopStream = vi.hoisted(() => vi.fn());
 const mockFlushAndStop = vi.hoisted(() => vi.fn());
 const mockToastError = vi.hoisted(() => vi.fn());
@@ -169,7 +173,9 @@ vi.mock('@/store/coordination', () => ({
 vi.mock('@/lib/ipc', () => ({
   chatApi: mockChatApi,
   conversationApi: mockConversationApi,
-  traceApi: { append: vi.fn().mockResolvedValue(undefined) },
+  // Constructor-arg implementation: the global per-test mock reset strips
+  // chained stubs, and this trace edge must stay inert in every test.
+  traceApi: { append: vi.fn(async () => undefined) },
 }));
 
 vi.mock('@/lib/message-persistence', () => ({
@@ -220,7 +226,9 @@ const mockT = vi.fn((key: string, values?: Record<string, string | number | bool
   return key;
 });
 
-const mockAssembleChatRag = vi.fn().mockResolvedValue({ ragSources: undefined });
+// Resolved via the explicit beforeEach stub below — the global per-test mock
+// reset strips any implementation configured here.
+const mockAssembleChatRag = vi.fn();
 // Production wires this to coordinateStartStream, which registers the stream
 // in the real streaming store; the send pipeline's cancellation checks read
 // that registration after each await, so the double must do the same.

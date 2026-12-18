@@ -15,7 +15,9 @@ import type { RagProject } from '@musaed/contracts';
 // We expose stateful seams via `vi.hoisted` so the mocks can read/write
 // values that the test body later controls.
 
-const removeProjectByIdMock = vi.fn().mockResolvedValue(true);
+// Constructor-arg default so it survives the global per-test mock reset; the
+// beforeEach below re-stubs it explicitly for full determinism.
+const removeProjectByIdMock = vi.fn(async () => true);
 const setActiveProjectIdMock = vi.fn();
 const hoisted = vi.hoisted(() => ({
   projects: {},

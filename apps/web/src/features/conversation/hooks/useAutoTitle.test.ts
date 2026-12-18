@@ -39,7 +39,9 @@ vi.mock('@/store/settings-store', () => {
 
 vi.mock('@/lib/ipc', () => ({
   conversationApi: {
-    updateConversation: vi.fn().mockResolvedValue(undefined),
+    // Constructor-arg implementation so the resolved default survives the
+    // global per-test mock reset (the caller chains .catch on the result).
+    updateConversation: vi.fn(async () => undefined),
   },
 }));
 

@@ -4,10 +4,29 @@
 //! a compromised frontend from spamming backend commands.
 
 use dashmap::DashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::error_codes;
 use crate::payloads::BackendError;
+
+/// Injectable time source. Production reads the system monotonic clock;
+/// tests substitute a controllable fake clock so window-refill behavior is
+/// verified deterministically, without real sleeps.
+#[derive(Clone)]
+struct TimeSource(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+impl TimeSource {
+    fn now(&self) -> Instant {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for TimeSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TimeSource(<clock>)")
+    }
+}
 
 /// Rate limit configuration for a specific command.
 #[derive(Debug, Clone)]
@@ -83,6 +102,8 @@ pub struct RateLimiter {
     command_configs: DashMap<String, RateLimitConfig>,
     /// Map of (window_label, command) -> Vec<Instant> for tracking request timestamps.
     request_timestamps: DashMap<(String, String), Vec<Instant>>,
+    /// Source of the current time, injectable for deterministic tests.
+    clock: TimeSource,
 }
 
 impl Default for RateLimiter {
@@ -92,12 +113,28 @@ impl Default for RateLimiter {
 }
 
 impl RateLimiter {
-    /// Creates a new rate limiter with default configurations.
+    /// Creates a new rate limiter with default configurations, reading the
+    /// system monotonic clock.
     pub fn new() -> Self {
+        Self::with_time_source(Arc::new(Instant::now))
+    }
+
+    /// Creates a rate limiter with default configurations whose notion of
+    /// "now" comes from `time_source`. Production passes the system clock;
+    /// tests pass a controllable fake clock.
+    fn with_time_source(time_source: Arc<dyn Fn() -> Instant + Send + Sync>) -> Self {
         let limiter = Self {
             command_configs: DashMap::new(),
             request_timestamps: DashMap::new(),
+            clock: TimeSource(time_source),
         };
+        limiter.install_default_configs();
+        limiter
+    }
+
+    /// Installs the default per-command rate limit policies.
+    fn install_default_configs(&self) {
+        let limiter = self;
 
         // Set default rate limits for sensitive commands
         limiter.set_command_config(
@@ -281,8 +318,6 @@ impl RateLimiter {
                 window_ms: 1000, // 10 health checks per second — Ollama /api/tags round-trip
             },
         );
-
-        limiter
     }
 
     /// Sets a rate limit configuration for a specific command.
@@ -337,7 +372,7 @@ impl RateLimiter {
         let mut timestamps = self.request_timestamps.entry(key.clone()).or_default();
 
         // Remove timestamps that are outside the current window
-        let now = Instant::now();
+        let now = self.clock.now();
         let window_start = now - Duration::from_millis(config.window_ms);
         timestamps.retain(|&timestamp| timestamp >= window_start);
 
@@ -373,6 +408,41 @@ pub fn check(window_label: &str, command: &str) -> Result<(), BackendError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Controllable fake clock: tests advance it explicitly instead of
+    /// sleeping, so window behavior is verified deterministically and fast.
+    #[derive(Clone)]
+    struct FakeClock {
+        current: Arc<Mutex<Instant>>,
+    }
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self {
+                current: Arc::new(Mutex::new(Instant::now())),
+            }
+        }
+
+        fn now(&self) -> Instant {
+            *self.current.lock().expect("fake clock mutex poisoned")
+        }
+
+        fn advance(&self, by: Duration) {
+            *self.current.lock().expect("fake clock mutex poisoned") += by;
+        }
+    }
+
+    /// A limiter wired to a fresh fake clock, plus the clock handle for
+    /// advancing time inside the test.
+    fn limiter_with_fake_clock() -> (RateLimiter, FakeClock) {
+        let clock = FakeClock::new();
+        let handle = clock.clone();
+        (
+            RateLimiter::with_time_source(Arc::new(move || handle.now())),
+            clock,
+        )
+    }
 
     #[test]
     fn test_rate_limiter_allows_requests_within_limit() {
@@ -405,7 +475,7 @@ mod tests {
 
     #[test]
     fn test_rate_limiter_resets_after_window() {
-        let limiter = RateLimiter::new();
+        let (limiter, clock) = limiter_with_fake_clock();
 
         // Exhaust the limit
         for _ in 0..10 {
@@ -414,8 +484,8 @@ mod tests {
                 .is_ok());
         }
 
-        // Wait for the window to pass
-        std::thread::sleep(std::time::Duration::from_millis(1001));
+        // Advance past the window
+        clock.advance(std::time::Duration::from_millis(1001));
 
         // Should allow requests again
         assert!(limiter
@@ -471,7 +541,7 @@ mod tests {
 
     #[test]
     fn test_rate_limiter_burst_at_window_boundary() {
-        let limiter = RateLimiter::new();
+        let (limiter, clock) = limiter_with_fake_clock();
 
         // Exhaust limit for cmd_ollama_chat (10 per second)
         for _ in 0..10 {
@@ -485,8 +555,8 @@ mod tests {
             .check_rate_limit("burst_window", "cmd_ollama_chat")
             .is_err());
 
-        // Wait for window to reset
-        std::thread::sleep(std::time::Duration::from_millis(1001));
+        // Advance past the window
+        clock.advance(std::time::Duration::from_millis(1001));
 
         // Should allow full burst again
         for _ in 0..10 {
@@ -513,7 +583,7 @@ mod tests {
 
     #[test]
     fn test_rate_limiter_refill_timing_precision() {
-        let limiter = RateLimiter::new();
+        let (limiter, clock) = limiter_with_fake_clock();
 
         // Use all tokens
         for _ in 0..10 {
@@ -525,16 +595,16 @@ mod tests {
             .check_rate_limit("timing", "cmd_ollama_chat")
             .is_err());
 
-        // Sleep slightly less than window
-        std::thread::sleep(std::time::Duration::from_millis(900));
+        // Advance slightly less than the window
+        clock.advance(std::time::Duration::from_millis(900));
 
         // Should still be blocked (window hasn't fully reset)
         assert!(limiter
             .check_rate_limit("timing", "cmd_ollama_chat")
             .is_err());
 
-        // Sleep remaining time
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Advance the remaining time
+        clock.advance(std::time::Duration::from_millis(200));
 
         // Should allow requests again
         assert!(limiter
@@ -544,15 +614,15 @@ mod tests {
 
     #[test]
     fn test_rate_limiter_sliding_window_behavior() {
-        let limiter = RateLimiter::new();
+        let (limiter, clock) = limiter_with_fake_clock();
 
         // Make 5 requests
         for _ in 0..5 {
             let _ = limiter.check_rate_limit("sliding", "cmd_ollama_chat");
         }
 
-        // Wait half a window
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        // Advance half a window
+        clock.advance(std::time::Duration::from_millis(500));
 
         // Make 5 more requests
         for _ in 0..5 {
@@ -564,8 +634,8 @@ mod tests {
             .check_rate_limit("sliding", "cmd_ollama_chat")
             .is_err());
 
-        // Wait until first 5 requests expire from window
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        // Advance until the first 5 requests expire from the window
+        clock.advance(std::time::Duration::from_millis(600));
 
         // Should allow ~5 new requests (first 5 expired)
         // At least 1 should work
@@ -576,7 +646,7 @@ mod tests {
 
     #[test]
     fn test_rate_limiter_underflow_protection() {
-        let limiter = RateLimiter::new();
+        let (limiter, clock) = limiter_with_fake_clock();
 
         // Set an extreme config to test edge cases
         limiter.set_command_config(
@@ -593,8 +663,8 @@ mod tests {
         // Should be blocked
         assert!(limiter.check_rate_limit("extreme", "test_extreme").is_err());
 
-        // Wait for reset
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        // Advance past the reset
+        clock.advance(std::time::Duration::from_millis(150));
 
         // Should allow again
         assert!(limiter.check_rate_limit("extreme", "test_extreme").is_ok());

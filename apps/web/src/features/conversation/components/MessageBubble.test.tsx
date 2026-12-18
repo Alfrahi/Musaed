@@ -37,10 +37,10 @@ vi.mock('@/features/conversation/hooks/useMessageActions', () => ({
 
 vi.mock('@/lib/ipc', () => ({
   dialogApi: {
-    ask: vi.fn().mockResolvedValue(true),
+    ask: vi.fn(async () => true),
   },
   contextMenuApi: {
-    show: vi.fn().mockResolvedValue({ selectedItem: 'copy' }),
+    show: vi.fn(async () => ({ selectedItem: 'copy' })),
   },
 }));
 

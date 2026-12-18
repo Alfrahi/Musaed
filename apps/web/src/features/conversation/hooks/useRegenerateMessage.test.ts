@@ -6,8 +6,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import type { Message } from '@musaed/contracts';
 
+// Constructor-arg implementation so the default survives the global per-test
+// mock reset; the rest-parameter signature keeps the forwarding wrapper below
+// type-safe.
 const { mockDeleteMessage } = vi.hoisted(() => ({
-  mockDeleteMessage: vi.fn().mockResolvedValue(undefined),
+  mockDeleteMessage: vi.fn(async (..._args: unknown[]) => undefined),
 }));
 
 vi.mock('@/lib/ipc', () => ({
@@ -16,7 +19,9 @@ vi.mock('@/lib/ipc', () => ({
   },
   // The error-banner clearing emits a store-mutation trace via traceApi; the
   // real ui-store is used below, so the trace edge must be inert.
-  traceApi: { append: vi.fn().mockResolvedValue(undefined) },
+  // Constructor-arg implementation: the global per-test mock reset strips
+  // chained stubs.
+  traceApi: { append: vi.fn(async () => undefined) },
   // Outside Tauri the store persistence adapter falls back to localStorage;
   // mirror that so persist writes triggered by the store resets below stay
   // inert instead of touching the partially-mocked edge.
