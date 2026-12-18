@@ -99,7 +99,19 @@ impl OllamaChatService {
         let cancel_token = Arc::new(CancellationToken::new());
         ABORT_HANDLES.insert(req.request_id.clone(), cancel_token.clone());
 
-        let response = send_chat_request(&req, &url).await?;
+        // Cancelling drops the request, any retry backoff, or an in-flight
+        // error-body read. Returning also drops both semaphore permits.
+        let response = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                tracing::info!("Chat request cancelled before streaming: {}", req.request_id);
+                ABORT_HANDLES.remove(&req.request_id);
+                REQUEST_CACHE.remove(&req.request_id);
+                return Err(BackendError::new(error_codes::ABORTED, "Chat request cancelled")
+                    .with_request_id(req.request_id.clone()));
+            }
+            result = send_chat_request(&req, &url) => result?,
+        };
 
         let request_id = req.request_id.clone();
         let sink = req.sink.clone();
@@ -271,17 +283,17 @@ async fn send_chat_request(
     req: &OllamaChatRequest,
     url: &str,
 ) -> Result<reqwest::Response, BackendError> {
-    let payload = build_chat_payload(&req.model, &req.messages, &req.options);
+    let payload = Arc::new(build_chat_payload(&req.model, &req.messages, &req.options));
 
     let url_owned = url.to_string();
     let response = match retry_with_backoff(
         || {
             let url = url_owned.clone();
-            let payload = payload.clone();
+            let payload = Arc::clone(&payload);
             async move {
                 HTTP_CLIENT
                     .post(url)
-                    .json(&payload)
+                    .json(payload.as_ref())
                     .timeout(Duration::from_secs(INITIAL_REQUEST_TIMEOUT_SECS))
                     .send()
                     .await

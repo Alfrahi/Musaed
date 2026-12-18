@@ -9,10 +9,10 @@
 //! construct a channel-backed sink and assert on the collected events.
 
 use crate::error_codes;
-use crate::payloads::{BackendError, OllamaToken};
+use crate::payloads::{BackendError, ChatMessage, OllamaToken};
 use crate::shared::{EVENT_OLLAMA_ERROR, EVENT_OLLAMA_TOKEN};
 use futures::StreamExt;
-use serde_json::json;
+use serde::Deserialize;
 use std::time::Duration;
 use tauri::{Emitter, Runtime};
 use tokio::time;
@@ -69,6 +69,74 @@ impl<R: Runtime> TokenSink for TauriEmitter<R> {
     }
 }
 
+/// Distinguishes an absent error field from a present one. An explicitly
+/// JSON-null error is still an error line, just like any other present error
+/// value, without requiring a generic JSON pass over the whole line.
+#[derive(Default)]
+struct StreamErrorField(Option<serde_json::Value>);
+
+impl<'de> Deserialize<'de> for StreamErrorField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde_json::Value::deserialize(deserializer).map(|value| Self(Some(value)))
+    }
+}
+
+/// Typed wire form of one Ollama NDJSON line. The request id belongs to the
+/// local stream rather than the model response, so it is attached only after
+/// deserialization. `done` remains optional here so error lines can be
+/// decoded; normal token lines still require it in `into_token`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OllamaChatLine {
+    #[serde(default)]
+    error: StreamErrorField,
+    model: Option<String>,
+    #[serde(alias = "created_at")]
+    created_at: Option<String>,
+    message: Option<ChatMessage>,
+    done: Option<bool>,
+    #[serde(alias = "total_duration")]
+    total_duration: Option<u64>,
+    #[serde(alias = "load_duration")]
+    load_duration: Option<u64>,
+    #[serde(alias = "prompt_eval_count")]
+    prompt_eval_count: Option<u32>,
+    #[serde(alias = "prompt_eval_duration")]
+    prompt_eval_duration: Option<u64>,
+    #[serde(alias = "eval_count", alias = "completion_tokens")]
+    eval_count: Option<u32>,
+    #[serde(alias = "eval_duration")]
+    eval_duration: Option<u64>,
+    #[serde(alias = "prompt_tokens")]
+    prompt_tokens: Option<u32>,
+    #[serde(alias = "total_tokens")]
+    total_tokens: Option<u32>,
+}
+
+impl OllamaChatLine {
+    fn into_token(self, request_id: &str) -> Result<OllamaToken, &'static str> {
+        let done = self.done.ok_or("missing field `done`")?;
+        Ok(OllamaToken {
+            model: self.model,
+            created_at: self.created_at,
+            message: self.message,
+            done,
+            total_duration: self.total_duration,
+            load_duration: self.load_duration,
+            prompt_eval_count: self.prompt_eval_count,
+            prompt_eval_duration: self.prompt_eval_duration,
+            eval_count: self.eval_count,
+            eval_duration: self.eval_duration,
+            prompt_tokens: self.prompt_tokens,
+            total_tokens: self.total_tokens,
+            request_id: request_id.to_string(),
+        })
+    }
+}
+
 /// Processes the SSE stream from Ollama's chat endpoint, emitting tokens via
 /// the provided [`TokenSink`].
 ///
@@ -114,9 +182,9 @@ pub async fn process_chat_stream<S: TokenSink + ?Sized>(
                             continue;
                         }
 
-                        match serde_json::from_str::<serde_json::Value>(&line) {
-                            Ok(mut token_data) => {
-                                if let Some(err) = token_data.get("error") {
+                        match serde_json::from_str::<OllamaChatLine>(&line) {
+                            Ok(line_data) => {
+                                if let Some(err) = line_data.error.0.as_ref() {
                                     let msg = err.as_str().map(str::to_owned).unwrap_or_else(|| err.to_string());
                                     sink.emit_error(
                                         &BackendError::new(error_codes::OLLAMA_ERROR, msg)
@@ -125,11 +193,7 @@ pub async fn process_chat_stream<S: TokenSink + ?Sized>(
                                     break;
                                 }
 
-                                if let Some(obj) = token_data.as_object_mut() {
-                                    obj.insert("requestId".to_string(), json!(request_id));
-                                }
-
-                                match serde_json::from_value::<OllamaToken>(token_data) {
+                                match line_data.into_token(request_id) {
                                     Ok(token) => {
                                         *token_count += 1;
                                         sink.emit_token(&token);

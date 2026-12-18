@@ -460,6 +460,57 @@ async fn process_chat_stream_emits_tokens_in_order() {
     assert!(error_rx.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn process_chat_stream_preserves_the_complete_token_event_shape() {
+    let mut server = mockito::Server::new_async().await;
+    let body = concat!(
+        "{\"model\":\"llama3\",\"created_at\":\"2024-01-01T00:00:00Z\",",
+        "\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"done\":true,",
+        "\"total_duration\":11,\"load_duration\":12,\"prompt_eval_count\":13,",
+        "\"prompt_eval_duration\":14,\"completion_tokens\":15,\"eval_duration\":16,",
+        "\"prompt_tokens\":17,\"total_tokens\":18,\"requestId\":\"server-supplied\"}\n"
+    );
+    let response = mock_chat_response(&mut server, body).await;
+
+    let (token_tx, mut token_rx) = mpsc::unbounded_channel();
+    let (error_tx, mut error_rx) = mpsc::unbounded_channel();
+    let sink = ChannelSink { token_tx, error_tx };
+    let cancel_token = CancellationToken::new();
+    let mut token_count = 0;
+
+    process_chat_stream(
+        &sink,
+        "local-request-id",
+        response,
+        &cancel_token,
+        Duration::from_millis(500),
+        &mut token_count,
+    )
+    .await;
+
+    let token = token_rx.try_recv().expect("token should be emitted");
+    assert_eq!(
+        serde_json::to_value(token).unwrap(),
+        serde_json::json!({
+            "model": "llama3",
+            "createdAt": "2024-01-01T00:00:00Z",
+            "message": {"role": "assistant", "content": "done"},
+            "done": true,
+            "totalDuration": 11,
+            "loadDuration": 12,
+            "promptEvalCount": 13,
+            "promptEvalDuration": 14,
+            "evalCount": 15,
+            "evalDuration": 16,
+            "promptTokens": 17,
+            "totalTokens": 18,
+            "requestId": "local-request-id"
+        })
+    );
+    assert_eq!(token_count, 1);
+    assert!(error_rx.try_recv().is_err());
+}
+
 // ── streaming: cancellation mid-stream ──────────────────────────
 
 #[tokio::test]
@@ -1120,6 +1171,63 @@ async fn chat_unreachable_server_removes_abort_handle_and_cache_entry() {
         !REQUEST_CACHE.contains_key(req_id),
         "REQUEST_CACHE entry leaked after connection failure"
     );
+}
+
+#[tokio::test]
+async fn abort_during_retried_request_cancels_promptly_and_releases_chat_permit() {
+    let _guard = setup().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test server should bind");
+    let address = listener.local_addr().unwrap();
+    let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
+
+    // The first connection closes before producing a response, triggering a
+    // retry. The retried connection stays open without responding so the
+    // abort must interrupt the HTTP request itself.
+    let server = tokio::spawn(async move {
+        let (first_socket, _) = listener.accept().await.expect("first connection");
+        drop(first_socket);
+
+        let (second_socket, _) = listener.accept().await.expect("retried connection");
+        let _ = retry_tx.send(());
+        let _keep_open = second_socket;
+        std::future::pending::<()>().await;
+    });
+
+    let req_id = "abort-during-retry";
+    let request = chat_req(&format!("http://{address}"), req_id);
+    let chat = tokio::spawn(async move { OllamaChatService.chat(request).await });
+
+    tokio::time::timeout(Duration::from_secs(2), retry_rx)
+        .await
+        .expect("retry should start promptly")
+        .expect("test server should report the retry");
+    assert_eq!(
+        CONCURRENT_SEMAPHORE.available_permits(),
+        MAX_CONCURRENT_CHATS - 1
+    );
+
+    let abort = musaed_lib::ollama::abort_service::abort_chat(req_id.to_string()).await;
+    assert!(abort.success);
+
+    let result = tokio::time::timeout(Duration::from_secs(1), chat)
+        .await
+        .expect("abort should interrupt the pending HTTP request")
+        .expect("chat task should not panic");
+    let error = result.expect_err("cancelled chat should report cancellation");
+    assert_eq!(error.code, "ABORTED");
+    assert_eq!(error.request_id.as_deref(), Some(req_id));
+    assert!(!ABORT_HANDLES.contains_key(req_id));
+    assert!(!REQUEST_CACHE.contains_key(req_id));
+    assert_eq!(
+        CONCURRENT_SEMAPHORE.available_permits(),
+        MAX_CONCURRENT_CHATS,
+        "cancelling the request must release its chat permit"
+    );
+
+    server.abort();
+    let _ = server.await;
 }
 
 // ── abort_service: handle + cache removal ───────────────────────
