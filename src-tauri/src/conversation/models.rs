@@ -50,32 +50,13 @@ pub struct ChatSettings {
     pub close_to_tray: bool,
 }
 
-impl Default for ChatSettings {
-    fn default() -> Self {
-        Self {
-            temperature: 0.7,
-            top_k: 40,
-            top_p: 0.9,
-            num_predict: 2048,
-            num_ctx: 4096,
-            stop: Vec::new(),
-            system_prompt: String::new(),
-            ollama_url: "http://localhost:11434".to_string(),
-            language: "en".to_string(),
-            theme: "system".to_string(),
-            has_detected_language: false,
-            enter_to_send: true,
-            chat_retention_days: 0,
-            enable_latex: false,
-            enable_mermaid: true,
-            density: 1.0,
-            sidebar_width: 260,
-            sidebar_collapsed: false,
-            show_token_indicator: true,
-            close_to_tray: true,
-        }
-    }
-}
+// `Default` values are generated from the shared TypeScript settings
+// constant (packages/contracts/src/constants.ts) so the two sides cannot
+// drift; regenerate with `pnpm codegen:validation`.
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/generated_defaults.rs"
+));
 
 #[derive(Debug, Serialize, Deserialize, Clone, Type)]
 #[serde(rename_all = "camelCase")]
