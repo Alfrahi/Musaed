@@ -385,7 +385,7 @@ async fn phase_delete_stale<R: tauri::Runtime>(
         let s = ctx.store.write().await;
         for (i, file_id) in files_to_delete.iter().enumerate() {
             ctx.check_cancelled()?;
-            s.delete_file(*file_id).await?;
+            s.delete_file(*file_id, &|| ctx.check_cancelled()).await?;
             if i % 100 == 0 {
                 ctx.emit(
                     IndexPhase::DeletingStale,

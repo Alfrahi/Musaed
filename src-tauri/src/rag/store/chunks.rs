@@ -1,6 +1,6 @@
 //! Chunk CRUD operations.
 
-use super::bm25_stats::{add_chunk_stats, remove_chunk_stats};
+use super::bm25_stats::{add_chunks_stats, remove_chunks_stats};
 use super::connection::MAX_EMBEDDING_DIMENSION;
 use crate::rag::error::{RagError, RagResult};
 use crate::rag::types::ChunkRow;
@@ -121,12 +121,14 @@ pub(super) async fn insert_chunks_with_embeddings(
 }
 
 /// Transaction-scoped body of [`insert_chunks_with_embeddings`]: validates
-/// the embedding shape contract, then writes the chunks, their per-chunk
-/// corpus statistics, and the embeddings into an already-open transaction.
-/// The caller owns commit and rollback. `check_cancelled` is polled every
-/// 100 chunks so a pathological file cannot stall an abort for the whole
-/// insert; its error rolls the transaction back, preserving the
-/// all-or-nothing per-file guarantee.
+/// the embedding shape contract, then writes the chunks, their embeddings,
+/// and their corpus statistics into an already-open transaction — the
+/// statistics in one batched pass after the chunk loop, using multi-row
+/// statements instead of one statement per unique term per chunk. The caller
+/// owns commit and rollback. `check_cancelled` is polled every 100 chunks so
+/// a pathological file cannot stall an abort for the whole insert; its error
+/// rolls the transaction back, preserving the all-or-nothing per-file
+/// guarantee.
 pub(super) fn insert_chunks_with_embeddings_in_tx(
     tx: &rusqlite::Transaction<'_>,
     chunks: &[ChunkRow],
@@ -135,6 +137,12 @@ pub(super) fn insert_chunks_with_embeddings_in_tx(
     check_cancelled: &(dyn Fn() -> RagResult<()> + Send + Sync),
 ) -> RagResult<()> {
     validate_embedding_shape(tx, chunks, embeddings, embedding_dimension)?;
+
+    // Corpus statistics are collected here and applied in one batched pass
+    // after the insert loop. Inside this transaction the deferred write keeps
+    // the all-or-nothing guarantee: any error rolls the chunk inserts and the
+    // statistics back together.
+    let mut stat_entries: Vec<(&str, i64, &str)> = Vec::with_capacity(chunks.len());
 
     {
         let mut chunk_stmt = tx.prepare(
@@ -161,7 +169,7 @@ pub(super) fn insert_chunks_with_embeddings_in_tx(
             ])?;
 
             let chunk_id = tx.last_insert_rowid();
-            add_chunk_stats(tx, &chunk.project_id, chunk_id, &chunk.content)?;
+            stat_entries.push((chunk.project_id.as_str(), chunk_id, chunk.content.as_str()));
 
             if let Some(embedding) = embeddings.get(i) {
                 let mut padded = vec![0.0f32; MAX_EMBEDDING_DIMENSION];
@@ -172,6 +180,12 @@ pub(super) fn insert_chunks_with_embeddings_in_tx(
             }
         }
     }
+
+    add_chunks_stats(tx, &stat_entries, check_cancelled)?;
+
+    // Observe an abort that arrived during the statistics pass (or after its
+    // last aggregation poll) before the caller commits the per-file unit.
+    check_cancelled()?;
     Ok(())
 }
 
@@ -216,7 +230,9 @@ pub(super) async fn delete_file_chunks(
 ) -> RagResult<()> {
     let conn = store.write_conn().await;
     let tx = conn.unchecked_transaction()?;
-    delete_file_chunks_in_tx(&tx, project_id, file_id)?;
+    // The standalone delete has no cancellation source of its own; the
+    // per-file replacement path supplies its own callback.
+    delete_file_chunks_in_tx(&tx, project_id, file_id, &|| Ok(()))?;
     tx.commit()?;
     Ok(())
 }
@@ -224,11 +240,13 @@ pub(super) async fn delete_file_chunks(
 /// Transaction-scoped body of [`delete_file_chunks`]: removes the file's
 /// embeddings, chunks, and their corpus statistics inside an already-open
 /// transaction. The caller owns commit and rollback; errors are returned to
-/// the caller rather than discarded.
+/// the caller rather than discarded. `check_cancelled` is polled every 100
+/// chunks during the statistics pass, matching the insert path's cadence.
 pub(super) fn delete_file_chunks_in_tx(
     tx: &rusqlite::Transaction<'_>,
     project_id: &str,
     file_id: i64,
+    check_cancelled: &(dyn Fn() -> RagResult<()> + Send + Sync),
 ) -> RagResult<()> {
     // Collect chunk contents before deletion so corpus stats can be decremented.
     let contents: Vec<(i64, String)> = {
@@ -248,10 +266,14 @@ pub(super) fn delete_file_chunks_in_tx(
     // Delete chunks
     tx.execute("DELETE FROM chunks WHERE file_id = ?1", params![file_id])?;
 
-    // Remove corpus stats for the deleted chunks.
-    for (chunk_id, content) in contents {
-        remove_chunk_stats(tx, project_id, chunk_id, &content)?;
-    }
+    // Remove the deleted chunks' corpus statistics in one batched pass:
+    // per-term decrements are aggregated before writing instead of issuing
+    // an update and a delete per unique term per chunk.
+    let stat_entries: Vec<(&str, i64, &str)> = contents
+        .iter()
+        .map(|(chunk_id, content)| (project_id, *chunk_id, content.as_str()))
+        .collect();
+    remove_chunks_stats(tx, &stat_entries, check_cancelled)?;
 
     Ok(())
 }

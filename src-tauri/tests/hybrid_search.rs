@@ -50,6 +50,31 @@ async fn store_lexical_chunk(store: &RagStore, chunk: ChunkRow) {
         .unwrap();
 }
 
+/// Raw corpus-statistics state for a project: `(length row count, length
+/// sum, sorted (term, doc_count) rows)`, read straight from the tables so a
+/// lazy rebuild cannot mask a defect in the batched write path.
+async fn raw_stats(store: &RagStore, project_id: &str) -> (i64, i64, Vec<(String, i64)>) {
+    let conn = store.read_conn().await;
+    let (len_rows, len_sum): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(len), 0) FROM bm25_doc_len WHERE project_id = ?1",
+            rusqlite::params![project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT term, doc_count FROM bm25_doc_freq WHERE project_id = ?1 ORDER BY term")
+        .unwrap();
+    let freq_rows: Vec<(String, i64)> = stmt
+        .query_map(rusqlite::params![project_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    (len_rows, len_sum, freq_rows)
+}
+
 #[tokio::test]
 async fn test_create_and_get_project() {
     let store = test_store();
@@ -474,7 +499,7 @@ async fn test_delete_file_cascades() {
         .await
         .unwrap();
 
-    store.delete_file(file_id).await.unwrap();
+    store.delete_file(file_id, &|| Ok(())).await.unwrap();
 
     let chunks = store.get_file_chunks(file_id).await.unwrap();
     assert!(chunks.is_empty());
@@ -554,7 +579,7 @@ async fn test_delete_file_no_deadlock() {
 
     // This call would previously deadlock.
     store
-        .delete_file(file_id)
+        .delete_file(file_id, &|| Ok(()))
         .await
         .expect("delete_file should succeed");
 
@@ -1448,6 +1473,200 @@ async fn test_replace_file_index_cancellation_mid_insert_leaves_previous_state()
     assert_eq!(chunks[0].content, "old chunk");
 }
 
+/// Cancellation must abort the per-file unit even when it arrives during the
+/// batched statistics pass (after the chunk insert loop has finished) — and
+/// the transaction must roll back rather than commit the new file state.
+#[tokio::test]
+async fn test_replace_file_index_cancellation_during_statistics_pass_rolls_back() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("cancelstats", "C", "/tmp/cancelstats"))
+        .await
+        .unwrap();
+
+    let file = FileRecord {
+        id: None,
+        project_id: "cancelstats".to_string(),
+        relative_path: "src/lib.rs".to_string(),
+        file_hash: "old-hash".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 1,
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let old_chunk = ChunkRow {
+        id: None,
+        project_id: "cancelstats".to_string(),
+        file_id,
+        chunk_index: 0,
+        content: "old chunk".to_string(),
+        chunk_type: "text".to_string(),
+        language: None,
+        start_line: 1,
+        end_line: 1,
+        metadata: serde_json::json!({}),
+    };
+    let old_embedding = vec![0.0f32; 768];
+    store
+        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding], 768)
+        .await
+        .unwrap();
+
+    let new_file = FileRecord {
+        file_hash: "new-hash".to_string(),
+        file_size: 20,
+        chunk_count: 1,
+        ..file.clone()
+    };
+    let new_chunk = RawChunk {
+        content: "new chunk newtoken".to_string(),
+        chunk_type: ChunkType::Text,
+        language: None,
+        start_line: 1,
+        end_line: 2,
+        metadata: serde_json::json!({}),
+    };
+    let new_embedding = vec![0.0f32; 768];
+
+    // Poll sequence for one old and one new chunk: 1 = delete-phase
+    // statistics aggregation, 2 = chunk insert loop, 3 = add-side statistics
+    // aggregation, 4 = final pre-commit check. Aborting on poll 3 proves the
+    // add-side statistics pass observes cancellation; without that poll the
+    // unit would reach commit despite the abort.
+    let polls = std::sync::Arc::new(AtomicU64::new(0));
+    let polls_for_callback = std::sync::Arc::clone(&polls);
+    let check = move || {
+        if polls_for_callback.fetch_add(1, Ordering::SeqCst) >= 2 {
+            Err(musaed_lib::rag::error::RagError::Cancelled(
+                "aborted during statistics pass".to_string(),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let result = store
+        .replace_file_index(&new_file, &[new_chunk], &[new_embedding], 768, &check)
+        .await;
+    assert!(
+        matches!(result, Err(musaed_lib::rag::error::RagError::Cancelled(_))),
+        "cancellation during the statistics pass must surface, got: {result:?}"
+    );
+
+    // The whole unit rolled back: previous hash, previous chunk, and the raw
+    // statistics tables still describe only the old chunk.
+    let stored = store
+        .get_file_by_path("cancelstats", "src/lib.rs")
+        .await
+        .unwrap()
+        .expect("file row must survive the aborted replacement");
+    assert_eq!(stored.file_hash, "old-hash");
+    let chunks = store.get_file_chunks(file_id).await.unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].content, "old chunk");
+    let (len_rows, len_sum, freq_rows) = raw_stats(&store, "cancelstats").await;
+    assert_eq!(len_rows, 1);
+    assert_eq!(len_sum, 2);
+    assert_eq!(
+        freq_rows,
+        vec![("chunk".to_string(), 1), ("old".to_string(), 1)]
+    );
+}
+
+/// An abort that arrives after the statistics pass has finished — between
+/// its last aggregation poll and the commit — must also roll the unit back:
+/// the final cancellation check runs before the caller can commit.
+#[tokio::test]
+async fn test_replace_file_index_cancellation_after_statistics_pass_rolls_back() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("cancelend", "C", "/tmp/cancelend"))
+        .await
+        .unwrap();
+
+    let file = FileRecord {
+        id: None,
+        project_id: "cancelend".to_string(),
+        relative_path: "src/lib.rs".to_string(),
+        file_hash: "old-hash".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 1,
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let old_chunk = ChunkRow {
+        id: None,
+        project_id: "cancelend".to_string(),
+        file_id,
+        chunk_index: 0,
+        content: "old chunk".to_string(),
+        chunk_type: "text".to_string(),
+        language: None,
+        start_line: 1,
+        end_line: 1,
+        metadata: serde_json::json!({}),
+    };
+    let old_embedding = vec![0.0f32; 768];
+    store
+        .insert_chunks_with_embeddings(&[old_chunk], &[old_embedding], 768)
+        .await
+        .unwrap();
+
+    let new_file = FileRecord {
+        file_hash: "new-hash".to_string(),
+        file_size: 20,
+        chunk_count: 1,
+        ..file.clone()
+    };
+    let new_chunk = RawChunk {
+        content: "new chunk newtoken".to_string(),
+        chunk_type: ChunkType::Text,
+        language: None,
+        start_line: 1,
+        end_line: 2,
+        metadata: serde_json::json!({}),
+    };
+    let new_embedding = vec![0.0f32; 768];
+
+    // Same poll sequence as above: polls 1 (delete-phase aggregation),
+    // 2 (insert loop), and 3 (add-side aggregation) pass; poll 4 — the
+    // final check before the unit returns to the caller for commit — aborts.
+    let polls = std::sync::Arc::new(AtomicU64::new(0));
+    let polls_for_callback = std::sync::Arc::clone(&polls);
+    let check = move || {
+        if polls_for_callback.fetch_add(1, Ordering::SeqCst) >= 3 {
+            Err(musaed_lib::rag::error::RagError::Cancelled(
+                "aborted after statistics pass".to_string(),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let result = store
+        .replace_file_index(&new_file, &[new_chunk], &[new_embedding], 768, &check)
+        .await;
+    assert!(
+        matches!(result, Err(musaed_lib::rag::error::RagError::Cancelled(_))),
+        "cancellation after the statistics pass must surface, got: {result:?}"
+    );
+
+    let stored = store
+        .get_file_by_path("cancelend", "src/lib.rs")
+        .await
+        .unwrap()
+        .expect("file row must survive the aborted replacement");
+    assert_eq!(stored.file_hash, "old-hash");
+    let chunks = store.get_file_chunks(file_id).await.unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].content, "old chunk");
+    let (len_rows, len_sum, freq_rows) = raw_stats(&store, "cancelend").await;
+    assert_eq!(len_rows, 1);
+    assert_eq!(len_sum, 2);
+    assert_eq!(
+        freq_rows,
+        vec![("chunk".to_string(), 1), ("old".to_string(), 1)]
+    );
+}
+
 /// A failure while deleting the previous chunks must abort the ENTIRE
 /// per-file replacement — including the file-row hash write — so the file
 /// keeps its previous index state and the next indexing pass re-processes it.
@@ -1974,7 +2193,7 @@ async fn test_delete_file_removes_corpus_stats() {
     }
 
     // Delete the second file (the stale-cleanup path used by reindex).
-    store.delete_file(file_ids[1]).await.unwrap();
+    store.delete_file(file_ids[1], &|| Ok(())).await.unwrap();
 
     let stats = store.load_corpus_stats("pdel").await.unwrap();
     assert_eq!(stats.doc_count, 1);
@@ -1985,4 +2204,321 @@ async fn test_delete_file_removes_corpus_stats() {
     assert_eq!(stats.doc_freq.get("banana"), Some(&1));
     // avg_doc_len must reflect only the surviving 2-token chunk.
     assert_eq!(stats.avg_doc_len, 2.0);
+}
+
+// ---------------------------------------------------------------------------
+// Batched corpus-statistics writes: per-term maintenance is aggregated and
+// applied with multi-row statements capped at 100 tuples each. Exactness must
+// survive the statement cap — a batch larger than one statement (263 chunks
+// and 264 distinct terms here) must produce the same document frequencies,
+// lengths, and averages as per-chunk maintenance, and removal must decrement
+// by exactly the removed chunks' contribution.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_stats_batching_preserves_exact_counts_across_statement_batches() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("batchstat", "B", "/tmp/batchstat"))
+        .await
+        .unwrap();
+
+    // File A: 260 chunks sharing "shared" plus one unique lowercase term
+    // each — both the per-chunk length rows (one per chunk) and the term
+    // deltas (261 unique terms) span more than one multi-row statement.
+    let file_a = FileRecord {
+        id: None,
+        project_id: "batchstat".to_string(),
+        relative_path: "a.rs".to_string(),
+        file_hash: "h".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 260,
+    };
+    let file_a_id = store.upsert_file(&file_a).await.unwrap();
+    let chunks_a: Vec<ChunkRow> = (0..260)
+        .map(|i| ChunkRow {
+            id: None,
+            project_id: "batchstat".to_string(),
+            file_id: file_a_id,
+            chunk_index: i,
+            content: format!("shared ztok{i}"),
+            chunk_type: "text".to_string(),
+            language: None,
+            start_line: i + 1,
+            end_line: i + 1,
+            metadata: serde_json::json!({}),
+        })
+        .collect();
+    let embeddings_a: Vec<Vec<f32>> = (0..260).map(|_| vec![0.0f32; 768]).collect();
+    store
+        .insert_chunks_with_embeddings(&chunks_a, &embeddings_a, 768)
+        .await
+        .unwrap();
+
+    // File B: 3 chunks on the same shared term, inserted in a second call.
+    let file_b = FileRecord {
+        id: None,
+        project_id: "batchstat".to_string(),
+        relative_path: "b.rs".to_string(),
+        file_hash: "h".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 3,
+    };
+    let file_b_id = store.upsert_file(&file_b).await.unwrap();
+    let chunks_b: Vec<ChunkRow> = (0..3)
+        .map(|i| ChunkRow {
+            id: None,
+            project_id: "batchstat".to_string(),
+            file_id: file_b_id,
+            chunk_index: i,
+            content: format!("shared ytok{i}"),
+            chunk_type: "text".to_string(),
+            language: None,
+            start_line: i + 1,
+            end_line: i + 1,
+            metadata: serde_json::json!({}),
+        })
+        .collect();
+    let embeddings_b: Vec<Vec<f32>> = (0..3).map(|_| vec![0.0f32; 768]).collect();
+    store
+        .insert_chunks_with_embeddings(&chunks_b, &embeddings_b, 768)
+        .await
+        .unwrap();
+
+    // Assert the RAW tables first: the batched write path itself must have
+    // produced these rows. Going only through load_corpus_stats would let a
+    // rebuild silently repair (and thereby mask) a maintenance defect.
+    let (len_rows, len_sum, freq_rows) = raw_stats(&store, "batchstat").await;
+    assert_eq!(len_rows, 263, "one length row per chunk");
+    assert_eq!(len_sum, 526, "263 chunks × 2 tokens");
+    assert_eq!(freq_rows.len(), 264, "263 unique terms plus the shared one");
+    assert_eq!(
+        freq_rows.first(),
+        Some(&("shared".to_string(), 263)),
+        "the shared term appears in every chunk exactly once"
+    );
+    assert!(freq_rows.iter().skip(1).all(|(_, n)| *n == 1));
+
+    // The served statistics agree with the raw rows. Every chunk carries
+    // exactly 2 tokens; every term except "shared" is present in exactly one
+    // chunk. The 260 length rows and 264 term deltas exceed the 100-tuple
+    // statement cap, so they span several statements — terms early, late,
+    // and in the middle of the sorted batch must all have landed exactly
+    // once.
+    let stats = store.load_corpus_stats("batchstat").await.unwrap();
+    assert_eq!(stats.doc_count, 263);
+    assert_eq!(stats.doc_freq.get("shared"), Some(&263));
+    assert_eq!(stats.doc_freq.get("ztok0"), Some(&1));
+    assert_eq!(stats.doc_freq.get("ztok149"), Some(&1));
+    assert_eq!(stats.doc_freq.get("ztok150"), Some(&1));
+    assert_eq!(stats.doc_freq.get("ztok259"), Some(&1));
+    assert_eq!(stats.doc_freq.get("ytok2"), Some(&1));
+    assert_eq!(stats.doc_freq.len(), 264);
+    assert_eq!(stats.avg_doc_len, 2.0);
+
+    // Deleting file A decrements the shared term by exactly its 260 chunks
+    // and drops every term only file A carried, across both statements.
+    store.delete_file(file_a_id, &|| Ok(())).await.unwrap();
+
+    // Raw tables again, before any rebuild could mask a removal defect.
+    let (len_rows, len_sum, freq_rows) = raw_stats(&store, "batchstat").await;
+    assert_eq!(len_rows, 3, "only file B's length rows remain");
+    assert_eq!(len_sum, 6);
+    assert_eq!(
+        freq_rows.len(),
+        4,
+        "only the shared term and file B's three"
+    );
+    assert_eq!(freq_rows.first(), Some(&("shared".to_string(), 3)));
+    assert!(freq_rows.iter().skip(1).all(|(_, n)| *n == 1));
+
+    let stats = store.load_corpus_stats("batchstat").await.unwrap();
+    assert_eq!(stats.doc_count, 3);
+    assert_eq!(stats.doc_freq.get("shared"), Some(&3));
+    assert_eq!(stats.doc_freq.get("ztok0"), None);
+    assert_eq!(stats.doc_freq.get("ztok259"), None);
+    assert_eq!(stats.doc_freq.get("ytok0"), Some(&1));
+    assert_eq!(stats.doc_freq.get("ytok2"), Some(&1));
+    assert_eq!(stats.doc_freq.len(), 4);
+    assert_eq!(stats.avg_doc_len, 2.0);
+}
+
+/// When a project has chunks but empty statistics tables (the state schema
+/// migrations leave behind), loading the corpus statistics must rebuild them
+/// from `chunks` and return exact values. The rebuild must scope its deletes
+/// to the one project so a coexisting project's statistics rows survive.
+#[tokio::test]
+async fn test_corpus_statistics_rebuild_from_empty_tables_restores_exact_counts() {
+    let store = test_store();
+    store
+        .create_project(&make_test_project("rebuild", "R", "/tmp/rebuild"))
+        .await
+        .unwrap();
+    store
+        .create_project(&make_test_project("other", "O", "/tmp/other"))
+        .await
+        .unwrap();
+
+    let seed = async |project: &str, contents: &[&str]| {
+        let file = FileRecord {
+            id: None,
+            project_id: project.to_string(),
+            relative_path: "f.rs".to_string(),
+            file_hash: "h".to_string(),
+            file_size: 10,
+            modified_at: "2024-01-01".to_string(),
+            chunk_count: contents.len(),
+        };
+        let file_id = store.upsert_file(&file).await.unwrap();
+        for (i, content) in contents.iter().enumerate() {
+            store_lexical_chunk(
+                &store,
+                ChunkRow {
+                    id: None,
+                    project_id: project.to_string(),
+                    file_id,
+                    chunk_index: i,
+                    content: content.to_string(),
+                    chunk_type: "text".to_string(),
+                    language: None,
+                    start_line: i + 1,
+                    end_line: i + 1,
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .await;
+        }
+    };
+    seed("rebuild", &["alpha beta", "alpha gamma", "delta"]).await;
+    seed("other", &["zeta"]).await;
+
+    // Simulate the migrated-empty state: chunks exist, statistics tables are
+    // wiped. Wipe only the "rebuild" project's rows so the scoping of the
+    // rebuild's deletes is observable against "other"'s live rows.
+    {
+        let conn = store.write_conn().await;
+        conn.execute_batch(
+            "DELETE FROM bm25_doc_len WHERE project_id = 'rebuild';
+             DELETE FROM bm25_doc_freq WHERE project_id = 'rebuild';",
+        )
+        .unwrap();
+    }
+
+    // The load rebuilds and returns exact statistics for the wiped project.
+    let stats = store.load_corpus_stats("rebuild").await.unwrap();
+    assert_eq!(stats.doc_count, 3);
+    assert_eq!(stats.doc_freq.get("alpha"), Some(&2));
+    assert_eq!(stats.doc_freq.get("beta"), Some(&1));
+    assert_eq!(stats.doc_freq.get("gamma"), Some(&1));
+    assert_eq!(stats.doc_freq.get("delta"), Some(&1));
+    assert!((stats.avg_doc_len - 5.0 / 3.0).abs() < 1e-6);
+
+    // The rebuild's deletes stayed scoped: the coexisting project's rows
+    // (which were populated before the wipe) are still present — a full
+    // re-load of "other" would silently re-derive them and mask an unscoped
+    // delete, so assert on the rows themselves.
+    {
+        let conn = store.read_conn().await;
+        let other_freq: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bm25_doc_freq WHERE project_id = 'other'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let other_len: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bm25_doc_len WHERE project_id = 'other'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_freq, 1);
+        assert_eq!(other_len, 1);
+    }
+
+    // The rebuilt tables persist: a second load reads without rebuilding and
+    // returns the same values.
+    let stats_again = store.load_corpus_stats("rebuild").await.unwrap();
+    assert_eq!(stats_again.doc_freq, stats.doc_freq);
+    assert_eq!(stats_again.doc_count, stats.doc_count);
+    assert_eq!(stats_again.avg_doc_len, stats.avg_doc_len);
+}
+
+/// Concurrent loads over a statistics-less project all take the rebuild path
+/// and queue for the single writer connection. Every load must terminate and
+/// every result must describe the same corpus — no lost updates, no partial
+/// rebuild visible to a concurrent reader, no deadlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_statistics_rebuilds_agree_and_terminate() {
+    let store = std::sync::Arc::new(test_store());
+    store
+        .create_project(&make_test_project("crebuild", "C", "/tmp/crebuild"))
+        .await
+        .unwrap();
+
+    let file = FileRecord {
+        id: None,
+        project_id: "crebuild".to_string(),
+        relative_path: "f.rs".to_string(),
+        file_hash: "h".to_string(),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: 30,
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let chunks: Vec<ChunkRow> = (0..30)
+        .map(|i| ChunkRow {
+            id: None,
+            project_id: "crebuild".to_string(),
+            file_id,
+            chunk_index: i,
+            content: format!("shared wtok{i}"),
+            chunk_type: "text".to_string(),
+            language: None,
+            start_line: i + 1,
+            end_line: i + 1,
+            metadata: serde_json::json!({}),
+        })
+        .collect();
+    let embeddings: Vec<Vec<f32>> = (0..30).map(|_| vec![0.0f32; 768]).collect();
+    store
+        .insert_chunks_with_embeddings(&chunks, &embeddings, 768)
+        .await
+        .unwrap();
+
+    // Wipe this project's statistics tables so every concurrent load takes
+    // the rebuild path and queues for the writer connection. Scoped to the
+    // test's own project so no other project's statistics can be affected.
+    {
+        let conn = store.write_conn().await;
+        conn.execute_batch(
+            "DELETE FROM bm25_doc_len WHERE project_id = 'crebuild';
+             DELETE FROM bm25_doc_freq WHERE project_id = 'crebuild';",
+        )
+        .unwrap();
+    }
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let s = std::sync::Arc::clone(&store);
+        handles.push(tokio::spawn(async move {
+            s.load_corpus_stats("crebuild").await.unwrap()
+        }));
+    }
+    let mut results = Vec::new();
+    for handle in handles {
+        results.push(handle.await.expect("statistics rebuild task panicked"));
+    }
+
+    let first = results.pop().unwrap();
+    assert_eq!(first.doc_count, 30);
+    assert_eq!(first.doc_freq.get("shared"), Some(&30));
+    for stats in results {
+        assert_eq!(stats.doc_freq, first.doc_freq);
+        assert_eq!(stats.doc_count, first.doc_count);
+        assert_eq!(stats.avg_doc_len, first.avg_doc_len);
+    }
 }

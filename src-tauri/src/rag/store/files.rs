@@ -1,6 +1,6 @@
 //! File record CRUD operations.
 
-use super::bm25_stats::remove_chunk_stats;
+use super::bm25_stats::remove_chunks_stats;
 use super::chunks::{delete_file_chunks_in_tx, insert_chunks_with_embeddings_in_tx};
 use crate::rag::error::{RagError, RagResult};
 use crate::rag::types::{ChunkRow, FileRecord, RawChunk};
@@ -101,7 +101,7 @@ pub(super) async fn replace_file_index(
         ..file.clone()
     };
     let file_id = upsert_file_in_tx(&tx, &file_row)?;
-    delete_file_chunks_in_tx(&tx, &file.project_id, file_id)?;
+    delete_file_chunks_in_tx(&tx, &file.project_id, file_id, check_cancelled)?;
 
     let chunk_rows: Vec<ChunkRow> = chunks
         .iter()
@@ -137,7 +137,14 @@ pub(super) async fn replace_file_index(
 /// lock acquisition to prevent race conditions, and within a **single
 /// transaction** so a crash between statements cannot leave the DB in an
 /// inconsistent state (orphaned chunks/embeddings for a deleted file).
-pub(super) async fn delete_file(store: &super::RagStore, file_id: i64) -> RagResult<()> {
+/// `check_cancelled` is polled every 100 chunks during the statistics pass
+/// and once more before the file row is deleted, so an abort rolls the whole
+/// unit back rather than committing a partially processed deletion.
+pub(super) async fn delete_file(
+    store: &super::RagStore,
+    file_id: i64,
+    check_cancelled: &(dyn Fn() -> RagResult<()> + Send + Sync),
+) -> RagResult<()> {
     let conn = store.write_conn().await;
     let tx = conn.unchecked_transaction()?;
 
@@ -169,10 +176,18 @@ pub(super) async fn delete_file(store: &super::RagStore, file_id: i64) -> RagRes
         rusqlite::params![file_id],
     )?;
 
-    // Remove corpus stats for the deleted chunks.
-    for (chunk_id, project_id, content) in contents {
-        remove_chunk_stats(&tx, &project_id, chunk_id, &content)?;
-    }
+    // Remove the deleted chunks' corpus statistics in one batched pass:
+    // per-term decrements are aggregated before writing instead of issuing
+    // an update and a delete per unique term per chunk.
+    let stat_entries: Vec<(&str, i64, &str)> = contents
+        .iter()
+        .map(|(chunk_id, project_id, content)| (project_id.as_str(), *chunk_id, content.as_str()))
+        .collect();
+    remove_chunks_stats(&tx, &stat_entries, check_cancelled)?;
+
+    // Observe an abort that arrived during the statistics pass before the
+    // file row (and the unit) is committed.
+    check_cancelled()?;
 
     // Delete file
     tx.execute(
@@ -366,7 +381,7 @@ mod tests {
             let tx = conn.unchecked_transaction().unwrap();
             let replaced_id = upsert_file_in_tx(&tx, &new_file).unwrap();
             assert_eq!(replaced_id, file_id, "replacement must reuse the file row");
-            delete_file_chunks_in_tx(&tx, &project_id, replaced_id).unwrap();
+            delete_file_chunks_in_tx(&tx, &project_id, replaced_id, &|| Ok(())).unwrap();
             drop(tx); // no commit — the whole unit is rolled back
         }
 

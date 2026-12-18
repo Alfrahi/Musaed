@@ -267,8 +267,12 @@ impl RagStore {
         .await
     }
 
-    pub async fn delete_file(&self, file_id: i64) -> RagResult<()> {
-        delete_file(self, file_id).await
+    pub async fn delete_file(
+        &self,
+        file_id: i64,
+        check_cancelled: &(dyn Fn() -> RagResult<()> + Send + Sync),
+    ) -> RagResult<()> {
+        delete_file(self, file_id, check_cancelled).await
     }
 
     pub async fn get_file_by_path(
@@ -372,12 +376,185 @@ impl RagStore {
     }
 
     /// Load corpus-wide BM25 statistics for a project, rebuilding them from
-    /// `chunks` when the tables are empty (v4 backfill / drift recovery).
+    /// `chunks` when they are missing or inconsistent (migration backfill /
+    /// drift recovery).
+    ///
+    /// The rebuild is a write, so it runs on the writer connection like every
+    /// other write: the fast path assesses and reads through a pool slot and
+    /// only a project whose statistics need rebuilding takes the writer slot.
+    /// The tables are re-assessed under the writer lock so concurrent loads
+    /// that queued for the slot do not repeat a rebuild another task already
+    /// committed. A rebuild holds the writer slot for one O(corpus) pass per
+    /// project; the services layer's read/write lock already excludes
+    /// indexing while a search holds its read guard, so this does not add
+    /// cross-feature contention beyond the pre-existing rebuild cost.
     pub async fn load_corpus_stats(
         &self,
         project_id: &str,
     ) -> RagResult<crate::rag::bm25::CorpusStats> {
-        let conn = self.read_conn().await;
-        load_corpus_stats(&conn, project_id)
+        {
+            let conn = self.read_conn().await;
+            if let CorpusAssessment::Fresh(stats) = assess_corpus_stats(&conn, project_id)? {
+                return Ok(stats);
+            }
+        }
+        let conn = self.write_conn().await;
+        match assess_corpus_stats(&conn, project_id)? {
+            CorpusAssessment::Fresh(stats) => Ok(stats),
+            CorpusAssessment::NeedsRebuild => {
+                rebuild_project_stats(&conn, project_id)?;
+                // The rebuild recomputes from the chunk snapshot it commits,
+                // so a consistent assessment is the expected outcome; anything
+                // else is an internal invariant violation, not a state to
+                // serve silently.
+                match assess_corpus_stats(&conn, project_id)? {
+                    CorpusAssessment::Fresh(stats) => Ok(stats),
+                    CorpusAssessment::NeedsRebuild => Err(RagError::Config(format!(
+                        "corpus statistics rebuild for project '{project_id}' \
+                         did not produce consistent statistics"
+                    ))),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{timeout, Duration};
+
+    /// Seed one project with a file and the given chunk contents through the
+    /// regular store API (which also maintains the corpus statistics).
+    /// `project_path` must be an existing directory (creation validates it);
+    /// tests pass their own temporary directory. Returns the store-generated
+    /// project id.
+    async fn seed_chunks(
+        store: &RagStore,
+        name: &str,
+        project_path: &str,
+        contents: &[&str],
+    ) -> String {
+        let project = store
+            .create_project_with_params(name, project_path, "m", &[])
+            .await
+            .unwrap();
+        let project_id = project.id;
+        let file = FileRecord {
+            id: None,
+            project_id: project_id.clone(),
+            relative_path: "f.rs".to_string(),
+            file_hash: "h".to_string(),
+            file_size: 10,
+            modified_at: "2024-01-01".to_string(),
+            chunk_count: contents.len(),
+        };
+        let file_id = store.upsert_file(&file).await.unwrap();
+        let chunks: Vec<ChunkRow> = contents
+            .iter()
+            .enumerate()
+            .map(|(i, content)| ChunkRow {
+                id: None,
+                project_id: project_id.clone(),
+                file_id,
+                chunk_index: i,
+                content: content.to_string(),
+                chunk_type: "text".to_string(),
+                language: None,
+                start_line: i + 1,
+                end_line: i + 1,
+                metadata: serde_json::json!({}),
+            })
+            .collect();
+        let embeddings: Vec<Vec<f32>> = (0..contents.len()).map(|_| vec![0.0f32; 768]).collect();
+        store
+            .insert_chunks_with_embeddings(&chunks, &embeddings, 768)
+            .await
+            .unwrap();
+        project_id
+    }
+
+    /// The degraded fallback store — opened when the vector extension cannot
+    /// be loaded — holds a single raw connection with vector features
+    /// disabled, so readers and the writer share one slot. A
+    /// rebuild-triggering load must still complete: the read guard is
+    /// released before the writer slot is taken, so the two-phase load
+    /// cannot deadlock against itself. Constructed exactly like the real
+    /// fallback: one raw connection against an already-migrated database,
+    /// `rag_enabled = false`.
+    #[tokio::test]
+    async fn single_connection_store_rebuilds_statistics_without_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rag.db");
+        let project_id = {
+            let store = RagStore::open(&db_path).unwrap();
+            seed_chunks(
+                &store,
+                "single",
+                dir.path().to_str().unwrap(),
+                &["alpha beta", "alpha gamma"],
+            )
+            .await
+            // Healthy store (and its connections) dropped here; schema and
+            // migrations are already applied to the database file.
+        };
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let store = RagStore {
+            conns: vec![Mutex::new(conn)],
+            next_slot: std::sync::atomic::AtomicUsize::new(0),
+            rag_enabled: false,
+        };
+
+        {
+            let conn = store.write_conn().await;
+            conn.execute(
+                "DELETE FROM bm25_doc_len WHERE project_id = ?1",
+                rusqlite::params![project_id],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM bm25_doc_freq WHERE project_id = ?1",
+                rusqlite::params![project_id],
+            )
+            .unwrap();
+        }
+
+        let stats = timeout(
+            Duration::from_secs(10),
+            store.load_corpus_stats(&project_id),
+        )
+        .await
+        .expect("statistics rebuild must not deadlock on a single connection")
+        .unwrap();
+        assert_eq!(stats.doc_count, 2);
+        assert_eq!(stats.doc_freq.get("alpha"), Some(&2));
+        assert_eq!(stats.doc_freq.get("beta"), Some(&1));
+        assert_eq!(stats.doc_freq.get("gamma"), Some(&1));
+    }
+
+    /// A project whose statistics are already populated takes the read-only
+    /// fast path: it must complete even while another task holds the writer
+    /// slot, because no write (and therefore no writer-slot wait) is needed.
+    #[tokio::test]
+    async fn populated_statistics_load_does_not_need_the_writer_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RagStore::open(&dir.path().join("rag.db")).unwrap();
+        let project_id = seed_chunks(
+            &store,
+            "fast",
+            dir.path().to_str().unwrap(),
+            &["alpha beta", "alpha gamma"],
+        )
+        .await;
+
+        // Occupy the writer slot for the duration of the load.
+        let _writer = store.write_conn().await;
+        let stats = timeout(Duration::from_secs(5), store.load_corpus_stats(&project_id))
+            .await
+            .expect("a populated statistics load must not wait for the writer slot")
+            .unwrap();
+        assert_eq!(stats.doc_count, 2);
+        assert_eq!(stats.doc_freq.get("alpha"), Some(&2));
     }
 }
