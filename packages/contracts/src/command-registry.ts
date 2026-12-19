@@ -304,7 +304,7 @@ export interface CommandMap {
   // Migration commands — backend SQLite schema migrations. Exposed so the
   // Settings/Diagnostics UI can run, roll back, and report on migrations.
   cmd_run_migrations: {
-    args: { target: string; targetVersion?: number; allowRollback: boolean };
+    args: { target: string; targetVersion?: number };
     return: RunMigrationsResponse;
   };
   cmd_rollback_migrations: {

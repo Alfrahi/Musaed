@@ -170,11 +170,67 @@ management and migration triggering belong entirely to the persist middleware.
 pub struct MigrationStep {
     pub version: u32,
     pub description: &'static str,
+    /// Invariant: every element contains exactly one SQL statement
+    /// (see "The single-statement invariant" below).
     pub up: &'static [&'static str],
     pub down: Option<&'static [&'static str]>,
     pub is_rollbackable: bool,
 }
+
+impl MigrationStep {
+    /// Deterministic integrity digest (xxh3-64, hex) over the step's SQL.
+    pub fn checksum(&self) -> String;
+}
 ```
+
+#### The single-statement invariant
+
+Every element of `up` and `down` must contain **exactly one SQL statement** —
+never a semicolon-separated list. The executor runs one `execute_batch` per
+element, so its "duplicate column name" tolerance and its progress/warning
+accounting are defined per statement; a two-statement element would make the
+second statement silently share the first one's tolerance. The invariant is
+enforced by a unit test (`every_step_element_is_exactly_one_sql_statement`)
+that counts statements in every element of both targets using SQLite's own
+tokenizer, so CI fails if a future edit bundles statements into one element.
+Trigger `BEGIN…END` bodies with inner semicolons are single statements and are
+handled correctly.
+
+#### Checksum integrity
+
+`checksum()` derives a digest from the step's current SQL — xxh3-64 over a
+length-prefixed serialization of the `up` elements plus a presence marker and
+the `down` elements (so "no down" and "empty down" never share a digest).
+xxh3 is a fixed published algorithm with no per-process seeding, so a digest
+recorded by one build verifies identically on every later build and platform
+(`std`'s `DefaultHasher` is explicitly unsuitable — its permutation is not
+stable across releases). Because the digest is computed from the SQL rather
+than hand-maintained, it cannot drift from the statements it protects.
+
+Behavior on every migration run (`run_migrations` and `run_migrations_sync`),
+**including when the database is already at target**:
+
+- **Recorded checksum present and matching** the shipped digest → ok.
+- **Recorded checksum present and different** → hard error
+  (`ChecksumMismatch`, naming target, version, and both digests). The shipped
+  SQL for an already-applied version changed, so the recorded database no
+  longer corresponds to the migration chain; the run never auto-skips. This
+  makes shipped steps **immutable after release** — a corrected step must be a
+  new version, not an edit.
+- **No recorded checksum** (legacy rows written before checksums existed, and
+  version stamps that never executed step SQL) → **adopted**: the shipped
+  digest is written into the row (`UPDATE … WHERE version = ? AND checksum IS
+NULL`) inside the same transaction as the verification pass. Adoption is
+  one-directional convergence — a NULL row is never _verified_ (there is
+  nothing recorded to compare against), so databases recorded by older builds
+  keep booting; adoption happens on the first run after this feature ships
+  regardless of whether any migration is pending, and from then on the row is
+  verified like any other.
+
+Every apply stamps the applied step's digest into the tracker
+(`set_version_tx`), as do the fresh-schema stamp and the legacy `user_version`
+seed. Only rows for versions with no registered step (the version-0 stamp
+after a full rollback) record a NULL.
 
 ### Orchestrator API
 
@@ -233,6 +289,15 @@ CREATE TABLE IF NOT EXISTS _conversations_migrations (
     execution_time_ms INTEGER DEFAULT 0,
     checksum TEXT
 );
+```
+
+The `checksum` column holds the applied step's digest (see "Checksum
+integrity" above). Inspect it with:
+
+```sql
+SELECT version, description, applied_at, checksum
+FROM _conversations_migrations
+ORDER BY version;
 ```
 
 ---
@@ -411,6 +476,11 @@ pub fn get_migration(version: u32) -> Option<MigrationStep> {
 3. **Update `LATEST_VERSION`**: Increment constant
 4. **Register in parent module**: Add to `get_migration()` match in `mod.rs`
 5. **Add tests**: Verify SQL executes correctly, rollback safe
+6. **One statement per element**: split multi-statement work across elements —
+   the statement-count test fails CI otherwise
+7. **Never edit a shipped step**: checksums pin shipped SQL; databases
+   recorded by earlier builds fail verification if a historical step changes.
+   Corrections go into a new version instead.
 
 ---
 
@@ -481,6 +551,8 @@ ORDER BY version DESC;
 - [ ] Tests cover: forward, rollback, idempotency, failure modes
 - [ ] Version constant incremented; registered in the parent match
 - [ ] IPC commands updated if a new target database is added
+- [ ] Every up/down element is exactly one SQL statement (CI-enforced)
+- [ ] No shipped step was edited — new work goes into a new version
 
 ---
 

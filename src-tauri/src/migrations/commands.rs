@@ -14,6 +14,11 @@ use tauri::State;
 use tokio::sync::Mutex;
 
 /// Request to run migrations
+///
+/// Rollback is deliberately not a run option: `run_migrations` never
+/// auto-rolls back a failed apply (the failed transaction is simply rolled
+/// back by SQLite), and reverting to an older schema is an explicit
+/// [`cmd_rollback_migrations`] decision.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunMigrationsRequest {
@@ -21,13 +26,6 @@ pub struct RunMigrationsRequest {
     pub target: String,
     /// Optional target version (None = latest)
     pub target_version: Option<u32>,
-    /// Whether to allow rollback on failure
-    #[serde(default = "default_true")]
-    pub allow_rollback: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// Response from migration operations
@@ -73,12 +71,10 @@ pub async fn cmd_run_migrations(
     conversation_store: State<'_, Arc<Mutex<ConversationStore>>>,
     target: String,
     target_version: Option<u32>,
-    allow_rollback: bool,
 ) -> Result<ApiResponse<RunMigrationsResponse>, String> {
     let request = RunMigrationsRequest {
         target,
         target_version,
-        allow_rollback,
     };
     Ok(crate::migrations::service::run(conversation_store.inner().clone(), request).await)
 }

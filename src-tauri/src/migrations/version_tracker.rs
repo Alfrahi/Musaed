@@ -4,9 +4,10 @@
 //! - Current schema version
 //! - Migration history (which migrations were applied)
 //! - Application timestamps
+//! - Per-step integrity checksums (written on apply, verified on every run)
 
 use crate::migrations::{MigrationResult, MigrationTarget};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 
 /// Gets the current schema version for the target database
 pub fn get_current_version(conn: &Connection, target: MigrationTarget) -> MigrationResult<u32> {
@@ -25,41 +26,111 @@ pub fn get_current_version(conn: &Connection, target: MigrationTarget) -> Migrat
     Ok(version.unwrap_or(0))
 }
 
-/// Sets the current schema version using Connection
+/// Sets the current schema version using Connection.
+///
+/// `checksum` records the integrity digest of the migration step that owns
+/// this version ([`crate::migrations::MigrationStep::checksum`]); `None`
+/// writes a NULL for version stamps that do not correspond to a registered
+/// step (e.g. version 0 after a full rollback). A non-NULL checksum is what
+/// the verification pass compares the shipped step against on later runs.
 pub fn set_version(
     conn: &Connection,
     target: MigrationTarget,
     version: u32,
+    checksum: Option<&str>,
 ) -> MigrationResult<()> {
     let table_name = target.version_table();
 
     conn.execute(
         &format!(
-            "INSERT OR REPLACE INTO {} (version, description, applied_at)
-             VALUES (?1, ?2, ?3)",
+            "INSERT OR REPLACE INTO {} (version, description, applied_at, checksum)
+             VALUES (?1, ?2, ?3, ?4)",
             table_name
         ),
-        rusqlite::params![version, "Version marker", chrono::Utc::now().to_rfc3339()],
+        rusqlite::params![
+            version,
+            "Version marker",
+            chrono::Utc::now().to_rfc3339(),
+            checksum
+        ],
     )?;
 
     Ok(())
 }
 
-/// Sets the current schema version using Transaction
+/// Sets the current schema version using Transaction. Same checksum
+/// semantics as [`set_version`].
 pub fn set_version_tx(
     tx: &Transaction,
     target: MigrationTarget,
     version: u32,
+    checksum: Option<&str>,
 ) -> MigrationResult<()> {
     let table_name = target.version_table();
 
     tx.execute(
         &format!(
-            "INSERT OR REPLACE INTO {} (version, description, applied_at)
-             VALUES (?1, ?2, ?3)",
+            "INSERT OR REPLACE INTO {} (version, description, applied_at, checksum)
+             VALUES (?1, ?2, ?3, ?4)",
             table_name
         ),
-        rusqlite::params![version, "Version marker", chrono::Utc::now().to_rfc3339()],
+        rusqlite::params![
+            version,
+            "Version marker",
+            chrono::Utc::now().to_rfc3339(),
+            checksum
+        ],
+    )?;
+
+    Ok(())
+}
+
+/// Returns the integrity checksum recorded for `version`, if any.
+///
+/// `None` covers both "no row recorded for this version" (fresh-schema and
+/// legacy-seeded databases record only the highest version) and "row
+/// recorded before checksums were written" (legacy NULL). Callers adopt the
+/// shipped checksum into NULL rows and skip missing rows — see
+/// [`adopt_checksum`].
+pub fn get_recorded_checksum(
+    conn: &Connection,
+    target: MigrationTarget,
+    version: u32,
+) -> MigrationResult<Option<String>> {
+    let table_name = target.version_table();
+
+    let checksum: Option<String> = conn
+        .query_row(
+            &format!("SELECT checksum FROM {} WHERE version = ?1", table_name),
+            [version],
+            // The column is NULL for legacy rows — read it as an Option, not
+            // as a bare String (NULL would fail the type conversion).
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()? // no recorded row → None
+        .flatten(); // recorded row with NULL checksum → None
+
+    Ok(checksum)
+}
+
+/// Adopts the shipped step's checksum into a recorded row that predates
+/// checksum tracking. The `checksum IS NULL` guard keeps this a no-op for
+/// versions with no recorded row and for rows that already carry a checksum,
+/// so adoption can never overwrite a recorded value.
+pub fn adopt_checksum(
+    conn: &Connection,
+    target: MigrationTarget,
+    version: u32,
+    checksum: &str,
+) -> MigrationResult<()> {
+    let table_name = target.version_table();
+
+    conn.execute(
+        &format!(
+            "UPDATE {} SET checksum = ?1 WHERE version = ?2 AND checksum IS NULL",
+            table_name
+        ),
+        rusqlite::params![checksum, version],
     )?;
 
     Ok(())

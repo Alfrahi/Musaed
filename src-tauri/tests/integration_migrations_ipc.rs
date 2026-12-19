@@ -37,7 +37,7 @@ async fn cmd_run_migrations_executes_against_managed_state() {
     let (app, _store) = managed_store(&tmp);
 
     let state = app.state::<Arc<Mutex<ConversationStore>>>();
-    let resp = cmd_run_migrations(state, "conversations".into(), None, true)
+    let resp = cmd_run_migrations(state, "conversations".into(), None)
         .await
         .expect("command must execute");
 

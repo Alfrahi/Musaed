@@ -518,7 +518,6 @@ const CommandInputSchemas: {
   cmd_run_migrations: z.object({
     target: z.string().min(1),
     targetVersion: z.number().int().optional(),
-    allowRollback: z.boolean(),
   }),
   cmd_rollback_migrations: z.object({
     target: z.string().min(1),
