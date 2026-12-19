@@ -23,10 +23,6 @@
         { "url": "mailto:" }
       ]
     },
-    "store:allow-load",
-    "store:allow-set",
-    "store:allow-get",
-    "store:allow-save",
 
     "allow-ollama-commands",
     "allow-migration-commands",
