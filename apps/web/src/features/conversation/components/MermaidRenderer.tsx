@@ -15,11 +15,51 @@ import {
 } from '@/features/conversation/utils/mermaid-service';
 import { useSettingsStore, useGlobalSettings } from '@/store';
 import { useTranslation } from '@/lib/i18n';
-import { contentHash } from '@/lib/utils';
+import { contentHash, utf8ByteLength } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 
-/** Per-session render cache: contentHash -> { svg, errorMessage }. */
+/** Diagram sources larger than this are rejected before any render is
+ *  scheduled. Mermaid parses synchronously on the main thread with cost that
+ *  grows superlinearly with node count, while a legitimate model-emitted
+ *  diagram measures well under 2 KiB — 32 KiB leaves an order-of-magnitude
+ *  margin above real diagrams yet bounds the worst-case render and the SVG
+ *  it produces. Measured in UTF-8 bytes to agree with the backend's
+ *  content-length boundaries (see utf8ByteLength). */
+const MAX_DIAGRAM_SOURCE_BYTES = 32 * 1024;
+
+/** Per-session render cache: contentHash|theme|isDark -> { svg, errorMessage }.
+ *
+ *  Rendered SVGs routinely measure an order of magnitude or more above their
+ *  source, so an unbounded map would retain megabytes across a long session.
+ *  RENDER_CACHE_MAX_ENTRIES caps it: insertion order doubles as recency order
+ *  (lookups re-insert their entry), and inserting beyond the cap evicts the
+ *  least recently used key. Eviction only affects future lookups — a mounted
+ *  component holds its own rendered state. Error entries count toward the
+ *  bound so a run of failing diagrams cannot grow the map either. */
+const RENDER_CACHE_MAX_ENTRIES = 30;
+
 const renderCache = new Map<string, { svg: string; errorMessage: string | null }>();
+
+/** Cache lookup that refreshes recency (delete + re-insert moves the key to
+ *  the end of the Map's insertion order). */
+const lookupRender = (key: string): { svg: string; errorMessage: string | null } | undefined => {
+  const hit = renderCache.get(key);
+  if (hit === undefined) return undefined;
+  renderCache.delete(key);
+  renderCache.set(key, hit);
+  return hit;
+};
+
+/** Cache insert that evicts the least recently used entry beyond the bound. */
+const rememberRender = (key: string, entry: { svg: string; errorMessage: string | null }): void => {
+  renderCache.delete(key);
+  renderCache.set(key, entry);
+  while (renderCache.size > RENDER_CACHE_MAX_ENTRIES) {
+    const oldest = renderCache.keys().next();
+    if (oldest.done) break;
+    renderCache.delete(oldest.value);
+  }
+};
 
 /** Clear the render cache (for testing). */
 export function clearRenderCache(): void {
@@ -38,7 +78,7 @@ const MermaidLoading = ({ className, label }: { className: string; label: string
     className={`flex items-center justify-center rounded-md border border-zinc-200 bg-zinc-50 p-8 dark:border-zinc-800 dark:bg-zinc-900 ${className}`}
   >
     <div className="text-body flex items-center gap-3 text-zinc-500 dark:text-zinc-400">
-      <div className="border-bs-transparent h-4 w-4 animate-spin rounded-full border-2 border-current" />
+      <div className="h-4 w-4 animate-spin rounded-full border-2 border-current border-bs-transparent" />
       {label}
     </div>
   </div>
@@ -144,6 +184,10 @@ const useMermaidRender = (
   const generationRef = useRef(0);
   const language = useSettingsStore((s) => s.globalSettings.language);
   const { t } = useTranslation(language);
+  // Resolved per render for the oversized-source error; the string only
+  // changes with the language, so it stays a stable dependency of the render
+  // callback below.
+  const oversizedMessage = t('settings.markdown.diagramTooLarge');
 
   // Cache key includes theme and isDark since they affect output
   const cacheKey = useMemo(
@@ -153,7 +197,7 @@ const useMermaidRender = (
 
   // Check cache on mount and when cache key changes
   useEffect(() => {
-    const cached = renderCache.get(cacheKey);
+    const cached = lookupRender(cacheKey);
     if (cached) {
       setSvg(cached.svg);
       setErrorMessage(cached.errorMessage);
@@ -164,8 +208,21 @@ const useMermaidRender = (
   const renderDiagram = useCallback(async () => {
     if (!mermaidContent) return;
 
+    // Cheap check first: reject oversized sources before scheduling any
+    // render work. Superseding the generation here also keeps an in-flight
+    // render of the previous content from overwriting this error state when
+    // it settles. Not cached — the check is trivial and the message stays
+    // fresh if the language changes.
+    if (utf8ByteLength(mermaidContent) > MAX_DIAGRAM_SOURCE_BYTES) {
+      generationRef.current += 1;
+      setSvg('');
+      setErrorMessage(oversizedMessage);
+      setIsRendering(false);
+      return;
+    }
+
     // Check cache again in case it was populated by another instance
-    const cached = renderCache.get(cacheKey);
+    const cached = lookupRender(cacheKey);
     if (cached) {
       setSvg(cached.svg);
       setErrorMessage(cached.errorMessage);
@@ -215,7 +272,7 @@ const useMermaidRender = (
       setSvg(renderedSvg);
       setErrorMessage(null);
       // Cache successful render
-      renderCache.set(cacheKey, { svg: renderedSvg, errorMessage: null });
+      rememberRender(cacheKey, { svg: renderedSvg, errorMessage: null });
     } catch (err: unknown) {
       if (generation !== generationRef.current) return;
 
@@ -223,13 +280,13 @@ const useMermaidRender = (
       setErrorMessage(message);
       setSvg('');
       // Cache error to avoid re-trying
-      renderCache.set(cacheKey, { svg: '', errorMessage: message });
+      rememberRender(cacheKey, { svg: '', errorMessage: message });
     } finally {
       if (generation === generationRef.current) {
         setIsRendering(false);
       }
     }
-  }, [mermaidContent, theme, isDark, cacheKey]);
+  }, [mermaidContent, theme, isDark, cacheKey, oversizedMessage]);
 
   useEffect(() => {
     renderDiagram();
@@ -238,9 +295,40 @@ const useMermaidRender = (
   return { containerRef, svg, errorMessage, isRendering, t };
 };
 
+const SYSTEM_DARK_QUERY = '(prefers-color-scheme: dark)';
+
+/** Tracks the OS color-scheme preference while `active` (theme = 'system'),
+ *  re-rendering on appearance flips so themed output never goes stale.
+ *  Mirrors the DirectionProvider subscription pattern. No-ops in environments
+ *  without matchMedia (SSR, test DOM) and for explicit themes. */
+const usePrefersDarkColorScheme = (active: boolean): boolean => {
+  const [prefersDark, setPrefersDark] = useState(() => {
+    if (!active || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia(SYSTEM_DARK_QUERY).matches;
+  });
+
+  useEffect(() => {
+    if (!active || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mediaQuery = window.matchMedia(SYSTEM_DARK_QUERY);
+    // Re-sync on activation: the OS preference may have flipped while the
+    // subscription was inactive (e.g. 'light' → 'system').
+    setPrefersDark(mediaQuery.matches);
+    const handleChange = (event: MediaQueryListEvent) => setPrefersDark(event.matches);
+    mediaQuery.addEventListener('change', handleChange);
+    return () => mediaQuery.removeEventListener('change', handleChange);
+  }, [active]);
+
+  return prefersDark;
+};
+
 /** Maps settings theme ('light' | 'dark' | 'system') to mermaid theme + isDark flag. */
 const resolveMermaidTheme = (
-  settingsTheme: 'light' | 'dark' | 'system'
+  settingsTheme: 'light' | 'dark' | 'system',
+  systemPrefersDark: boolean
 ): { mermaidTheme: 'default' | 'dark' | 'base' | 'forest' | 'neutral'; isDark: boolean } => {
   if (settingsTheme === 'dark') {
     return { mermaidTheme: 'dark', isDark: true };
@@ -248,16 +336,17 @@ const resolveMermaidTheme = (
   if (settingsTheme === 'light') {
     return { mermaidTheme: 'default', isDark: false };
   }
-  // system - detect from document
-  const isDark =
-    typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
-  return { mermaidTheme: isDark ? 'dark' : 'default', isDark };
+  // system - derive from the live OS preference instead of a one-off DOM
+  // class read, so appearance flips reach both the rendered diagram and its
+  // cache key.
+  return { mermaidTheme: systemPrefersDark ? 'dark' : 'default', isDark: systemPrefersDark };
 };
 
 const MermaidRenderer: React.FC<MermaidRendererProps> = ({ content, className = '' }) => {
   const mermaidContent = content.trim();
   const globalSettings = useGlobalSettings();
-  const { mermaidTheme, isDark } = resolveMermaidTheme(globalSettings.theme);
+  const systemPrefersDark = usePrefersDarkColorScheme(globalSettings.theme === 'system');
+  const { mermaidTheme, isDark } = resolveMermaidTheme(globalSettings.theme, systemPrefersDark);
   const { containerRef, svg, errorMessage, isRendering, t } = useMermaidRender(
     mermaidContent,
     mermaidTheme,

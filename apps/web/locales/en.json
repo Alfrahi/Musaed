@@ -169,7 +169,8 @@
       "renderingDiagram": "Rendering diagram...",
       "mermaidError": "Mermaid Rendering Error",
       "copySource": "Copy Source",
-      "requirementNote": "requirementDiagram is strict — relationships must use keywords like <code>satisfies</code>, <code>verifies</code>, etc."
+      "requirementNote": "requirementDiagram is strict — relationships must use keywords like <code>satisfies</code>, <code>verifies</code>, etc.",
+      "diagramTooLarge": "This diagram is too large to render. Simplify it or split it into smaller diagrams."
     },
     "storage": {
       "title": "Storage Management",

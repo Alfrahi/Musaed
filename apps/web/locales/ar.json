@@ -169,7 +169,8 @@
       "renderingDiagram": "جاري معالجة الرسم البياني...",
       "mermaidError": "خطأ في معالجة Mermaid",
       "copySource": "نسخ الكود المصدري",
-      "requirementNote": "تنبيه: مخططات requirementsDiagram تتطلب استخدام كلمات مفتاحية دقيقة مثل <code>satisfies</code> و <code>verifies</code>."
+      "requirementNote": "تنبيه: مخططات requirementsDiagram تتطلب استخدام كلمات مفتاحية دقيقة مثل <code>satisfies</code> و <code>verifies</code>.",
+      "diagramTooLarge": "هذا المخطط كبير جدًا بحيث لا يمكن عرضه. قم بتبسيطه أو تقسيمه إلى مخططات أصغر."
     },
     "storage": {
       "title": "إدارة التخزين",
