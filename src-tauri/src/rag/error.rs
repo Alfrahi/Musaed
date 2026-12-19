@@ -21,6 +21,7 @@ pub fn is_transient(err: &RagError) -> bool {
         | RagError::NotFound(_)
         | RagError::InvalidInput(_)
         | RagError::Config(_)
+        | RagError::ProjectUnreadable(_)
         | RagError::VecDisabled(_) => false,
 
         // Transient — retry is safe
@@ -93,6 +94,20 @@ pub enum RagError {
     /// Permanent: configuration must be corrected before retrying.
     #[error("Configuration error: {0}")]
     Config(String),
+
+    /// The project folder could not be read for indexing, or its directory
+    /// listing produced no trustworthy view of the corpus (the walk
+    /// enumerated nothing while the index still tracks files).
+    ///
+    /// The message is a full, user-facing sentence: this error surfaces
+    /// verbatim as the project's terminal index error. Permanent for the
+    /// automatic retry loop — the condition describes the filesystem at
+    /// walk time, not a backend fault, so re-running against an unchanged
+    /// folder cannot change the outcome. Refusing is deliberate: an empty
+    /// or unreadable listing must never be interpreted as "the user
+    /// deleted every file", or indexing would wipe the existing index.
+    #[error("{0}")]
+    ProjectUnreadable(String),
 }
 
 impl RagError {
@@ -119,6 +134,12 @@ mod tests {
         assert!(!err.is_transient());
 
         let err = RagError::Config("bad path".to_string());
+        assert!(!err.is_transient());
+
+        // An unreadable project folder (or an empty listing on a tracked
+        // project) describes the filesystem, not a backend fault: the retry
+        // loop must not burn attempts against a folder it cannot read.
+        let err = RagError::ProjectUnreadable("cannot read folder".to_string());
         assert!(!err.is_transient());
 
         let err = RagError::VecDisabled("ext not loaded".to_string());
@@ -155,6 +176,12 @@ mod tests {
         assert_eq!(
             RagError::VecDisabled("sqlite-vec not loaded".to_string()).to_string(),
             "RAG features are disabled: sqlite-vec not loaded"
+        );
+        // The project-unreadable message is user-facing verbatim text.
+        assert_eq!(
+            RagError::ProjectUnreadable("The project folder could not be read.".to_string())
+                .to_string(),
+            "The project folder could not be read."
         );
     }
 }

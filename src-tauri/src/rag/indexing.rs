@@ -8,7 +8,7 @@
 use crate::rag::chunker::chunk_content;
 use crate::rag::embedder::OllamaEmbedder;
 use crate::rag::error::{RagError, RagResult};
-use crate::rag::ignore::discover_files;
+use crate::rag::ignore::{discover_files, DiscoveredFile, DiscoveryOutcome};
 use crate::rag::store::connection::MAX_EMBEDDING_DIMENSION;
 use crate::rag::store::RagStore;
 use crate::rag::types::{FileRecord, IndexPhase, IndexProgress, ProjectStatus, RawChunk};
@@ -69,8 +69,11 @@ impl<R: tauri::Runtime> PhaseContext<'_, R> {
 /// per-file diff counts so the completion event can report them honestly,
 /// and whether the run removes every tracked file while discovery still saw
 /// the directory (so the stored corpus is genuinely replaced rather than
-/// incrementally updated — an empty listing is treated as an unreadable
-/// volume, not as a deletion of everything).
+/// incrementally updated). Deletion decisions never act on an empty
+/// listing: the diff phase refuses an empty listing on a tracked,
+/// non-forced run before any deletion is queued (see [`phase_diff`]), so a
+/// corpus replacement is only ever claimed from a listing that actually
+/// saw the project directory.
 struct DiffOutput {
     files_to_index: Vec<(String, u64, String)>,
     files_to_delete: Vec<i64>,
@@ -209,12 +212,16 @@ pub async fn index_project<R: tauri::Runtime>(
 
 async fn run_pipeline<R: tauri::Runtime>(ctx: PhaseContext<'_, R>) -> RagResult<()> {
     // ── fs walk: sync I/O — off the async runtime ──
+    // The readability check runs inside the same blocking task, before the
+    // walk: a root the pipeline cannot enumerate must fail the run here,
+    // before any diff (and therefore any deletion) is even conceivable.
     let discovered = {
         let path = ctx.project_path.to_path_buf();
         let patterns = ctx.ignore_patterns.to_vec();
         let ah = ctx.app_handle.clone();
         let pid = ctx.project_id.to_string();
         tokio::task::spawn_blocking(move || {
+            ensure_root_readable(&path)?;
             discover_sync(&path, &patterns, |phase, cur, total, msg| {
                 emit_progress(&ah, &pid, phase, cur, total, msg);
             })
@@ -236,13 +243,50 @@ async fn run_pipeline<R: tauri::Runtime>(ctx: PhaseContext<'_, R>) -> RagResult<
         skipped_read_failed: diff.skipped_read_failed,
         skipped_non_utf8: chunked.skipped_non_utf8,
     };
-    phase_store(&ctx, &discovered, &chunked, &embedded).await?;
-    phase_complete(&ctx, &discovered, chunked.total_chunks, summary).await?;
+    phase_store(&ctx, &discovered.files, &chunked, &embedded).await?;
+    phase_complete(&ctx, &discovered.files, chunked.total_chunks, summary).await?;
 
     Ok(())
 }
 
 // ====================== PHASE 1: DISCOVER ======================
+
+/// Verify the project root can actually be read before its directory
+/// listing is trusted. `metadata` confirms the path exists and is a folder;
+/// opening the directory confirms the listing is accessible (metadata can
+/// succeed on a folder whose entries are permission-denied, e.g. after
+/// permissions were dropped on the root or a volume was unmounted).
+///
+/// This is blocking I/O: callers run it on the blocking thread pool.
+///
+/// Failing here — before the walk, before the diff, before any deletion —
+/// is what makes a wipe over an unreadable root impossible by
+/// construction. The error is classified non-transient so the indexing
+/// service does not burn retries against a folder it cannot read.
+fn ensure_root_readable(project_path: &Path) -> RagResult<()> {
+    match std::fs::metadata(project_path) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(RagError::ProjectUnreadable(
+                "The project path is not a folder; verify the project points at an existing, accessible folder."
+                    .to_string(),
+            ))
+        }
+        Err(e) => {
+            return Err(RagError::ProjectUnreadable(format!(
+                "The project folder could not be read ({}); verify it exists and is accessible.",
+                e
+            )))
+        }
+    }
+    if let Err(e) = std::fs::read_dir(project_path) {
+        return Err(RagError::ProjectUnreadable(format!(
+            "The project folder could not be read ({}); verify it exists and is accessible.",
+            e
+        )));
+    }
+    Ok(())
+}
 
 /// Sync fs-walk helper; emits progress through `emit`. Called on the
 /// blocking thread pool — never directly from an async context.
@@ -250,7 +294,7 @@ fn discover_sync<E: Fn(IndexPhase, usize, usize, String)>(
     project_path: &Path,
     ignore_patterns: &[String],
     emit: E,
-) -> RagResult<Vec<crate::rag::ignore::DiscoveredFile>> {
+) -> RagResult<DiscoveryOutcome> {
     emit(
         IndexPhase::DiscoveringFiles,
         0,
@@ -258,8 +302,8 @@ fn discover_sync<E: Fn(IndexPhase, usize, usize, String)>(
         "Discovering files...".to_string(),
     );
 
-    let discovered = discover_files(project_path, ignore_patterns)?;
-    let total_files = discovered.len();
+    let outcome = discover_files(project_path, ignore_patterns)?;
+    let total_files = outcome.files.len();
 
     emit(
         IndexPhase::DiscoveringFiles,
@@ -268,18 +312,32 @@ fn discover_sync<E: Fn(IndexPhase, usize, usize, String)>(
         format!("Found {} files", total_files),
     );
 
-    Ok(discovered)
+    Ok(outcome)
 }
 
 // ====================== PHASE 2: DIFF ======================
 
 /// Diff discovered files against tracked files. The per-file fs::read + xxh3
 /// loop is pure sync I/O, so it runs on the blocking thread pool.
+///
+/// Empty-listing policy: a walk that produced zero files is ambiguous
+/// whenever the index still tracks files. The same result comes from a
+/// folder the user emptied and from a folder whose listing could not be
+/// read (unmounted volume, dropped permissions, a root that vanished after
+/// the readability check), and only the walk's own enumeration signal
+/// distinguishes them. A non-forced run therefore refuses to queue
+/// deletions from a zero-file listing unless the walk enumerated entries
+/// below the root — proof the listing itself was read and the folder
+/// genuinely holds nothing indexable. An explicit forced rebuild may
+/// proceed on an emptied folder; it is the user's deliberate statement
+/// that the corpus is gone. Every other zero-file shape errors out with
+/// the index left untouched.
 async fn phase_diff<R: tauri::Runtime>(
     ctx: &PhaseContext<'_, R>,
-    discovered: &[crate::rag::ignore::DiscoveredFile],
+    discovered: &DiscoveryOutcome,
 ) -> RagResult<DiffOutput> {
-    let total_files = discovered.len();
+    let files = &discovered.files;
+    let total_files = files.len();
     ctx.emit(
         IndexPhase::DiffingFiles,
         0,
@@ -299,8 +357,21 @@ async fn phase_diff<R: tauri::Runtime>(
         })
         .collect();
 
+    // Empty-listing refusal — enforced here, before the deletion queue is
+    // built, so no code path downstream can act on an ambiguous listing.
+    if files.is_empty()
+        && !tracked_map.is_empty()
+        && !ctx.force
+        && discovered.enumerated_entries == 0
+    {
+        return Err(RagError::ProjectUnreadable(format!(
+            "File discovery found no files to index while {} file(s) are still indexed; the project folder may be empty, unreadable, or unmounted. The existing index was left unchanged. If the folder was emptied intentionally, re-run indexing with the force option to rebuild it.",
+            tracked_map.len()
+        )));
+    }
+
     // fs::read + xxh3 hashing is sync I/O/CPU — off the async runtime.
-    let discovered_owned = discovered.to_vec();
+    let discovered_owned = files.to_vec();
     let cancel = ctx.cancel_token.clone();
     let force = ctx.force;
     let diff_stats = tokio::task::spawn_blocking(move || -> RagResult<DiffStats> {
@@ -368,13 +439,15 @@ async fn phase_diff<R: tauri::Runtime>(
         ),
     );
 
-    // A full corpus replacement is only claimed when discovery actually saw
-    // the project directory: an empty listing can equally mean a transiently
-    // unreadable or unmounted root, and purging a healthy index over a
-    // drifted model on such a guess would destroy data fail-open. With a
+    // A full corpus replacement is only claimed from a listing that actually
+    // saw the project directory: the empty-listing refusal above errors the
+    // run for zero-file listings that cannot prove they read the directory,
+    // so the only zero-file shapes that reach this point are a forced run
+    // (the user's explicit rebuild of a folder that may be empty) and a
+    // listing that enumerated real content with nothing indexable. With a
     // non-empty listing, every tracked file being gone means the user really
     // removed the whole corpus, so the run may rebuild in its own space.
-    let wipes_corpus = !discovered.is_empty()
+    let wipes_corpus = !files.is_empty()
         && diff_stats.tracked_files > 0
         && diff_stats.files_to_delete.len() == diff_stats.tracked_files;
 
@@ -715,7 +788,7 @@ async fn phase_embed<R: tauri::Runtime>(
 /// foreign space.
 async fn phase_store<R: tauri::Runtime>(
     ctx: &PhaseContext<'_, R>,
-    discovered: &[crate::rag::ignore::DiscoveredFile],
+    discovered: &[DiscoveredFile],
     chunked: &ChunkOutput,
     embedded: &EmbedOutput,
 ) -> RagResult<()> {
@@ -862,7 +935,7 @@ async fn phase_store<R: tauri::Runtime>(
 /// Mark the project as ready and emit the completion event.
 async fn phase_complete<R: tauri::Runtime>(
     ctx: &PhaseContext<'_, R>,
-    discovered: &[crate::rag::ignore::DiscoveredFile],
+    discovered: &[DiscoveredFile],
     total_chunks: usize,
     summary: crate::rag::types::IndexSummary,
 ) -> RagResult<()> {

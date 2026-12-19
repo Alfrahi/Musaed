@@ -1202,6 +1202,395 @@ async fn test_embed_server_http_500_marks_project_error() {
     assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Error);
 }
 
+// ==================== EMPTY / UNREADABLE PROJECT ROOT ====================
+//
+// The diff phase must never interpret a listing it cannot trust as "the
+// user deleted every file": a run whose discovery yields no files while the
+// index still tracks files is refused, and a run whose root cannot be read
+// fails before the walk even starts. Genuine corpus removal — a listing
+// that really saw the directory — still deletes.
+
+/// Helper: project directory separate from the store's directory, so
+/// filesystem-level damage to the project root cannot take the store's
+/// database with it.
+fn project_dir(tmp: &TempDir) -> std::path::PathBuf {
+    let dir = tmp.path().join("project");
+    std::fs::create_dir_all(&dir).expect("create project directory");
+    dir
+}
+
+/// An unreadable project root (unmounted volume, dropped permissions) must
+/// fail the run before anything is diffed or deleted: the error is
+/// permanent (no retries can fix the filesystem), the project surfaces as
+/// Error, and every tracked file row and chunk survives untouched. The run
+/// must fail before the embedding server is contacted at all — the root
+/// guard precedes every phase.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_unreadable_project_root_fails_run_and_preserves_index() {
+    let tmp = TempDir::new().unwrap();
+    let store = test_store(&tmp);
+    let dir = project_dir(&tmp);
+    let dir_str = dir.to_str().unwrap().to_string();
+    let proj_id = create_project(&store, "unreadable", &dir_str, "test-model", &[]).await;
+    create_text_files(&dir, 3, "doc");
+
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (server, _mock) = mock_embed_server_counting(768, counter.clone()).await;
+    let url = mock_url(&server);
+
+    run_pipeline(
+        &store,
+        &proj_id,
+        &dir_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial index must succeed");
+
+    let tracked_before: std::collections::HashMap<String, String> = {
+        store
+            .read()
+            .await
+            .get_project_files(&proj_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.relative_path, f.file_hash))
+            .collect()
+    };
+    assert_eq!(tracked_before.len(), 3);
+    let embeds_before = counter.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Drop read permission on the project root itself.
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    // chmod-based scenarios are meaningless when running as root: the mode
+    // does not restrict the listing there, so the scenario cannot be
+    // exercised on this machine.
+    if std::fs::read_dir(&dir).is_ok() {
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        return;
+    }
+
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &dir_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+
+    // Restore access before any further store work so cleanup succeeds.
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let err = result.expect_err("an unreadable project root must fail the run");
+    assert!(
+        matches!(err, RagError::ProjectUnreadable(_)),
+        "expected the project-unreadable classification, got: {err}"
+    );
+    assert!(
+        !err.is_transient(),
+        "a filesystem access problem will not resolve by re-running: {err}"
+    );
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the failed run must surface as a project error"
+    );
+
+    // The index is exactly as the successful run wrote it: no deletions, no
+    // hash writes, no chunk loss.
+    let s = store.read().await;
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert_eq!(
+        files.len(),
+        3,
+        "tracked file rows must survive the unreadable-root run"
+    );
+    for file in &files {
+        assert_eq!(
+            &file.file_hash,
+            tracked_before
+                .get(&file.relative_path)
+                .expect("same file set as before"),
+            "file {} must keep its hash",
+            file.relative_path
+        );
+        assert!(
+            !s.get_file_chunks(file.id.unwrap())
+                .await
+                .unwrap()
+                .is_empty(),
+            "chunks of {} must survive",
+            file.relative_path
+        );
+    }
+    let stats = s.get_project_stats(&proj_id).await.unwrap();
+    assert!(stats.chunk_count > 0, "chunks must survive");
+    assert_eq!(
+        stats.file_count, 3,
+        "the failed run must not rewrite the project stats"
+    );
+
+    // The root guard precedes every phase, including the embedding probe.
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::SeqCst),
+        embeds_before,
+        "the run must fail before contacting the embedding server"
+    );
+}
+
+/// A readable project folder that holds no indexable files while the index
+/// still tracks files is ambiguous — the folder may have been emptied, or
+/// the listing may not have been readable. A non-forced run must refuse to
+/// delete the tracked rows; a forced run is the explicit way to rebuild an
+/// intentionally emptied folder.
+#[tokio::test]
+async fn test_empty_listing_on_tracked_project_refuses_to_delete_without_force() {
+    let tmp = TempDir::new().unwrap();
+    let store = test_store(&tmp);
+    let dir = project_dir(&tmp);
+    let dir_str = dir.to_str().unwrap().to_string();
+    let proj_id = create_project(&store, "emptied", &dir_str, "test-model", &[]).await;
+    create_text_files(&dir, 2, "doc");
+
+    let (server, _mock) = mock_embed_server(768).await;
+    let url = mock_url(&server);
+
+    run_pipeline(
+        &store,
+        &proj_id,
+        &dir_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial index must succeed");
+
+    let chunks_before = store
+        .read()
+        .await
+        .get_project_stats(&proj_id)
+        .await
+        .unwrap()
+        .chunk_count;
+    assert!(chunks_before > 0, "the initial index must hold chunks");
+
+    // Empty the folder: the listing is readable but yields nothing.
+    std::fs::remove_file(dir.join("doc_0000.txt")).unwrap();
+    std::fs::remove_file(dir.join("doc_0001.txt")).unwrap();
+
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &dir_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+
+    let err = result.expect_err("an empty listing on a tracked project must refuse to run");
+    assert!(
+        matches!(err, RagError::ProjectUnreadable(_)),
+        "expected the project-unreadable classification, got: {err}"
+    );
+    assert!(
+        !err.is_transient(),
+        "the ambiguity will not resolve by re-running unchanged: {err}"
+    );
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the refused run must surface as a project error"
+    );
+
+    // Nothing was deleted: the refusal happened before any deletion ran.
+    {
+        let s = store.read().await;
+        let files = s.get_project_files(&proj_id).await.unwrap();
+        assert_eq!(
+            files.len(),
+            2,
+            "tracked file rows must survive the refused run"
+        );
+        for file in &files {
+            assert!(
+                !s.get_file_chunks(file.id.unwrap())
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "chunks must survive the refused run"
+            );
+        }
+        let stats = s.get_project_stats(&proj_id).await.unwrap();
+        assert_eq!(
+            stats.chunk_count, chunks_before,
+            "the refused run must not remove or rewrite chunks"
+        );
+        assert_eq!(
+            stats.file_count, 2,
+            "the refused run must not rewrite the project stats"
+        );
+    }
+
+    // The explicit remedy: a forced run confirms the emptied folder and
+    // rebuilds the (empty) index in the recorded space.
+    run_pipeline(
+        &store,
+        &proj_id,
+        &dir_str,
+        "test-model",
+        &url,
+        true,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("a forced run must be able to index an intentionally emptied folder");
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+    let s = store.read().await;
+    assert!(
+        s.get_project_files(&proj_id).await.unwrap().is_empty(),
+        "the folder has no files to index"
+    );
+    assert_eq!(
+        s.get_project_stats(&proj_id).await.unwrap().chunk_count,
+        0,
+        "the emptied folder yields an empty index"
+    );
+}
+
+/// Genuine corpus removal keeps working: a listing that really saw the
+/// directory (at least one entry enumerated) with every previously tracked
+/// file gone deletes the stale rows and completes.
+#[tokio::test]
+async fn test_reindex_after_full_corpus_removal_deletes_tracked_files() {
+    let tmp = TempDir::new().unwrap();
+    let store = test_store(&tmp);
+    let dir = project_dir(&tmp);
+    let dir_str = dir.to_str().unwrap().to_string();
+    let proj_id = create_project(&store, "removal", &dir_str, "test-model", &[]).await;
+    create_text_files(&dir, 2, "doc");
+
+    let (server, _mock) = mock_embed_server(768).await;
+    let url = mock_url(&server);
+
+    run_pipeline(
+        &store,
+        &proj_id,
+        &dir_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial index must succeed");
+
+    // Remove every tracked file, but leave the folder holding real content
+    // (one fresh untracked file), so the listing is provably non-ambiguous.
+    std::fs::remove_file(dir.join("doc_0000.txt")).unwrap();
+    std::fs::remove_file(dir.join("doc_0001.txt")).unwrap();
+    std::fs::write(
+        dir.join("fresh.txt"),
+        "A brand new file replaces the corpus.\n",
+    )
+    .unwrap();
+
+    run_pipeline(
+        &store,
+        &proj_id,
+        &dir_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("a full corpus replacement must complete");
+
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+    let s = store.read().await;
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert_eq!(
+        files.len(),
+        1,
+        "exactly the replacement file must be tracked, got {:?}",
+        files.iter().map(|f| &f.relative_path).collect::<Vec<_>>()
+    );
+    assert_eq!(files[0].relative_path, "fresh.txt");
+    assert!(
+        !s.get_file_chunks(files[0].id.unwrap())
+            .await
+            .unwrap()
+            .is_empty(),
+        "the replacement file must carry chunks"
+    );
+    let stats = s.get_project_stats(&proj_id).await.unwrap();
+    assert_eq!(stats.file_count, 1);
+    assert!(
+        stats.chunk_count >= 1,
+        "the fresh file must be chunked and stored"
+    );
+}
+
+/// A fresh project whose folder is readable and empty (no files, nothing
+/// tracked) completes cleanly with an empty index — the empty-listing rule
+/// only protects projects that actually track files.
+#[tokio::test]
+async fn test_fresh_empty_project_indexes_without_error() {
+    let tmp = TempDir::new().unwrap();
+    let store = test_store(&tmp);
+    let dir = project_dir(&tmp);
+    let dir_str = dir.to_str().unwrap().to_string();
+    let proj_id = create_project(&store, "empty-fresh", &dir_str, "test-model", &[]).await;
+
+    let (server, _mock) = mock_embed_server(768).await;
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &dir_str,
+        "test-model",
+        &mock_url(&server),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+
+    assert!(
+        result.is_ok(),
+        "an empty fresh project must index without error: {:?}",
+        result.err()
+    );
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+    let s = store.read().await;
+    assert!(
+        s.get_project_files(&proj_id).await.unwrap().is_empty(),
+        "nothing was tracked and nothing was discovered"
+    );
+    let stats = s.get_project_stats(&proj_id).await.unwrap();
+    assert_eq!(stats.file_count, 0);
+    assert_eq!(stats.chunk_count, 0);
+}
+
 // ==================== 15. PATH CANONICALIZATION ====================
 
 /// End-to-end path contract: the walker stores '/'-separated relative paths
