@@ -4,6 +4,7 @@ import { useEffect } from 'react';
 import { useConversationActions } from '@/features/conversation';
 import { abortActiveStream } from '@/store/coordination';
 import { useOpenModal, useCloseModal } from '@/store/hooks';
+import { hasOpenModalLayers } from '@/components/ui/modalLayers';
 import { selectIsAnyModalOpen, useUIStore, useSetShowAddProject } from '@/store/ui-store';
 import { useConversationStore } from '@/store/conversation-store';
 import { useStreamingStore } from '@/store/streaming-store';
@@ -20,9 +21,14 @@ import { useSettingsStore } from '@/store/settings-store';
  * - Cmd/Ctrl + /: Keyboard shortcuts cheatsheet
  * - Cmd/Ctrl + K: Command palette
  * - Cmd/Ctrl + F: Search
- * - Escape: if any modal is open, close it; otherwise, if the active
- *   conversation is streaming, stop the stream. The two branches are mutually
- *   exclusive so Escape never double-fires (Escape-to-stop contract).
+ * - Escape: follows the app-wide arbitration contract — the topmost open
+ *   modal layer consumes the keypress in its own handler (closing only
+ *   itself and stopping propagation). This global handler therefore acts
+ *   only on an Escape no modal layer consumed: it closes the ui-store modal
+ *   if one is still flagged open, or stops the active conversation's stream
+ *   when no modal layer is open anywhere. The branches are mutually
+ *   exclusive so Escape never closes a modal and stops a stream at once
+ *   (Escape-to-stop contract).
  */
 export function useGlobalShortcuts() {
   const { createNewConversation } = useConversationActions();
@@ -80,6 +86,19 @@ export function useGlobalShortcuts() {
       }
 
       if (e.key === 'Escape') {
+        // Arbitration guard (defense in depth): a lower layer that consumed
+        // this keypress — a modal, the inline editor, a combobox — marked it
+        // with preventDefault; never act on a keypress someone else consumed.
+        if (e.defaultPrevented) return;
+
+        // Any open modal layer — including local-state modals the ui-store
+        // cannot see — owns Escape. In the normal flow the topmost layer's
+        // own handler consumed the keypress and stopped propagation, so
+        // reaching this point means the keypress bypassed the modal's
+        // document listener (e.g. a dispatch straight to window); either
+        // way, an open modal layer must never also stop the stream.
+        if (hasOpenModalLayers()) return;
+
         // Modal-first routing: read state straight from the store so Escape
         // routing stays current without re-running this effect on every toggle.
         const anyModalOpen = selectIsAnyModalOpen(useUIStore.getState());

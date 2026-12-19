@@ -5,6 +5,12 @@ import { forwardRef, type ReactNode, useCallback, useEffect, useId, useRef } fro
 import FocusTrap from 'focus-trap-react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { cn } from '@/lib/utils';
+import {
+  isTopmostModalLayer,
+  popModalLayer,
+  pushModalLayer,
+  type ModalLayerToken,
+} from './modalLayers';
 
 /*
  * Modal padding convention (apps-wide):
@@ -146,6 +152,7 @@ const ModalLayout = ({
   const titleId = titleIdProp ?? generatedTitleId;
   const panelRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const layerTokenRef = useRef<ModalLayerToken | null>(null);
   const shouldReduceMotion = useReducedMotion() ?? false;
 
   // Capture the previously-focused element on open, restore it on close.
@@ -162,12 +169,33 @@ const ModalLayout = ({
     };
   }, [isOpen]);
 
+  // Register this open instance in the modal-layer stack so Escape
+  // arbitration can pick the topmost layer (see handleKeyDown) and the global
+  // shortcut handler can recognize "a modal layer is open" — including
+  // local-state modals the ui-store never learns about.
+  useEffect(() => {
+    if (!isOpen) return;
+    const token = pushModalLayer();
+    layerTokenRef.current = token;
+    return () => {
+      popModalLayer(token);
+      layerTokenRef.current = null;
+    };
+  }, [isOpen]);
+
   const handleKeyDown = useCallback(
     (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented) {
-        event.preventDefault();
-        onClose();
-      }
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // Escape arbitration: exactly one layer consumes each keypress. The
+      // topmost open modal wins (a stacked modal underneath must not close on
+      // a keypress aimed at the one above it). stopPropagation keeps the
+      // layers downstream of this listener — other stacked modals and, most
+      // importantly, the global stream-stop handler on window — from observing
+      // a keypress this modal just consumed.
+      if (!isTopmostModalLayer(layerTokenRef.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
     },
     [onClose]
   );

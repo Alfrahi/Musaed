@@ -43,6 +43,29 @@ const Harness = ({ isOpen = true, onClose, titleId, describedById }: Props) => (
   </ModalLayout>
 );
 
+/** Two open modal layers mounted in order (bottom first) to exercise the
+ *  topmost-layer rule of the Escape arbitration contract. */
+const StackHarness = ({
+  bottomOpen,
+  topOpen,
+  onCloseBottom,
+  onCloseTop,
+}: {
+  bottomOpen: boolean;
+  topOpen: boolean;
+  onCloseBottom: () => void;
+  onCloseTop: () => void;
+}) => (
+  <>
+    <ModalLayout isOpen={bottomOpen} onClose={onCloseBottom}>
+      <button>bottom-inner</button>
+    </ModalLayout>
+    <ModalLayout isOpen={topOpen} onClose={onCloseTop}>
+      <button>top-inner</button>
+    </ModalLayout>
+  </>
+);
+
 describe('ModalLayout', () => {
   beforeEach(() => {
     // focus-trap-react reads tabbable nodes from the DOM; ensure each test has
@@ -135,6 +158,65 @@ describe('ModalLayout', () => {
     expect(document.activeElement).toBe(trigger);
 
     document.body.removeChild(trigger);
+  });
+
+  describe('Escape arbitration', () => {
+    it('consuming Escape stops propagation so lower layers never observe the same keypress', () => {
+      const onClose = vi.fn();
+      const windowListener = vi.fn();
+      window.addEventListener('keydown', windowListener);
+      try {
+        render(<Harness onClose={onClose} />);
+        fireEvent.keyDown(screen.getByText('Inside'), { key: 'Escape' });
+
+        expect(onClose).toHaveBeenCalledTimes(1);
+        // The global stream-stop handler lives on window; a consumed press
+        // must not reach it.
+        expect(windowListener).not.toHaveBeenCalled();
+      } finally {
+        window.removeEventListener('keydown', windowListener);
+      }
+    });
+
+    it('does not consume an Escape a lower layer already consumed (defaultPrevented)', () => {
+      const preventer = (event: Event) => event.preventDefault();
+      document.addEventListener('keydown', preventer);
+      try {
+        const onClose = vi.fn();
+        render(<Harness onClose={onClose} />);
+        fireEvent.keyDown(screen.getByText('Inside'), { key: 'Escape' });
+
+        expect(onClose).not.toHaveBeenCalled();
+      } finally {
+        document.removeEventListener('keydown', preventer);
+      }
+    });
+
+    it('two stacked modal layers hand Escape down one layer per keypress — topmost first', () => {
+      const onCloseBottom = vi.fn();
+      const onCloseTop = vi.fn();
+      const { rerender } = render(
+        <StackHarness bottomOpen topOpen onCloseBottom={onCloseBottom} onCloseTop={onCloseTop} />
+      );
+
+      // Press aimed at the top layer: only the topmost modal consumes it.
+      fireEvent.keyDown(screen.getByText('top-inner'), { key: 'Escape' });
+      expect(onCloseTop).toHaveBeenCalledTimes(1);
+      expect(onCloseBottom).not.toHaveBeenCalled();
+
+      // Top layer closed → the next press belongs to the layer below.
+      rerender(
+        <StackHarness
+          bottomOpen
+          topOpen={false}
+          onCloseBottom={onCloseBottom}
+          onCloseTop={onCloseTop}
+        />
+      );
+      fireEvent.keyDown(screen.getByText('bottom-inner'), { key: 'Escape' });
+      expect(onCloseBottom).toHaveBeenCalledTimes(1);
+      expect(onCloseTop).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('prefers-reduced-motion', () => {

@@ -29,6 +29,10 @@ export const InlineEditor = ({ initialContent, onSave, onCancel, t }: InlineEdit
           }
           if (e.key === 'Escape') {
             e.preventDefault();
+            // Escape arbitration: cancelling the edit consumes the keypress —
+            // stop it from bubbling to document/window so a modal close or
+            // the global stream-stop handler cannot react to the same press.
+            e.stopPropagation();
             onCancel();
           }
         }}

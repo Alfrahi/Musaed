@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { render, cleanup } from '@testing-library/react';
 import { clearMocks } from '@tauri-apps/api/mocks';
 import { useGlobalShortcuts } from './useGlobalShortcuts';
+import { pushModalLayer, popModalLayer } from '@/components/ui/modalLayers';
 import { useUIStore } from '@/store/ui-store';
 import { useConversationStore } from '@/store/conversation-store';
 import { useStreamingStore } from '@/store/streaming-store';
@@ -172,6 +173,54 @@ describe('useGlobalShortcuts', () => {
 
       expect(coordinationMock.abortActiveStream).not.toHaveBeenCalled();
       expect(useUIStore.getState().activeModal).toBe(null);
+    });
+  });
+
+  describe('Escape arbitration with lower layers', () => {
+    it('never stops the stream (or closes the modal) when a lower layer already consumed the press', () => {
+      useUIStore.setState({ activeModal: 'settings' });
+      useStreamingStore.setState({
+        activeStreams: { 'conv-active': 'req-1' },
+      });
+
+      // A lower-layer handler — modal, inline editor, combobox — consumed the
+      // press before the global handler sees it. Real key events are
+      // cancelable; the shared dispatchEscape helper's synthetic event is not.
+      const dispatchCancelableEscape = () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      };
+      const lowerLayer = (e: Event) => e.preventDefault();
+      window.addEventListener('keydown', lowerLayer);
+      try {
+        render(<Harness />);
+        dispatchCancelableEscape();
+
+        expect(coordinationMock.abortActiveStream).not.toHaveBeenCalled();
+        // The layer that consumed the press owns the close as well.
+        expect(useUIStore.getState().activeModal).toBe('settings');
+      } finally {
+        window.removeEventListener('keydown', lowerLayer);
+      }
+    });
+
+    it('never stops the stream while a modal layer is open even when the press bypasses its document listener', () => {
+      useStreamingStore.setState({
+        activeStreams: { 'conv-active': 'req-1' },
+      });
+
+      // Simulates a modal layer whose document-level listener is not in the
+      // event path (e.g. a dispatch straight to window): the open layer still
+      // owns Escape, so the stream must not be stopped.
+      const token = pushModalLayer();
+      try {
+        render(<Harness />);
+        dispatchEscape();
+
+        expect(coordinationMock.abortActiveStream).not.toHaveBeenCalled();
+        expect(useUIStore.getState().activeModal).toBe(null);
+      } finally {
+        popModalLayer(token);
+      }
     });
   });
 
