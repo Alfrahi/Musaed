@@ -23,10 +23,19 @@ describe('Contracts: IPC Latency Budgets', () => {
   });
 
   it('heavy RAG ops have looser budgets than status checks', () => {
-    expect(IPC_LATENCY_BUDGETS.cmd_rag_index_project).toBeGreaterThan(
+    // Indexing is spawn-and-accept: its budget covers acceptance only, so it
+    // sits in the lightweight-command tier — no heavier than a project
+    // listing and far below the genuinely heavy context-assembly round trip.
+    expect(IPC_LATENCY_BUDGETS.cmd_rag_index_project).toBeLessThanOrEqual(
       IPC_LATENCY_BUDGETS.cmd_rag_list_projects
     );
-    expect(IPC_LATENCY_BUDGETS.cmd_rag_assemble_context).toBeGreaterThanOrEqual(
+    expect(IPC_LATENCY_BUDGETS.cmd_rag_reindex_project).toBeLessThanOrEqual(
+      IPC_LATENCY_BUDGETS.cmd_rag_list_projects
+    );
+    expect(IPC_LATENCY_BUDGETS.cmd_rag_retry_index_project).toBeLessThanOrEqual(
+      IPC_LATENCY_BUDGETS.cmd_rag_list_projects
+    );
+    expect(IPC_LATENCY_BUDGETS.cmd_rag_assemble_context).toBeGreaterThan(
       IPC_LATENCY_BUDGETS.cmd_rag_index_project
     );
   });

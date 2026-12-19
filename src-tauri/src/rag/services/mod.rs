@@ -17,12 +17,12 @@ use crate::rag::error::RagError;
 use crate::rag::indexing::{self, IndexOptions};
 use crate::rag::search::RagSearchEngine;
 use crate::rag::store::RagStore;
-use crate::rag::types::{AssembledContext, ChunkRecord, FileRecord, IndexError};
+use crate::rag::types::{AssembledContext, ChunkRecord, FileRecord, IndexError, ProjectStatus};
 use crate::rag::validation::{
     rag_validation_error, validate_assemble_context, validate_project_id,
 };
 use crate::rate_limiter::RATE_LIMITER;
-use crate::shared::{AbortHandleGuard, AbortHandleRegistry};
+use crate::shared::{remove_abort_handle_if_current, AbortHandleGuard, AbortHandleRegistry};
 use tauri::{Emitter, Runtime};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -33,6 +33,25 @@ const INDEX_MAX_RETRIES: u32 = 3;
 
 /// Initial backoff in milliseconds for indexing retries (exponential with jitter).
 const INDEX_RETRY_BACKOFF_MS: u64 = 2000;
+
+/// Removes and cancels the project's current indexing handle, if one is
+/// registered. Used by the supersede path (a new run replacing the old one)
+/// and by the destructive lifecycle operations (project removal,
+/// embedding-model change) so a live run stops before the state it writes
+/// against disappears underneath it.
+fn take_and_cancel_index_handle(project_id: &str) {
+    if let Some((_, existing)) = crate::shared::RAG_INDEX_ABORT_HANDLES.remove(project_id) {
+        existing.cancel();
+    }
+}
+
+/// Removes the project's handle from the registry only when it still maps to
+/// `token`. A run's success/failure cleanup and its drop guard must not evict
+/// a slot that a superseding run (or a lifecycle operation) has already
+/// replaced: key-only removal here would leave the newer run unabortable.
+fn remove_index_handle_if_current(project_id: &str, token: &Arc<CancellationToken>) {
+    remove_abort_handle_if_current(AbortHandleRegistry::RagIndex, project_id, token);
+}
 
 /// Canonicalizes a path and verifies it stays within the project root.
 pub(crate) fn canonicalize_path_within_project(
@@ -76,7 +95,9 @@ pub struct IndexRequest<'a, R: Runtime> {
     pub force: Option<bool>,
     pub base_url: Option<String>,
     pub state: tauri::State<'a, Arc<RwLock<RagStore>>>,
-    pub app_handle: tauri::AppHandle,
+    /// The runtime-generic handle matches the window's runtime; production
+    /// callers inject both from the same Wry runtime.
+    pub app_handle: tauri::AppHandle<R>,
 }
 
 // Project CRUD request structs and functions live in `projects` sub-module.
@@ -138,24 +159,34 @@ pub async fn abort_index(req: AbortIndexRequest) -> ApiResponse<bool> {
     }
 }
 
+/// Everything a background indexing run needs. The command resolves and
+/// validates these synchronously — so failures before the run starts are
+/// still reported to the caller — and then hands ownership to the spawned
+/// task that executes the run.
+struct IndexRunRequest<R: Runtime> {
+    project_id: String,
+    project_path: String,
+    embedding_model: String,
+    ignore_patterns: Vec<String>,
+    base_url: String,
+    force: Option<bool>,
+    state: Arc<RwLock<RagStore>>,
+    app_handle: tauri::AppHandle<R>,
+    cancel_token: Arc<CancellationToken>,
+}
+
+/// Accepts an indexing run for a project and returns immediately.
+///
+/// A full indexing pass — discovery, chunking, embedding over HTTP, storing,
+/// with retries and backoffs — legitimately runs for minutes, far beyond any
+/// command timeout, so awaiting it inside the command guarantees a timeout on
+/// every real project. The command therefore mirrors the model-pull
+/// structure: validate, resolve the project, supersede any live run, spawn
+/// the background task, and report acceptance. Every terminal outcome
+/// (success, failure, cancellation) reaches the UI through the index
+/// progress/complete/error events; failures before the run is accepted
+/// (validation, project load) still return the error response synchronously.
 pub async fn start_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<bool> {
-    let start = std::time::Instant::now();
-    let res = run_indexing(req).await;
-    crate::metrics::record_rag_index(start.elapsed().as_millis() as u64);
-    res
-}
-
-/// Resolves and validates an optional Ollama base URL, returning the
-/// canonical form or the localhost default. Reuses
-/// [`crate::ollama_url::parse_ollama_base_url`] — no duplicate URL policy.
-/// The default is also canonicalized so `None` and an explicit
-/// `"http://localhost:11434"` produce identical output.
-fn resolve_base_url(base_url: Option<&str>) -> Result<String, String> {
-    let raw = base_url.unwrap_or("http://localhost:11434");
-    crate::ollama_url::parse_ollama_base_url(raw).map(|u| u.to_string())
-}
-
-async fn run_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<bool> {
     // Validate the Ollama base URL at the command boundary, before any
     // rate-limit slot is consumed or DB access occurs. A compromised renderer
     // must not be able to burn the 2-per-minute index quota (or trigger a
@@ -211,12 +242,124 @@ async fn run_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<b
     // it before overwriting the slot. Without this, the previous token would
     // be orphaned and the task would continue running indefinitely with no way
     // to abort it (`abort_index` could only reach the new token).
-    if let Some((_, existing)) = crate::shared::RAG_INDEX_ABORT_HANDLES.remove(&req.project_id) {
-        existing.cancel();
-    }
+    take_and_cancel_index_handle(&req.project_id);
     crate::shared::RAG_INDEX_ABORT_HANDLES.insert(req.project_id.clone(), cancel_token.clone());
-    let _abort_cleanup =
-        AbortHandleGuard::new(req.project_id.clone(), AbortHandleRegistry::RagIndex);
+    let abort_cleanup = AbortHandleGuard::new(
+        req.project_id.clone(),
+        AbortHandleRegistry::RagIndex,
+        cancel_token.clone(),
+    );
+
+    let run = IndexRunRequest {
+        project_id: req.project_id.clone(),
+        project_path,
+        embedding_model,
+        ignore_patterns,
+        base_url,
+        force: req.force,
+        state: req.state.inner().clone(),
+        app_handle: req.app_handle.clone(),
+        cancel_token: cancel_token.clone(),
+    };
+    let run_task = tokio::spawn(async move {
+        // Unconditionally drops the abort handle at task exit, including the
+        // panic-unwind path where the run's identity-checked removals are
+        // never reached.
+        let _abort_cleanup = abort_cleanup;
+        let started = std::time::Instant::now();
+        let response = run_indexing(run).await;
+        crate::metrics::record_rag_index(started.elapsed().as_millis() as u64);
+        response
+    });
+
+    // A run that dies by panic returns no outcome at all: the pipeline's
+    // terminal handling only runs on a returned error, so the project would
+    // stay in its indexing state indefinitely with nothing emitted. The
+    // watcher turns that exit into a terminal, event-visible failure —
+    // unless a newer run already owns the project (its handle is still
+    // registered), in which case the newer run owns the terminal state.
+    let watch_pid = req.project_id;
+    let watch_handle = req.app_handle;
+    let watch_store = req.state.inner().clone();
+    tokio::spawn(async move {
+        if run_task.await.is_err() {
+            tracing::error!(
+                project_id = %watch_pid,
+                "Indexing run terminated unexpectedly"
+            );
+            if !crate::shared::RAG_INDEX_ABORT_HANDLES.contains_key(&watch_pid) {
+                let _ = watch_handle.emit(
+                    crate::shared::EVENT_RAG_INDEX_PROGRESS,
+                    &crate::rag::types::IndexProgress {
+                        project_id: watch_pid.clone(),
+                        phase: crate::rag::types::IndexPhase::Failed,
+                        current: 0,
+                        total: 0,
+                        message: "Indexing ended unexpectedly. Retry indexing.".to_string(),
+                    },
+                );
+                let index_event = IndexError {
+                    project_id: watch_pid.clone(),
+                    message: "Indexing ended unexpectedly. Retry indexing.".to_string(),
+                };
+                let _ = watch_handle.emit(crate::shared::EVENT_RAG_INDEX_ERROR, &index_event);
+                let s = watch_store.write().await;
+                if let Err(status_err) = s.set_status(&watch_pid, &ProjectStatus::Error).await {
+                    tracing::error!(
+                        project_id = %watch_pid,
+                        error = %status_err,
+                        "Failed to record the indexing terminal status"
+                    );
+                }
+            }
+        }
+    });
+
+    ApiResponse {
+        success: true,
+        data: Some(true),
+        error: None,
+    }
+}
+
+/// Resolves and validates an optional Ollama base URL, returning the
+/// canonical form or the localhost default. Reuses
+/// [`crate::ollama_url::parse_ollama_base_url`] — no duplicate URL policy.
+/// The default is also canonicalized so `None` and an explicit
+/// `"http://localhost:11434"` produce identical output.
+fn resolve_base_url(base_url: Option<&str>) -> Result<String, String> {
+    let raw = base_url.unwrap_or("http://localhost:11434");
+    crate::ollama_url::parse_ollama_base_url(raw).map(|u| u.to_string())
+}
+
+/// Waits out one retry-backoff interval, returning as soon as the run is
+/// cancelled. An abort arriving during the wait must be observed immediately
+/// instead of after the full sleep.
+async fn wait_retry_backoff(cancel_token: &CancellationToken, duration: std::time::Duration) {
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => {}
+        _ = cancel_token.cancelled() => {}
+    }
+}
+
+/// Executes an accepted indexing run in the background: the retry loop over
+/// the pipeline, the terminal status writes and events (owned by the
+/// pipeline), the terminal error event, and the identity-safe registry
+/// cleanup. The response is the run's outcome; it is no longer the
+/// command's response, which reported acceptance as soon as the run was
+/// spawned.
+async fn run_indexing<R: Runtime>(run: IndexRunRequest<R>) -> ApiResponse<bool> {
+    let IndexRunRequest {
+        project_id,
+        project_path,
+        embedding_model,
+        ignore_patterns,
+        base_url,
+        force,
+        state,
+        app_handle,
+        cancel_token,
+    } = run;
 
     // Retry loop for transient failures (Ollama timeout, DB lock, etc.)
     let mut last_error = String::new();
@@ -234,14 +377,14 @@ async fn run_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<b
                 "Indexing retry {}/{} for project {} after: {}",
                 attempt,
                 INDEX_MAX_RETRIES,
-                req.project_id,
+                project_id,
                 last_error
             );
             // Emit a retry progress event so the frontend can show status
-            let _ = req.app_handle.emit(
+            let _ = app_handle.emit(
                 crate::shared::EVENT_RAG_INDEX_PROGRESS,
                 &crate::rag::types::IndexProgress {
-                    project_id: req.project_id.clone(),
+                    project_id: project_id.clone(),
                     phase: crate::rag::types::IndexPhase::DiscoveringFiles,
                     current: attempt as usize,
                     total: INDEX_MAX_RETRIES as usize,
@@ -251,35 +394,46 @@ async fn run_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<b
                     ),
                 },
             );
-            // Exponential backoff with jitter
+            // Exponential backoff with jitter. The wait must observe
+            // cancellation: sleeping straight through the interval would
+            // delay every abort by up to the backoff cap before the loop
+            // head could notice.
             let jitter = (rand::random::<f64>() * 0.1 * backoff_ms as f64) as u64;
-            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms + jitter)).await;
+            wait_retry_backoff(
+                &cancel_token,
+                std::time::Duration::from_millis(backoff_ms + jitter),
+            )
+            .await;
+            if cancel_token.is_cancelled() {
+                last_error = "Indexing cancelled".to_string();
+                break;
+            }
             backoff_ms = std::cmp::min(backoff_ms * 2, 30000);
         }
 
         let result = indexing::index_project(
-            req.state.inner().clone(),
+            state.clone(),
             IndexOptions {
-                project_id: &req.project_id,
+                project_id: &project_id,
                 project_path: &project_path,
                 embedding_model: &embedding_model,
                 base_url: &base_url,
                 ignore_patterns: &ignore_patterns,
-                force: req.force.unwrap_or(false),
+                force: force.unwrap_or(false),
             },
             cancel_token.clone(),
-            req.app_handle.clone(),
+            app_handle.clone(),
         )
         .await;
 
         match result {
             Ok(()) => {
-                crate::shared::RAG_INDEX_ABORT_HANDLES.remove(&req.project_id);
+                remove_index_handle_if_current(&project_id, &cancel_token);
                 if attempt > 0 {
                     tracing::info!(
                         "Indexing succeeded after {} retry(ies) for project_id: {}",
                         attempt,
-                        req.project_id
+                        project_id
                     );
                 }
                 return ApiResponse {
@@ -295,7 +449,7 @@ async fn run_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<b
                 if !is_transient {
                     tracing::error!(
                         "Indexing failed with non-retryable error for project_id {}: {}",
-                        req.project_id,
+                        project_id,
                         last_error
                     );
                     break;
@@ -304,7 +458,7 @@ async fn run_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<b
                     tracing::error!(
                         "Indexing failed after {} retries for project_id {}: {}",
                         INDEX_MAX_RETRIES,
-                        req.project_id,
+                        project_id,
                         last_error
                     );
                     break;
@@ -312,14 +466,14 @@ async fn run_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<b
                 tracing::warn!(
                     "Indexing attempt {} failed for project_id {}: {}",
                     attempt + 1,
-                    req.project_id,
+                    project_id,
                     last_error
                 );
             }
         }
     }
 
-    crate::shared::RAG_INDEX_ABORT_HANDLES.remove(&req.project_id);
+    remove_index_handle_if_current(&project_id, &cancel_token);
 
     // A user-initiated cancellation is not reported as a command error: the
     // pipeline has already emitted the distinct `cancelled` progress phase and
@@ -334,12 +488,10 @@ async fn run_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResponse<b
     }
 
     let index_event = IndexError {
-        project_id: req.project_id.clone(),
+        project_id: project_id.clone(),
         message: last_error.clone(),
     };
-    let _ = req
-        .app_handle
-        .emit(crate::shared::EVENT_RAG_INDEX_ERROR, &index_event);
+    let _ = app_handle.emit(crate::shared::EVENT_RAG_INDEX_ERROR, &index_event);
     let index_err = BackendError::new(error_codes::RAG_INDEX_ERROR, last_error)
         .with_context("RAG indexing pipeline failed".to_string());
     // Surface retryability so the frontend (now receiving `isRetryable`
@@ -475,6 +627,32 @@ pub async fn set_embedding_model<'a>(req: SetEmbeddingModelRequest<'a>) -> ApiRe
         return rag_validation_error(format!("Invalid model name: {:?}", req.model_name));
     }
     let store = req.state.inner();
+    // A model change wipes every vector of the project's current space, so a
+    // live indexing run must stop before the wipe: uncancelled, it would keep
+    // committing the old model's vectors into the freshly reset index (its
+    // writes pass the recorded-dimension check while the dimension reads as
+    // unknown), leaving an index that disagrees with the project's model.
+    // The run is therefore cancelled and its handle removed before the wipe
+    // acquires the write lock. The cancelled run's in-flight per-file
+    // transaction, if any, commits first (the wipe waits for the same lock)
+    // and the wipe's purge then removes it; every transaction the run starts
+    // afterwards rolls back at its first cancellation poll. An unchanged
+    // model name wipes nothing and keeps the run alive, matching the no-op
+    // that `update_embedding_model` performs below.
+    let current_model = {
+        let s = store.read().await;
+        s.get_project(&req.project_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.embedding_model)
+    };
+    // A failed pre-read surfaces through `update_embedding_model`'s own error
+    // mapping below; without a known current model there is no wipe to
+    // protect, so no cancellation happens on this path.
+    if current_model.as_deref() != Some(req.model_name.as_str()) {
+        take_and_cancel_index_handle(&req.project_id);
+    }
     let s = store.write().await;
     match s
         .update_embedding_model(&req.project_id, &req.model_name)
@@ -594,7 +772,23 @@ pub async fn assemble_context<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_base_url;
+    use super::{resolve_base_url, wait_retry_backoff};
+
+    /// A cancellation that arrives during (or before) a retry-backoff wait
+    /// must end the wait immediately instead of sleeping out the interval.
+    #[tokio::test]
+    async fn retry_backoff_returns_immediately_when_cancelled() {
+        let token = tokio_util::sync::CancellationToken::new();
+        // Cancel before waiting: the select must return through the
+        // cancellation arm, never by elapsing the sleep.
+        token.cancel();
+        let start = std::time::Instant::now();
+        wait_retry_backoff(&token, std::time::Duration::from_secs(10)).await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "a cancelled backoff wait must return before the interval elapses"
+        );
+    }
 
     #[test]
     fn resolve_base_url_defaults_to_localhost() {

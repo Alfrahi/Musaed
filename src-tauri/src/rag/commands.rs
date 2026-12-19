@@ -87,7 +87,7 @@ pub async fn cmd_rag_index_project<R: Runtime>(
     force: Option<bool>,
     base_url: Option<String>,
     state: State<'_, Arc<RwLock<RagStore>>>,
-    app_handle: AppHandle,
+    app_handle: AppHandle<R>,
 ) -> Result<ApiResponse<bool>, String> {
     // Rate limit enforced once in start_indexing; checking here too would
     // consume two slots per click against the 2-per-minute quota.
@@ -114,7 +114,7 @@ pub async fn cmd_rag_reindex_project<R: Runtime>(
     project_id: String,
     base_url: Option<String>,
     state: State<'_, Arc<RwLock<RagStore>>>,
-    app_handle: AppHandle,
+    app_handle: AppHandle<R>,
 ) -> Result<ApiResponse<bool>, String> {
     let req = IndexRequest {
         window,
@@ -133,7 +133,7 @@ pub async fn cmd_rag_retry_index_project<R: Runtime>(
     project_id: String,
     base_url: Option<String>,
     state: State<'_, Arc<RwLock<RagStore>>>,
-    app_handle: AppHandle,
+    app_handle: AppHandle<R>,
 ) -> Result<ApiResponse<bool>, String> {
     let req = IndexRequest {
         window,

@@ -281,7 +281,11 @@ impl ModelService {
 
         let cancel_token = Arc::new(CancellationToken::new());
         PULL_ABORT_HANDLES.insert(req.name.clone(), cancel_token.clone());
-        let abort_cleanup = AbortHandleGuard::new(req.name.clone(), AbortHandleRegistry::Pull);
+        let abort_cleanup = AbortHandleGuard::new(
+            req.name.clone(),
+            AbortHandleRegistry::Pull,
+            cancel_token.clone(),
+        );
 
         let app = req.app.clone();
         let name = req.name.clone();

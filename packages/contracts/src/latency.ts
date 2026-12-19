@@ -77,10 +77,16 @@ export const IPC_LATENCY_BUDGETS: Readonly<Record<string, LatencyBudgetMs>> = {
   cmd_rag_add_project: 2000,
   cmd_rag_remove_project: 2000,
   cmd_rag_update_project: 2000,
-  cmd_rag_index_project: 5000,
+  /** RAG indexing — the backend spawns the run and returns immediately, so
+   * these budgets measure ACCEPTANCE latency (validation, project load,
+   * run hand-off), not the indexing pipeline's duration. The pipeline
+   * legitimately runs for minutes; its progress is event-driven
+   * (rag-index-progress / rag-index-complete / rag-index-error), and the
+   * 3× derived timeout stays only as the hung-call net. */
+  cmd_rag_index_project: 1000,
   cmd_rag_abort_index: 1000,
-  cmd_rag_reindex_project: 5000,
-  cmd_rag_retry_index_project: 5000,
+  cmd_rag_reindex_project: 1000,
+  cmd_rag_retry_index_project: 1000,
   cmd_rag_get_file_chunks: 5000,
   cmd_rag_list_files: 3000,
   cmd_rag_set_embedding_model: 3000,

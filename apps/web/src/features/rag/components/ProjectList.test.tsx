@@ -7,6 +7,7 @@ import { useSettingsStore } from '@/store/settings-store';
 import * as ipc from '@/lib/ipc';
 import type * as RagStoreModule from '@/store/rag-store';
 import type * as I18nModule from '@/lib/i18n';
+import type * as LoggerModule from '@/lib/logger';
 import type { RagProject } from '@musaed/contracts';
 
 // ── Mock setup ────────────────────────────────────────────────────────────
@@ -19,6 +20,12 @@ import type { RagProject } from '@musaed/contracts';
 // beforeEach below re-stubs it explicitly for full determinism.
 const removeProjectByIdMock = vi.fn(async () => true);
 const setActiveProjectIdMock = vi.fn();
+const startIndexingMock = vi.fn(async () => true);
+const retryIndexingMock = vi.fn(async () => true);
+const abortIndexingMock = vi.fn(async () => true);
+// Hoisted: the real logger module is imported by the store chain before this
+// file's top-level consts initialize.
+const loggerMocks = vi.hoisted(() => ({ error: vi.fn() }));
 const hoisted = vi.hoisted(() => ({
   projects: {},
   projectIds: [] as string[],
@@ -43,19 +50,55 @@ vi.mock('../hooks/useRagProjects', () => ({
 // actions are forwarded to `ProjectCard`, which is also stubbed below.
 vi.mock('../hooks/useRagIndexing', () => ({
   useRagIndexing: () => ({
-    startIndexing: vi.fn(),
-    abortIndexing: vi.fn(),
-    retryIndexing: vi.fn(),
+    startIndexing: startIndexingMock,
+    abortIndexing: abortIndexingMock,
+    retryIndexing: retryIndexingMock,
     startIndexEventListeners: () => () => undefined,
   }),
 }));
 
+// The indexing call sites must log rejections instead of leaving them
+// unhandled; this mock makes those log calls observable.
+vi.mock('@/lib/logger', async () => {
+  const actual = await vi.importActual<typeof LoggerModule>('@/lib/logger');
+  return {
+    ...actual,
+    logger: { ...actual.logger, error: loggerMocks.error },
+  };
+});
+
 vi.mock('./ProjectCard', () => ({
   __esModule: true,
-  default: ({ onRemove }: { onRemove: () => void }) => (
-    <button type="button" onClick={onRemove} title="removeProject">
-      removeProject
-    </button>
+  default: ({
+    onRemove,
+    onIndex,
+    onReindex,
+    onRetry,
+    onAbort,
+  }: {
+    onRemove: () => void;
+    onIndex: () => void;
+    onReindex: () => void;
+    onRetry: () => void;
+    onAbort: () => void;
+  }) => (
+    <>
+      <button type="button" onClick={onIndex} title="indexProject">
+        indexProject
+      </button>
+      <button type="button" onClick={onReindex} title="reindexProject">
+        reindexProject
+      </button>
+      <button type="button" onClick={onRetry} title="retryIndexing">
+        retryIndexing
+      </button>
+      <button type="button" onClick={onAbort} title="abortIndexing">
+        abortIndexing
+      </button>
+      <button type="button" onClick={onRemove} title="removeProject">
+        removeProject
+      </button>
+    </>
   ),
 }));
 
@@ -135,6 +178,13 @@ describe('ProjectList', () => {
     removeProjectByIdMock.mockReset();
     removeProjectByIdMock.mockResolvedValue(true);
     setActiveProjectIdMock.mockReset();
+    startIndexingMock.mockReset();
+    startIndexingMock.mockResolvedValue(true);
+    retryIndexingMock.mockReset();
+    retryIndexingMock.mockResolvedValue(true);
+    abortIndexingMock.mockReset();
+    abortIndexingMock.mockResolvedValue(true);
+    loggerMocks.error.mockReset();
     hoisted.projects = {};
     hoisted.projectIds = [];
     hoisted.activeProjectId = null;
@@ -224,5 +274,39 @@ describe('ProjectList', () => {
 
     await waitFor(() => expect(removeProjectByIdMock).toHaveBeenCalledWith('proj-1'));
     await waitFor(() => expect(setActiveProjectIdMock).toHaveBeenCalledWith(null));
+  });
+
+  it('logs rejections from the fire-and-forget indexing calls instead of leaving them unhandled', async () => {
+    hoisted.projects = { 'proj-1': makeProject() };
+    hoisted.projectIds = ['proj-1'];
+    const failure = new Error('transport down');
+    startIndexingMock.mockRejectedValueOnce(failure);
+    startIndexingMock.mockRejectedValueOnce(failure);
+    retryIndexingMock.mockRejectedValueOnce(failure);
+    abortIndexingMock.mockRejectedValueOnce(failure);
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      render(<ProjectList />);
+      fireEvent.click(screen.getByTitle('indexProject'));
+      fireEvent.click(screen.getByTitle('reindexProject'));
+      fireEvent.click(screen.getByTitle('retryIndexing'));
+      fireEvent.click(screen.getByTitle('abortIndexing'));
+
+      // Each rejected call must reach its handler's .catch and be logged.
+      await waitFor(() => expect(loggerMocks.error).toHaveBeenCalledTimes(4));
+      // Flush any remaining promise chain before judging unhandled rejections.
+      await Promise.resolve();
+      expect(unhandled).toEqual([]);
+      expect(startIndexingMock).toHaveBeenCalledWith('proj-1');
+      expect(startIndexingMock).toHaveBeenCalledWith('proj-1', true);
+      expect(retryIndexingMock).toHaveBeenCalledWith('proj-1');
+      expect(abortIndexingMock).toHaveBeenCalledWith('proj-1');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

@@ -230,10 +230,10 @@ async fn run_pipeline<R: tauri::Runtime>(ctx: PhaseContext<'_, R>) -> RagResult<
         .map_err(|e| RagError::Config(format!("discover task join error: {}", e)))??
     };
 
-    let diff = phase_diff(&ctx, &discovered).await?;
+    let mut diff = phase_diff(&ctx, &discovered).await?;
     let (embedder, embedding_dimension) = phase_prepare_embedding(&ctx, &diff).await?;
     phase_delete_stale(&ctx, &diff.files_to_delete).await?;
-    let chunked = phase_chunk(&ctx, &diff).await?;
+    let chunked = phase_chunk(&ctx, &mut diff).await?;
     let embedded = phase_embed(&ctx, embedder, embedding_dimension, &chunked).await?;
     let summary = crate::rag::types::IndexSummary {
         files_added: diff.files_added,
@@ -504,7 +504,7 @@ async fn phase_delete_stale<R: tauri::Runtime>(
 /// cached during the diff phase to avoid re-reading files from disk.
 async fn phase_chunk<R: tauri::Runtime>(
     ctx: &PhaseContext<'_, R>,
-    diff: &DiffOutput,
+    diff: &mut DiffOutput,
 ) -> RagResult<ChunkOutput> {
     let file_count = diff.files_to_index.len();
     ctx.emit(
@@ -515,8 +515,14 @@ async fn phase_chunk<R: tauri::Runtime>(
     );
 
     // tree-sitter chunking is CPU-bound sync work — off the async runtime.
+    // Ownership handoff: the diff phase is done with the cached contents
+    // once it has hashed them, so the whole buffer is MOVED into the chunk
+    // task instead of cloned — and the task consumes it file by file, so a
+    // file's bytes are released as soon as they are chunked. Peak memory
+    // stays near one copy of the corpus instead of diff-clone-chunks
+    // coexisting.
     let files = diff.files_to_index.clone();
-    let contents = diff.file_contents.clone();
+    let mut contents = std::mem::take(&mut diff.file_contents);
     let cancel = ctx.cancel_token.clone();
     let ah = ctx.app_handle.clone();
     let pid = ctx.project_id.to_string();
@@ -528,9 +534,12 @@ async fn phase_chunk<R: tauri::Runtime>(
                 return Err(RagError::Cancelled("by user request".to_string()));
             }
 
-            let content = match contents.get(relative_path) {
-                Some(bytes) => match std::str::from_utf8(bytes) {
-                    Ok(s) => s.to_string(),
+            // Destructive take: valid UTF-8 bytes become the owned chunk
+            // input without a copy (the map's buffer is reused); invalid
+            // bytes are dropped with the file skipped, exactly as before.
+            let content = match contents.remove(relative_path) {
+                Some(bytes) => match String::from_utf8(bytes) {
+                    Ok(s) => s,
                     Err(_) => {
                         tracing::debug!("Skipping non-UTF-8 file: {}", relative_path);
                         skipped_non_utf8 += 1;
@@ -555,6 +564,10 @@ async fn phase_chunk<R: tauri::Runtime>(
             let chunks = chunk_content(&content, relative_path);
             out.push((relative_path.clone(), *file_size, hash.clone(), chunks));
         }
+        debug_assert!(
+            contents.is_empty(),
+            "the chunk phase must consume the whole handed-off content buffer"
+        );
         Ok((out, skipped_non_utf8))
     })
     .await
@@ -720,10 +733,13 @@ async fn phase_embed<R: tauri::Runtime>(
         ),
     );
 
-    let all_chunk_texts: Vec<String> = chunked
+    // Borrow the chunk texts instead of re-cloning the whole corpus into an
+    // owned Vec<String>: the embedder materializes one request batch at a
+    // time, so peak memory stays at the chunk pool itself.
+    let all_chunk_texts: Vec<&str> = chunked
         .all_raw_chunks
         .iter()
-        .flat_map(|(_, _, _, chunks)| chunks.iter().map(|c| c.content.clone()))
+        .flat_map(|(_, _, _, chunks)| chunks.iter().map(|c| c.content.as_str()))
         .collect();
 
     let app_handle = ctx.app_handle.clone();
@@ -732,7 +748,7 @@ async fn phase_embed<R: tauri::Runtime>(
 
     let all_embeddings = embedder
         .embed_chunks(
-            all_chunk_texts,
+            &all_chunk_texts,
             Some(Box::new(move |batch_idx, _total_batches, chunks_done| {
                 emit_progress(
                     &app_handle,

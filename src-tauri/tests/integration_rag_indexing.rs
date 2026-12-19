@@ -2100,9 +2100,7 @@ async fn test_embedder_rejects_zero_length_batch_without_known_dimension() {
     let (server, _mock) = mock_embed_server_zero_dimension().await;
 
     let mut embedder = OllamaEmbedder::new(&mock_url(&server), "test-model");
-    let result = embedder
-        .embed_chunks(vec!["a".to_string(), "b".to_string()], None, None)
-        .await;
+    let result = embedder.embed_chunks(&["a", "b"], None, None).await;
 
     let err = result.expect_err("zero-length vectors must be rejected");
     assert!(
@@ -3125,4 +3123,889 @@ async fn test_search_fails_with_actionable_error_when_the_model_output_never_mat
         after_index + 2,
         "the search must embed once and re-embed exactly once before failing"
     );
+}
+
+// ==================== 15. CANCELLATION LIFECYCLE (SERVICES) ====================
+//
+// These tests drive the real indexing command (`start_indexing`) the way the
+// Tauri commands do, through a mock window and managed store, so the
+// registry hand-offs, the supersede interplay, the lifecycle cancellations,
+// and the acceptance semantics are exercised end to end. The command
+// response is only the acceptance; a run's terminal state is observed
+// through the events the run itself emits.
+
+use musaed_lib::shared::RAG_INDEX_ABORT_HANDLES;
+use tauri::Listener;
+use tauri::Manager;
+
+/// Embed mock that answers correctly after a per-request delay, so a run is
+/// deterministically parked inside the embed phase while a lifecycle event
+/// (supersede, removal, model change, abort) lands. The in-flight request
+/// still completes — cancellation is observed at the pipeline's next
+/// checkpoint, which then emits the cancelled terminal state.
+async fn mock_embed_server_slow_ok(
+    dimension: usize,
+    delay: Duration,
+) -> (mockito::ServerGuard, mockito::Mock) {
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", "/api/embed")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body_from_request(move |req| {
+            std::thread::sleep(delay);
+            let parsed: serde_json::Value = req
+                .utf8_lossy_body()
+                .ok()
+                .and_then(|b| serde_json::from_str(&b).ok())
+                .unwrap_or_else(|| serde_json::json!({"input": []}));
+            let count = parsed["input"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(1)
+                .max(1);
+            let embeddings: Vec<Vec<f32>> = (0..count)
+                .map(|i| {
+                    let mut v = vec![0.0f32; dimension];
+                    v[i % dimension] = 1.0;
+                    v
+                })
+                .collect();
+            serde_json::json!({"embeddings": embeddings})
+                .to_string()
+                .into_bytes()
+        })
+        .create_async()
+        .await;
+    (server, mock)
+}
+
+/// Polls `condition` until it holds or the timeout elapses (then panics with
+/// `what`). This synchronizes with state only a spawned task can produce;
+/// assertions stay on the observed values themselves.
+async fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration, what: &str) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !condition() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Captures one project's index progress events on an mpsc channel. The
+/// payloads are the serialized `IndexProgress` values; `phase` is the
+/// camelCase phase name (e.g. "cancelled").
+fn capture_progress(
+    handle: &tauri::AppHandle<tauri::test::MockRuntime>,
+    project_id: &str,
+) -> std::sync::mpsc::Receiver<serde_json::Value> {
+    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    let pid = project_id.to_string();
+    handle.listen_any(musaed_lib::shared::EVENT_RAG_INDEX_PROGRESS, move |event| {
+        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+            if payload["projectId"] == serde_json::json!(pid) {
+                let _ = tx.send(payload);
+            }
+        }
+    });
+    rx
+}
+
+/// Captures one project's index completion events on an mpsc channel.
+fn capture_complete(
+    handle: &tauri::AppHandle<tauri::test::MockRuntime>,
+    project_id: &str,
+) -> std::sync::mpsc::Receiver<serde_json::Value> {
+    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    let pid = project_id.to_string();
+    handle.listen_any(musaed_lib::shared::EVENT_RAG_INDEX_COMPLETE, move |event| {
+        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+            if payload["projectId"] == serde_json::json!(pid) {
+                let _ = tx.send(payload);
+            }
+        }
+    });
+    rx
+}
+
+/// Drains `progress`, returning whether a cancelled phase event has arrived.
+fn saw_cancelled(progress: &std::sync::mpsc::Receiver<serde_json::Value>) -> bool {
+    let mut saw = false;
+    while let Ok(payload) = progress.try_recv() {
+        if payload["phase"] == "cancelled" {
+            saw = true;
+        }
+    }
+    saw
+}
+
+/// Drains `complete`, returning whether a completion event has arrived.
+/// (`try_recv` draining, never a blocking recv: the test runtime is
+/// single-threaded and a blocking wait would starve the spawned run.)
+fn saw_complete(complete: &std::sync::mpsc::Receiver<serde_json::Value>) -> bool {
+    let mut saw = false;
+    while let Ok(_payload) = complete.try_recv() {
+        saw = true;
+    }
+    saw
+}
+
+/// Starts the indexing command (`start_indexing`) for `project_id` in the
+/// background with a mock window whose label is unique per call (rate-limit
+/// quotas are tracked per window label). The store must already be managed
+/// on `app`. Returns the join handle for the command's acceptance response.
+fn spawn_indexing(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    project_id: String,
+    base_url: String,
+    label: String,
+) -> tokio::task::JoinHandle<musaed_lib::payloads::ApiResponse<bool>> {
+    let webview_window = tauri::WebviewWindowBuilder::new(app, label, Default::default())
+        .build()
+        .expect("mock webview window must build");
+    let window = webview_window.as_ref().window();
+    let handle = app.handle().clone();
+    let app_handle = handle.clone();
+    tokio::spawn(async move {
+        let state = handle.state::<Arc<RwLock<RagStore>>>();
+        let req: musaed_lib::rag::services::IndexRequest<'_, tauri::test::MockRuntime> =
+            musaed_lib::rag::services::IndexRequest {
+                window,
+                project_id,
+                force: None,
+                base_url: Some(base_url),
+                state,
+                app_handle,
+            };
+        musaed_lib::rag::services::start_indexing(req).await
+    })
+}
+
+/// The indexing command returns as soon as the backend accepts the run —
+/// long before a legitimately slow pipeline finishes — and the run's
+/// completion still reaches the UI through the completion event and the
+/// terminal status.
+#[tokio::test]
+async fn indexing_command_accepts_immediately_and_the_run_completes_via_events() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "accept", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    // Two sequential 500 ms embed round-trips put the pipeline's floor near
+    // a second — far above acceptance latency, far below the wait bounds.
+    let (server, _mock) = mock_embed_server_slow_ok(8, Duration::from_millis(500)).await;
+    let url = mock_url(&server);
+
+    let app = tauri::test::mock_app();
+    app.manage(store.clone());
+    let complete = capture_complete(app.handle(), &proj_id);
+
+    let started = std::time::Instant::now();
+    let accept = spawn_indexing(&app, proj_id.clone(), url, "accept-run".to_string())
+        .await
+        .expect("the command task must not panic");
+    let accepted_in = started.elapsed();
+    assert!(
+        accept.success && accept.data == Some(true),
+        "the command must report acceptance, got {accept:?}"
+    );
+    assert!(
+        accepted_in < Duration::from_secs(1),
+        "the command must return at acceptance latency, took {accepted_in:?}"
+    );
+
+    // The accepted run keeps going and finishes: the completion event fires
+    // and the project lands in its terminal ready state.
+    wait_until(
+        || saw_complete(&complete),
+        Duration::from_secs(10),
+        "the accepted run's completion event",
+    )
+    .await;
+    let status = project_status(&store, &proj_id).await;
+    assert_eq!(status, ProjectStatus::Ready);
+}
+
+/// Failures before the run is accepted — an unknown project, a rejected
+/// base URL — still return the error response synchronously, and start no
+/// run.
+#[tokio::test]
+async fn indexing_command_reports_pre_spawn_failures_synchronously() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "prespawn", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    let (server, _mock) = mock_embed_server_slow_ok(8, Duration::from_millis(500)).await;
+    let url = mock_url(&server);
+
+    let app = tauri::test::mock_app();
+    app.manage(store.clone());
+
+    // Unknown project: the project load fails before any run is spawned.
+    let missing_id = "00000000-0000-0000-0000-000000000000".to_string();
+    let response = spawn_indexing(
+        &app,
+        missing_id.clone(),
+        url.clone(),
+        "pre-spawn-missing".to_string(),
+    )
+    .await
+    .expect("the command task must not panic");
+    assert!(
+        !response.success,
+        "an unknown project must be rejected synchronously, got {response:?}"
+    );
+    assert_eq!(
+        response
+            .error
+            .expect("the rejection must carry an error")
+            .code,
+        musaed_lib::error_codes::RAG_NOT_FOUND
+    );
+    assert!(
+        !RAG_INDEX_ABORT_HANDLES.contains_key(&missing_id),
+        "a rejected start must register no abort handle"
+    );
+
+    // Disallowed base URL: validation fails before the run is spawned.
+    let response = spawn_indexing(
+        &app,
+        proj_id.clone(),
+        "http://8.8.8.8:11434".to_string(),
+        "pre-spawn-url".to_string(),
+    )
+    .await
+    .expect("the command task must not panic");
+    assert!(
+        !response.success,
+        "a disallowed base URL must be rejected synchronously, got {response:?}"
+    );
+    assert_eq!(
+        response
+            .error
+            .expect("the rejection must carry an error")
+            .code,
+        musaed_lib::error_codes::RAG_VALIDATION_ERROR
+    );
+    assert!(
+        !RAG_INDEX_ABORT_HANDLES.contains_key(&proj_id),
+        "a rejected start must register no abort handle"
+    );
+    let status = project_status(&store, &proj_id).await;
+    assert_ne!(
+        status,
+        ProjectStatus::Indexing,
+        "a rejected start must not put the project into its indexing state"
+    );
+}
+
+/// When a newer indexing run supersedes a live one, the superseded run's exit
+/// must not evict the superseding run's abort handle: a cleanup that removed
+/// the slot by key would leave the newer run unabortable. The superseding run
+/// must remain abortable until it finishes on its own.
+#[tokio::test]
+async fn superseded_indexing_run_exits_without_evicting_the_superseding_runs_abort_handle() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "supersede", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    let (server, _mock) = mock_embed_server_slow_ok(8, Duration::from_millis(500)).await;
+    let url = mock_url(&server);
+
+    let app = tauri::test::mock_app();
+    app.manage(store.clone());
+    let progress = capture_progress(app.handle(), &proj_id);
+
+    // Run A registers its handle and parks inside the embed phase.
+    let task_a = spawn_indexing(
+        &app,
+        proj_id.clone(),
+        url.clone(),
+        "supersede-run-a".to_string(),
+    );
+    wait_until(
+        || RAG_INDEX_ABORT_HANDLES.contains_key(&proj_id),
+        Duration::from_secs(10),
+        "run A's abort-handle registration",
+    )
+    .await;
+    let token_a = RAG_INDEX_ABORT_HANDLES
+        .get(&proj_id)
+        .map(|e| e.value().clone())
+        .expect("run A must hold an abort handle");
+
+    // Run B supersedes A: A's token is cancelled and the slot re-registered
+    // with B's own token.
+    let task_b = spawn_indexing(
+        &app,
+        proj_id.clone(),
+        url.clone(),
+        "supersede-run-b".to_string(),
+    );
+    wait_until(
+        || {
+            RAG_INDEX_ABORT_HANDLES
+                .get(&proj_id)
+                .map(|e| !Arc::ptr_eq(e.value(), &token_a))
+                .unwrap_or(false)
+        },
+        Duration::from_secs(10),
+        "run B replacing run A's registry slot",
+    )
+    .await;
+    let token_b = RAG_INDEX_ABORT_HANDLES
+        .get(&proj_id)
+        .map(|e| e.value().clone())
+        .expect("run B must hold an abort handle");
+
+    // Both commands report acceptance — the runs outlive their responses.
+    let accept_a = tokio::time::timeout(Duration::from_secs(10), task_a)
+        .await
+        .expect("the command task must not hang")
+        .unwrap();
+    assert!(
+        accept_a.success && accept_a.data == Some(true),
+        "the superseded run's start must report acceptance, got {accept_a:?}"
+    );
+    let accept_b = tokio::time::timeout(Duration::from_secs(10), task_b)
+        .await
+        .expect("the command task must not hang")
+        .unwrap();
+    assert!(
+        accept_b.success && accept_b.data == Some(true),
+        "the superseding run's start must report acceptance, got {accept_b:?}"
+    );
+
+    // A observes its cancellation at the next pipeline checkpoint and emits
+    // the cancelled phase; its identity-safe exit leaves B's entry in place.
+    wait_until(
+        || saw_cancelled(&progress),
+        Duration::from_secs(10),
+        "run A's cancelled terminal event",
+    )
+    .await;
+    let b_still_registered = RAG_INDEX_ABORT_HANDLES
+        .get(&proj_id)
+        .map(|e| Arc::ptr_eq(e.value(), &token_b))
+        .unwrap_or(false);
+    assert!(
+        b_still_registered,
+        "the superseding run's abort handle must survive the superseded run's exit"
+    );
+
+    // The superseding run stays abortable: abort reaches its live handle and
+    // the run terminates with its own cancelled phase.
+    let abort =
+        musaed_lib::rag::services::abort_index(musaed_lib::rag::services::AbortIndexRequest {
+            project_id: proj_id.clone(),
+        })
+        .await;
+    assert!(
+        abort.success && abort.data == Some(true),
+        "abort must reach the superseding run's live handle, got {abort:?}"
+    );
+    wait_until(
+        || saw_cancelled(&progress),
+        Duration::from_secs(10),
+        "run B's cancelled terminal event",
+    )
+    .await;
+    assert!(
+        !RAG_INDEX_ABORT_HANDLES.contains_key(&proj_id),
+        "the aborted run must clear its registry entry"
+    );
+}
+
+/// Removing a project cancels its live indexing run first: the run stops
+/// promptly with its cancelled terminal event instead of running on against
+/// deleted rows, the project's rows are gone, and the registry holds no
+/// residue.
+#[tokio::test]
+async fn remove_project_cancels_a_live_indexing_run_and_deletes_its_rows() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "removal", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (server, _mock) = mock_embed_server_slow_ok(8, Duration::from_millis(500)).await;
+    let url = mock_url(&server);
+
+    let app = tauri::test::mock_app();
+    app.manage(store.clone());
+    let progress = capture_progress(app.handle(), &proj_id);
+
+    let _task = spawn_indexing(
+        &app,
+        proj_id.clone(),
+        url.clone(),
+        "remove-project-run".to_string(),
+    );
+    wait_until(
+        || RAG_INDEX_ABORT_HANDLES.contains_key(&proj_id),
+        Duration::from_secs(10),
+        "the run's abort-handle registration",
+    )
+    .await;
+
+    let response = musaed_lib::rag::services::remove_project(
+        musaed_lib::rag::services::RemoveProjectRequest {
+            project_id: proj_id.clone(),
+            store: store.clone(),
+        },
+    )
+    .await;
+    assert!(
+        response.success && response.data == Some(true),
+        "project removal must succeed, got {response:?}"
+    );
+
+    let removed = store
+        .read()
+        .await
+        .get_project(&proj_id)
+        .await
+        .unwrap()
+        .is_none();
+    assert!(removed, "the project's rows must be deleted");
+
+    // The cancelled run (parked inside the embed phase) exits promptly with
+    // the cancelled phase and never re-attempts the pipeline.
+    wait_until(
+        || saw_cancelled(&progress),
+        Duration::from_secs(10),
+        "the run's cancelled terminal event",
+    )
+    .await;
+    let embed_requests = counter.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        embed_requests <= 1,
+        "the cancelled run must not re-attempt the pipeline against deleted rows, made {embed_requests} embed requests"
+    );
+    assert!(
+        !RAG_INDEX_ABORT_HANDLES.contains_key(&proj_id),
+        "no abort-handle residue may remain for the removed project"
+    );
+    let still_gone = store
+        .read()
+        .await
+        .get_project(&proj_id)
+        .await
+        .unwrap()
+        .is_none();
+    assert!(
+        still_gone,
+        "the cancelled run must not resurrect any project state"
+    );
+}
+
+/// Changing the embedding model cancels a live indexing run before the wipe:
+/// the run stops promptly with its cancelled terminal event, and the index is
+/// left consistent with the new model — wiped, with the recorded dimension
+/// reset to unknown — rather than holding stale-model vectors re-committed on
+/// top of the reset.
+#[tokio::test]
+async fn embedding_model_change_cancels_the_live_run_before_wiping_the_index() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "model-change", &path_str, "model-a", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    // Index the project fully with model A (8-dimensional mock).
+    let (ok_server, _ok_mock) = mock_embed_server(8).await;
+    let ok_url = mock_url(&ok_server);
+    let app = tauri::test::mock_app();
+    app.manage(store.clone());
+    let complete = capture_complete(app.handle(), &proj_id);
+    let first = spawn_indexing(
+        &app,
+        proj_id.clone(),
+        ok_url,
+        "model-change-first".to_string(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        first.success && first.data == Some(true),
+        "the initial indexing must be accepted, got {first:?}"
+    );
+    wait_until(
+        || saw_complete(&complete),
+        Duration::from_secs(10),
+        "the initial indexing's completion event",
+    )
+    .await;
+    let dim_before = store
+        .read()
+        .await
+        .get_embedding_dimension(&proj_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        dim_before, 8,
+        "the recorded dimension must describe model A"
+    );
+
+    // Start a live run against a slow embed server; it parks inside the
+    // embed phase.
+    let (fail_server, _fail_mock) = mock_embed_server_slow_ok(8, Duration::from_millis(500)).await;
+    let progress = capture_progress(app.handle(), &proj_id);
+    let _task = spawn_indexing(
+        &app,
+        proj_id.clone(),
+        mock_url(&fail_server),
+        "model-change-live".to_string(),
+    );
+    wait_until(
+        || RAG_INDEX_ABORT_HANDLES.contains_key(&proj_id),
+        Duration::from_secs(10),
+        "the live run's abort-handle registration",
+    )
+    .await;
+
+    // The model change must cancel that run and wipe the index.
+    let response = musaed_lib::rag::services::set_embedding_model(
+        musaed_lib::rag::services::SetEmbeddingModelRequest {
+            project_id: proj_id.clone(),
+            model_name: "model-b".to_string(),
+            state: app.state::<Arc<RwLock<RagStore>>>(),
+        },
+    )
+    .await;
+    assert!(
+        response.success && response.data == Some(true),
+        "the model change must succeed, got {response:?}"
+    );
+
+    wait_until(
+        || saw_cancelled(&progress),
+        Duration::from_secs(10),
+        "the live run's cancelled terminal event",
+    )
+    .await;
+
+    // The wiped state is consistent with the new model: nothing of the old
+    // run's space survives.
+    let s = store.read().await;
+    let project = s
+        .get_project(&proj_id)
+        .await
+        .unwrap()
+        .expect("project must exist");
+    assert_eq!(project.embedding_model, "model-b");
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert!(
+        files.is_empty(),
+        "the model change must leave no stale-model file rows behind"
+    );
+    let dim = s.get_embedding_dimension(&proj_id).await.unwrap();
+    assert_eq!(dim, 0, "the recorded dimension must reset to unknown");
+    let stats = s.get_project_stats(&proj_id).await.unwrap();
+    assert_eq!(
+        stats.chunk_count, 0,
+        "no stale-model chunks may survive the wipe"
+    );
+    assert!(
+        !RAG_INDEX_ABORT_HANDLES.contains_key(&proj_id),
+        "the cancelled run's abort handle must be gone"
+    );
+}
+
+/// Setting the same embedding model name wipes nothing, so a live indexing
+/// run must keep running: it finishes its indexing normally, and its abort
+/// handle stays registered until the run itself completes.
+#[tokio::test]
+async fn setting_the_same_embedding_model_leaves_a_live_run_running() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "same-model", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    let (server, _mock) = mock_embed_server_slow_ok(8, Duration::from_millis(500)).await;
+    let url = mock_url(&server);
+
+    let app = tauri::test::mock_app();
+    app.manage(store.clone());
+    let complete = capture_complete(app.handle(), &proj_id);
+
+    let _task = spawn_indexing(
+        &app,
+        proj_id.clone(),
+        url.clone(),
+        "same-model-run".to_string(),
+    );
+    wait_until(
+        || RAG_INDEX_ABORT_HANDLES.contains_key(&proj_id),
+        Duration::from_secs(10),
+        "the run's abort-handle registration",
+    )
+    .await;
+    let token = RAG_INDEX_ABORT_HANDLES
+        .get(&proj_id)
+        .map(|e| e.value().clone())
+        .expect("the run must hold an abort handle");
+
+    let response = musaed_lib::rag::services::set_embedding_model(
+        musaed_lib::rag::services::SetEmbeddingModelRequest {
+            project_id: proj_id.clone(),
+            model_name: "test-model".to_string(),
+            state: app.state::<Arc<RwLock<RagStore>>>(),
+        },
+    )
+    .await;
+    assert!(
+        response.success,
+        "setting the same model must succeed, got {response:?}"
+    );
+    // The no-op change leaves the live run's handle in place.
+    let unchanged = RAG_INDEX_ABORT_HANDLES
+        .get(&proj_id)
+        .map(|e| Arc::ptr_eq(e.value(), &token))
+        .unwrap_or(false);
+    assert!(
+        unchanged,
+        "a no-op model change must leave the live run's abort handle in place"
+    );
+
+    // The uncancelled run finishes its indexing normally.
+    wait_until(
+        || saw_complete(&complete),
+        Duration::from_secs(10),
+        "the run's completion event after a no-op model change",
+    )
+    .await;
+    assert!(
+        !RAG_INDEX_ABORT_HANDLES.contains_key(&proj_id),
+        "the run's abort handle must be cleared by its own completion"
+    );
+    let status = project_status(&store, &proj_id).await;
+    assert_eq!(status, ProjectStatus::Ready);
+}
+
+/// After a model change wiped the index, a late write from the cancelled
+/// old-model run cannot commit: the per-file write transaction's cancellation
+/// poll rolls the whole unit back, so the wiped state (no file rows, no
+/// chunks, recorded dimension unknown) survives untouched and no stale-model
+/// vector can re-enter the store.
+#[tokio::test]
+async fn a_late_stale_batch_after_a_model_change_cannot_commit() {
+    use musaed_lib::rag::types::{FileRecord, RawChunk};
+
+    let tmp = TempDir::new().unwrap();
+    let store = test_store(&tmp);
+    let proj_id = create_project(
+        &store,
+        "late-batch",
+        tmp.path().to_str().unwrap(),
+        "model-a",
+        &[],
+    )
+    .await;
+
+    // Index one file in the project's recorded (default 768-dimensional)
+    // space through the regular write path.
+    let file = FileRecord {
+        id: None,
+        project_id: proj_id.clone(),
+        relative_path: "src/lib.rs".to_string(),
+        file_hash: "hash-1".to_string(),
+        file_size: 20,
+        modified_at: "2026-01-01".to_string(),
+        chunk_count: 1,
+    };
+    let chunk = RawChunk {
+        content: "stale model chunk".to_string(),
+        chunk_type: musaed_lib::rag::types::ChunkType::Text,
+        language: None,
+        start_line: 1,
+        end_line: 1,
+        metadata: serde_json::json!({}),
+    };
+    let embeddings = vec![vec![0.5f32; 768]];
+    store
+        .write()
+        .await
+        .replace_file_index(
+            &file,
+            std::slice::from_ref(&chunk),
+            &embeddings,
+            768,
+            &|| Ok(()),
+        )
+        .await
+        .expect("the old-model write must succeed while the run is live");
+
+    // The model change wipes the index (the service performs this after
+    // cancelling the run).
+    store
+        .write()
+        .await
+        .update_embedding_model(&proj_id, "model-b")
+        .await
+        .expect("the model change wipe must succeed");
+    assert_eq!(
+        store
+            .read()
+            .await
+            .get_embedding_dimension(&proj_id)
+            .await
+            .unwrap(),
+        0,
+        "the wipe must reset the recorded dimension"
+    );
+
+    // The cancelled run's late batch: its cancellation checks report
+    // cancellation, so the whole per-file unit must roll back.
+    let cancelled = || Err(RagError::Cancelled("by user request".to_string()));
+    let result = store
+        .write()
+        .await
+        .replace_file_index(
+            &file,
+            std::slice::from_ref(&chunk),
+            &embeddings,
+            768,
+            &cancelled,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(RagError::Cancelled(_))),
+        "a late stale batch from a cancelled run must be rejected, got {result:?}"
+    );
+
+    // The wiped state survived: no stale-model rows, chunks, or vectors.
+    let s = store.read().await;
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert!(
+        files.is_empty(),
+        "the rolled-back batch must leave no file row behind"
+    );
+    let stats = s.get_project_stats(&proj_id).await.unwrap();
+    assert_eq!(
+        stats.chunk_count, 0,
+        "no stale-model chunks may be committed"
+    );
+    assert_eq!(
+        s.get_embedding_dimension(&proj_id).await.unwrap(),
+        0,
+        "the recorded dimension must stay unknown after the rejected batch"
+    );
+    let results = s
+        .search_similar(&proj_id, &vec![0.5f32; 768], 10, 0.0)
+        .await
+        .unwrap();
+    assert!(
+        results.is_empty(),
+        "no stale-model vector may be searchable after the wipe"
+    );
+}
+
+/// The restructured phase hand-offs (content-buffer ownership moved into the
+/// chunk task, borrowed chunk texts into the embedder) must leave the stored
+/// chunks byte-identical to the chunker's own output: a mixed-content project
+/// (code, markdown, plain text) stores exactly the chunks `chunk_content`
+/// produces for each file — same contents, same chunk types and languages,
+/// same order, same line spans.
+#[tokio::test]
+async fn chunk_output_matches_the_chunker_exactly_on_a_mixed_content_project() {
+    use musaed_lib::rag::chunker::chunk_content;
+
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "golden", &path_str, "test-model", &[]).await;
+
+    let rust_source = "\
+fn main() {
+    let greeting = \"hello golden\";
+    println!(\"{greeting}\");
+}
+
+struct Golden {
+    value: u32,
+}
+
+impl Golden {
+    fn value(&self) -> u32 {
+        self.value
+    }
+}
+";
+    let markdown_doc = "\
+# Golden expectations
+
+The pipeline must store exactly what the chunker produces.
+
+## Section two
+
+- identical contents
+- identical order
+- identical chunk types
+";
+    let plain_text = "plain text line one\nplain text line two\nplain text line three\n";
+    std::fs::write(tmp.path().join("main.rs"), rust_source).unwrap();
+    std::fs::write(tmp.path().join("doc.md"), markdown_doc).unwrap();
+    std::fs::write(tmp.path().join("notes.txt"), plain_text).unwrap();
+
+    let (server, _mock) = mock_embed_server(8).await;
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &mock_url(&server),
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("the mixed-content index must succeed");
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+
+    // The stored chunks must equal the chunker's own output for every file.
+    let s = store.read().await;
+    for (relative_path, source) in [
+        ("main.rs", rust_source),
+        ("doc.md", markdown_doc),
+        ("notes.txt", plain_text),
+    ] {
+        let file = s
+            .get_file_by_path(&proj_id, relative_path)
+            .await
+            .unwrap()
+            .expect("every mixed-content file must be tracked");
+        let expected = chunk_content(source, relative_path);
+        let stored = s.get_file_chunks(file.id.unwrap()).await.unwrap();
+        assert_eq!(
+            stored.len(),
+            expected.len(),
+            "chunk count must match for {relative_path}"
+        );
+        for (index, (stored_chunk, expected_chunk)) in
+            stored.iter().zip(expected.iter()).enumerate()
+        {
+            assert_eq!(stored_chunk.chunk_index, index);
+            assert_eq!(stored_chunk.content, expected_chunk.content);
+            assert_eq!(stored_chunk.chunk_type, expected_chunk.chunk_type.as_str());
+            assert_eq!(stored_chunk.language, expected_chunk.language);
+            assert_eq!(stored_chunk.start_line, expected_chunk.start_line);
+            assert_eq!(stored_chunk.end_line, expected_chunk.end_line);
+            assert_eq!(
+                serde_json::to_value(&stored_chunk.metadata).unwrap(),
+                expected_chunk.metadata,
+                "chunk metadata must match for {relative_path}"
+            );
+        }
+    }
 }

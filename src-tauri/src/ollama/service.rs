@@ -98,8 +98,11 @@ impl OllamaChatService {
 
         let cancel_token = Arc::new(CancellationToken::new());
         ABORT_HANDLES.insert(req.request_id.clone(), cancel_token.clone());
-        let abort_cleanup =
-            AbortHandleGuard::new(req.request_id.clone(), AbortHandleRegistry::Chat);
+        let abort_cleanup = AbortHandleGuard::new(
+            req.request_id.clone(),
+            AbortHandleRegistry::Chat,
+            cancel_token.clone(),
+        );
 
         // Cancelling drops the request, any retry backoff, or an in-flight
         // error-body read. Returning also drops both semaphore permits.

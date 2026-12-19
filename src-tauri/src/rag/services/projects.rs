@@ -91,6 +91,16 @@ pub async fn remove_project(req: RemoveProjectRequest) -> ApiResponse<bool> {
     if let Err(e) = validate_project_id(&req.project_id) {
         return rag_validation_error(e);
     }
+    // A live indexing run against this project must stop before its rows
+    // disappear: uncancelled, the run would keep writing into deleted
+    // structures, fail foreign-key violations that are classified as
+    // transient, and burn its retry budget pointlessly. Removing and
+    // cancelling the handle happens before the write lock is acquired — the
+    // cancelled run's in-flight per-file transaction, if any, commits first
+    // (the delete waits for the same lock) and the delete's cascade then
+    // removes it; every transaction the run starts afterwards rolls back at
+    // its first cancellation poll.
+    super::take_and_cancel_index_handle(&req.project_id);
     let s = req.store.write().await;
     match s.delete_project(&req.project_id).await {
         Ok(()) => ApiResponse {

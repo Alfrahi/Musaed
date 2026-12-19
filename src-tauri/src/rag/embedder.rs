@@ -297,8 +297,33 @@ impl OllamaEmbedder {
         Ok(embed_response.embeddings)
     }
 
+    /// Borrowing batch embedding for pipeline callers whose chunk texts
+    /// already exist and must not be re-cloned whole-corpus: only the
+    /// per-request batch is materialized as owned strings (the HTTP body
+    /// needs them), one batch at a time. Prefixing behavior matches
+    /// [`Self::embed_batch`].
+    async fn embed_batch_borrowed(&self, texts: &[&str]) -> RagResult<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let inputs: Vec<String> = if needs_prefix(&self.model) {
+            texts
+                .iter()
+                .map(|t| format!("search_document: {t}"))
+                .collect()
+        } else {
+            texts.iter().map(|t| (*t).to_string()).collect()
+        };
+
+        self.embed_batch_internal(inputs).await
+    }
+
     /// Embed many chunks with automatic batching.
     /// Calls `progress_fn` after each batch with (batch_index, total_batches, chunks_embedded).
+    ///
+    /// The input is borrowed: the caller keeps owning the chunk texts, and
+    /// only one request batch is materialized at a time.
     ///
     /// When `cancel` is supplied, it is checked before every batch. This keeps
     /// a user-initiated indexing abort from waiting for the entire embedding
@@ -306,7 +331,7 @@ impl OllamaEmbedder {
     /// sent.
     pub async fn embed_chunks(
         &mut self,
-        chunks: Vec<String>,
+        chunks: &[&str],
         progress_fn: Option<EmbedProgressFn>,
         cancel: Option<&CancellationToken>,
     ) -> RagResult<Vec<Vec<f32>>> {
@@ -327,9 +352,9 @@ impl OllamaEmbedder {
             }
 
             let batch_end = std::cmp::min(batch_start + self.batch_size, chunks.len());
-            let batch: Vec<String> = chunks[batch_start..batch_end].to_vec();
+            let batch: Vec<&str> = chunks[batch_start..batch_end].to_vec();
 
-            let embeddings = self.embed_batch(batch).await?;
+            let embeddings = self.embed_batch_borrowed(&batch).await?;
             all_embeddings.extend(embeddings);
 
             // Detect dimension from first batch
@@ -448,10 +473,11 @@ mod tests {
         let token = CancellationToken::new();
         let cancel_from_callback = token.clone();
         let chunks: Vec<String> = (0..65).map(|i| format!("chunk {i}")).collect();
+        let chunk_refs: Vec<&str> = chunks.iter().map(|s| s.as_str()).collect();
 
         let result = embedder
             .embed_chunks(
-                chunks,
+                &chunk_refs,
                 Some(Box::new(move |_batch_idx, _total, _done| {
                     cancel_from_callback.cancel();
                 })),

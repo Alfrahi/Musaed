@@ -11,6 +11,7 @@ import ProjectCard from './ProjectCard';
 import { AddProjectDialog } from './AddProjectDialog';
 import { useState, useEffect } from 'react';
 import { useTranslation } from '@/lib/i18n';
+import { logger } from '@/lib/logger';
 import { Button } from '@/components/ui/button';
 
 export const ProjectList = ({ hideHeaderAction = false }: { hideHeaderAction?: boolean }) => {
@@ -29,16 +30,25 @@ export const ProjectList = ({ hideHeaderAction = false }: { hideHeaderAction?: b
     return cleanup;
   }, [startIndexEventListeners]);
 
+  // These calls return as soon as the backend accepts the run; every
+  // terminal outcome arrives through the index events. A rejection here is
+  // a local failure (validation, transport) — logged, never unhandled.
   const handleIndex = (projectId: string) => {
-    startIndexing(projectId);
+    startIndexing(projectId).catch((err: unknown) => {
+      logger.error('Failed to start indexing:', { error: String(err) });
+    });
   };
 
   const handleReindex = (projectId: string) => {
-    startIndexing(projectId, true);
+    startIndexing(projectId, true).catch((err: unknown) => {
+      logger.error('Failed to start reindexing:', { error: String(err) });
+    });
   };
 
   const handleRetry = (projectId: string) => {
-    retryIndexing(projectId);
+    retryIndexing(projectId).catch((err: unknown) => {
+      logger.error('Failed to retry indexing:', { error: String(err) });
+    });
   };
 
   const handleRemove = async (projectId: string) => {
@@ -92,7 +102,11 @@ export const ProjectList = ({ hideHeaderAction = false }: { hideHeaderAction?: b
                   onIndex={() => handleIndex(id)}
                   onReindex={() => handleReindex(id)}
                   onRetry={() => handleRetry(id)}
-                  onAbort={() => abortIndexing(id)}
+                  onAbort={() =>
+                    abortIndexing(id).catch((err: unknown) => {
+                      logger.error('Failed to abort indexing:', { error: String(err) });
+                    })
+                  }
                   onRemove={() => handleRemove(id)}
                 />
               );
