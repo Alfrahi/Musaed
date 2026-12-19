@@ -4,8 +4,11 @@
 //! which meant every other conversation command waited behind each append.
 //! Writes now go through a bounded channel to a single background task that
 //! flushes any pending appends together via `add_message_batch`. Under burst
-//! (e.g. assistant streaming) messages arriving in the same flush window are
-//! written in one transaction.
+//! (e.g. assistant streaming) messages arriving in the same flush window
+//! share one lock acquisition and one blocking hop, but each commits in its
+//! own transaction: one failing append (e.g. its conversation was deleted
+//! while queued, rejected by the foreign key) errors its own item alone and
+//! never discards its flush siblings.
 //!
 //! Each append carries a oneshot ack, so callers still learn the write
 //! outcome and a successful response still implies durability — the batching
@@ -55,15 +58,35 @@ impl WriteBatcher {
                 // runtime. The batcher task is a plain tokio task, so off-load
                 // each flush.
                 let store = store.clone();
-                let result = tokio::task::spawn_blocking(move || {
+                let results: Vec<Result<(), String>> = tokio::task::spawn_blocking(move || {
                     let store = store.blocking_lock();
                     store.add_message_batch(&items)
                 })
                 .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
-                for job in batch {
-                    let _ = job.ack.send(result.clone());
+                .map(|outcomes| {
+                    outcomes
+                        .into_iter()
+                        .map(|outcome| outcome.map_err(|e| e.to_string()))
+                        .collect()
+                })
+                .unwrap_or_else(|e| {
+                    // The flush never produced outcomes (the blocking task
+                    // panicked or was cancelled): report every append in the
+                    // flush as failed.
+                    let error = e.to_string();
+                    vec![Err(error); batch.len()]
+                });
+                // Each job learns its own outcome: a failed append must not
+                // fail its flush siblings.
+                for (job, result) in batch.into_iter().zip(results) {
+                    if let Err(e) = &result {
+                        tracing::warn!(
+                            conversation_id = %job.conversation_id,
+                            error = %e,
+                            "message append failed"
+                        );
+                    }
+                    let _ = job.ack.send(result);
                 }
             }
         });
@@ -187,5 +210,94 @@ mod tests {
         };
         assert_eq!(conv.messages.len(), 1);
         assert_eq!(conv.messages[0].content, "hi");
+    }
+
+    /// A poisoned append must fail alone: a conversation deleted while its
+    /// append is queued makes that insert violate the foreign key, so its own
+    /// ack errors while a sibling append queued for the same flush still
+    /// succeeds. Each outcome must match the visible rows: an Ok ack implies
+    /// the committed row, and the failed item leaves nothing behind.
+    #[tokio::test]
+    async fn test_deleted_conversation_append_fails_alone_in_same_flush() {
+        let store = make_store();
+        {
+            let guard = store.lock().await;
+            guard.create_conversation(&make_conv("c-kept")).unwrap();
+            guard.create_conversation(&make_conv("c-deleted")).unwrap();
+        }
+        let batcher = WriteBatcher::spawn(store.clone());
+
+        // Hold the store lock so no flush can execute while the appends are
+        // staged, and stage a priming append that occupies the writer first,
+        // so the two test appends below most likely share the following
+        // flush. The delete below lands strictly between the enqueues and
+        // any flush execution.
+        let guard = store.lock().await;
+        let prime = tokio::spawn({
+            let batcher = batcher.clone();
+            async move {
+                batcher
+                    .append("c-kept".into(), make_msg("m-prime", "prime"))
+                    .await
+            }
+        });
+        let kept = tokio::spawn({
+            let batcher = batcher.clone();
+            async move {
+                batcher
+                    .append("c-kept".into(), make_msg("m-kept", "survives"))
+                    .await
+            }
+        });
+        let deleted = tokio::spawn({
+            let batcher = batcher.clone();
+            async move {
+                batcher
+                    .append("c-deleted".into(), make_msg("m-deleted", "doomed"))
+                    .await
+            }
+        });
+        // One cooperative yield per staged append lets each queued task
+        // complete its channel send before the delete lands.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        // The conversation was deleted while its append sat queued.
+        guard.delete_conversation("c-deleted").unwrap();
+        drop(guard);
+
+        // The poisoned append fails with the constraint violation; the
+        // sibling queued in the same flush succeeds, and the priming flush is
+        // unaffected.
+        prime.await.unwrap().unwrap();
+        kept.await.unwrap().unwrap();
+        let deleted_err = deleted.await.unwrap().unwrap_err();
+        assert!(
+            deleted_err.contains("FOREIGN KEY"),
+            "unexpected error for the deleted conversation's append: {deleted_err}"
+        );
+
+        // Durability per item: the successful acks imply their rows are
+        // committed and visible; the failed item committed nothing.
+        let conv = {
+            let guard = store.lock().await;
+            guard.get_conversation_with_messages("c-kept").unwrap()
+        };
+        assert_eq!(conv.messages.len(), 2);
+        assert!(conv.messages.iter().any(|m| m.id == "m-prime"));
+        assert!(conv.messages.iter().any(|m| m.id == "m-kept"));
+        let doomed_rows;
+        {
+            let guard = store.lock().await;
+            let conn = guard.lock_conn();
+            doomed_rows = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE id = 'm-deleted'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap();
+        }
+        assert_eq!(doomed_rows, 0);
     }
 }

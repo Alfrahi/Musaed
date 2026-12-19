@@ -299,17 +299,30 @@ impl ConversationStore {
         upsert_message(&conn, conversation_id, msg)
     }
 
-    /// Upsert many messages in one transaction. Used by the write batcher so a
-    /// burst of IPC appends costs one lock acquisition and one commit instead
-    /// of one of each per message.
-    pub fn add_message_batch(&self, items: &[(String, Message)]) -> SqlResult<()> {
+    /// Upsert many messages, reporting each item's outcome aligned with
+    /// `items`. Used by the write batcher so a burst of IPC appends costs one
+    /// lock acquisition instead of one per message. Each item commits in its
+    /// own transaction: appends are independent user-visible writes, so one
+    /// failing item (e.g. an append targeting a conversation deleted
+    /// mid-flight, rejected by the foreign key) errors alone and never
+    /// discards its siblings in the same flush. Every `Ok` item is committed
+    /// before this returns, so a success result still implies the row is
+    /// durably visible.
+    pub fn add_message_batch(&self, items: &[(String, Message)]) -> Vec<SqlResult<()>> {
         let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        for (conversation_id, msg) in items {
-            upsert_message(&tx, conversation_id, msg)?;
-        }
-        tx.commit()?;
-        Ok(())
+        items
+            .iter()
+            .map(|(conversation_id, msg)| {
+                let tx = conn.transaction()?;
+                match upsert_message(&tx, conversation_id, msg) {
+                    // Committing consumes the transaction; dropping it
+                    // un-committed rolls this item's statements back, so a
+                    // failed item leaves no partial writes behind.
+                    Ok(()) => tx.commit(),
+                    Err(e) => Err(e),
+                }
+            })
+            .collect()
     }
 
     /// Search messages across all conversations using SQL LIKE on content.
@@ -399,6 +412,40 @@ mod tests {
     async fn make_store() -> ConversationStore {
         let dir = tempdir().unwrap();
         ConversationStore::new(&dir.path().join("test.sqlite3")).unwrap()
+    }
+
+    fn make_conv(id: &str) -> Conversation {
+        Conversation {
+            id: id.into(),
+            title: "t".into(),
+            model: "m".into(),
+            settings: ChatSettings::default(),
+            created_at: 0,
+            updated_at: 0,
+            messages: vec![],
+        }
+    }
+
+    fn make_msg(id: &str, content: &str) -> Message {
+        Message {
+            id: id.into(),
+            role: "user".into(),
+            content: content.into(),
+            images: None,
+            timestamp: 1,
+            model: None,
+            done: Some(true),
+            request_id: None,
+            eval_count: None,
+            completion_tokens: None,
+            prompt_eval_count: None,
+            prompt_tokens: None,
+            total_tokens: None,
+            total_duration: None,
+            eval_duration: None,
+            rag_sources: None,
+            error: None,
+        }
     }
 
     /// Helper: insert a conversation + one message into the store.
@@ -748,5 +795,70 @@ mod tests {
         // Any leftover messages would still match a substring search.
         assert!(store.search_messages("alpha", 50).unwrap().is_empty());
         assert!(store.search_messages("beta", 50).unwrap().is_empty());
+    }
+
+    /// Each item in a batch commit independently: an append targeting a
+    /// conversation that no longer exists (rejected by the foreign key) fails
+    /// alone while its sibling in the same call commits, with outcomes aligned
+    /// to input order.
+    #[tokio::test]
+    async fn test_batch_write_isolates_a_deleted_conversation_item() {
+        let store = make_store().await;
+        store.create_conversation(&make_conv("c-kept")).unwrap();
+        store.create_conversation(&make_conv("c-deleted")).unwrap();
+        // The conversation was deleted while its append was already queued.
+        store.delete_conversation("c-deleted").unwrap();
+
+        let results = store.add_message_batch(&[
+            ("c-deleted".to_string(), make_msg("m-doomed", "doomed")),
+            ("c-kept".to_string(), make_msg("m-kept", "survives")),
+        ]);
+        assert!(
+            results[0].is_err(),
+            "deleted conversation's item must fail: {:?}",
+            results[0]
+        );
+        assert!(
+            results[1].is_ok(),
+            "sibling item must commit in the same call: {:?}",
+            results[1]
+        );
+
+        // Durability per item: each successful item is committed before the
+        // results return, and the failed item left no row behind.
+        let kept = store.get_conversation_with_messages("c-kept").unwrap();
+        assert_eq!(kept.messages.len(), 1);
+        assert_eq!(kept.messages[0].content, "survives");
+        let doomed_rows;
+        {
+            let conn = store.lock_conn();
+            doomed_rows = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE id = 'm-doomed'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap();
+        }
+        assert_eq!(doomed_rows, 0);
+
+        // When every item is poisoned, all results fail and nothing commits.
+        let all_failed = store.add_message_batch(&[
+            ("c-deleted".to_string(), make_msg("m-x", "x")),
+            ("c-deleted".to_string(), make_msg("m-y", "y")),
+        ]);
+        assert!(all_failed.iter().all(|r| r.is_err()));
+        let extra_rows;
+        {
+            let conn = store.lock_conn();
+            extra_rows = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE id IN ('m-x', 'm-y')",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap();
+        }
+        assert_eq!(extra_rows, 0);
     }
 }
