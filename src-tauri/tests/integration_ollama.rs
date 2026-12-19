@@ -544,7 +544,7 @@ async fn process_chat_stream_cancellation_stops_early() {
     let response = mock_chat_response_chunked(&mut server, chunks).await;
 
     let (token_tx, mut token_rx) = mpsc::unbounded_channel();
-    let (error_tx, mut _error_rx) = mpsc::unbounded_channel();
+    let (error_tx, mut error_rx) = mpsc::unbounded_channel();
     let sink = ChannelSink { token_tx, error_tx };
     let cancel_token = CancellationToken::new();
     let mut token_count: u64 = 0;
@@ -578,6 +578,13 @@ async fn process_chat_stream_cancellation_stops_early() {
         emitted.len()
     );
     assert!(token_count < 6);
+
+    // Cancellation is user-initiated: the abort path owns the frontend
+    // teardown, so the stream loop must end without emitting an error event.
+    assert!(
+        error_rx.try_recv().is_err(),
+        "cancellation must stay silent — no terminal error event"
+    );
 }
 
 // ── streaming: idle timeout ─────────────────────────────────────
@@ -692,6 +699,169 @@ async fn process_chat_stream_ollama_error_stops_and_emits() {
 
     // Third token should NOT be emitted (stream stopped on error)
     assert!(token_rx.try_recv().is_err(), "no more tokens after error");
+}
+
+// ── streaming: transport-level abnormal ends must surface exactly one
+//    terminal error so the frontend never waits for its inactivity watchdog ──
+
+#[tokio::test]
+async fn process_chat_stream_eof_before_done_marker_emits_one_terminal_error() {
+    // No setup() — doesn't touch REQUEST_CACHE.
+    let mut server = mockito::Server::new_async().await;
+
+    // A partial response: content arrives but the connection closes cleanly
+    // before the done marker is ever sent.
+    let body = "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}\n";
+    let response = mock_chat_response(&mut server, body).await;
+
+    let (token_tx, mut token_rx) = mpsc::unbounded_channel();
+    let (error_tx, mut error_rx) = mpsc::unbounded_channel();
+    let sink = ChannelSink { token_tx, error_tx };
+    let cancel_token = CancellationToken::new();
+    let mut token_count: u64 = 0;
+
+    process_chat_stream(
+        &sink,
+        "test-req-eof",
+        response,
+        &cancel_token,
+        Duration::from_millis(500),
+        &mut token_count,
+    )
+    .await;
+
+    let first = token_rx
+        .try_recv()
+        .expect("the partial token should be emitted");
+    assert!(!first.done);
+    assert!(token_rx.try_recv().is_err(), "no tokens follow the EOF");
+
+    let err = error_rx
+        .try_recv()
+        .expect("EOF before the done marker must emit exactly one terminal error");
+    assert_eq!(err.code, "NETWORK_ERROR");
+    assert_eq!(
+        err.message,
+        "The model server closed the connection before the response completed"
+    );
+    assert_eq!(err.request_id.as_deref(), Some("test-req-eof"));
+    assert!(
+        error_rx.try_recv().is_err(),
+        "a single abnormal end must not emit a second terminal error"
+    );
+}
+
+#[tokio::test]
+async fn process_chat_stream_eof_after_done_marker_stays_silent() {
+    // No setup() — doesn't touch REQUEST_CACHE.
+    let mut server = mockito::Server::new_async().await;
+
+    // The done marker is the stream's normal terminal event; the server
+    // closing the connection right after it is the normal end of the body.
+    let body = "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n";
+    let response = mock_chat_response(&mut server, body).await;
+
+    let (token_tx, mut token_rx) = mpsc::unbounded_channel();
+    let (error_tx, mut error_rx) = mpsc::unbounded_channel();
+    let sink = ChannelSink { token_tx, error_tx };
+    let cancel_token = CancellationToken::new();
+    let mut token_count: u64 = 0;
+
+    process_chat_stream(
+        &sink,
+        "test-req-eof-after-done",
+        response,
+        &cancel_token,
+        Duration::from_millis(500),
+        &mut token_count,
+    )
+    .await;
+
+    let done_token = token_rx
+        .try_recv()
+        .expect("the done token should be emitted");
+    assert!(done_token.done);
+    assert!(
+        error_rx.try_recv().is_err(),
+        "EOF after the done marker is the normal end and must not emit an error"
+    );
+}
+
+#[tokio::test]
+async fn process_chat_stream_transport_error_after_done_marker_stays_silent() {
+    // No setup() — doesn't touch REQUEST_CACHE.
+    let mut server = mockito::Server::new_async().await;
+
+    // The done marker is delivered, then the connection dies before a clean
+    // EOF. The stream already completed; the frontend must not receive a
+    // second terminal outcome.
+    let done_line = serde_json::json!({
+        "model": "llama3",
+        "message": {"role": "assistant", "content": ""},
+        "done": true
+    });
+    let chunks: Vec<(String, u64)> = vec![(
+        format!("{}\n", serde_json::to_string(&done_line).unwrap()),
+        0,
+    )];
+
+    let _mock = server
+        .mock("POST", "/api/chat")
+        .with_status(200)
+        .with_header("content-type", "application/x-ndjson")
+        .with_chunked_body(move |w| {
+            for (data, _delay) in chunks.iter() {
+                w.write_all(data.as_bytes())?;
+                w.flush()?;
+            }
+            // Let the client receive and process the done line before the
+            // connection dies, so the delivered-then-failed order is
+            // deterministic rather than racing the reset.
+            std::thread::sleep(Duration::from_millis(200));
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "simulated server drop after completion",
+            ))
+        })
+        .create_async()
+        .await;
+
+    let url = format!("{}/api/chat", mock_base_url(&server));
+    let response = reqwest::Client::new()
+        .post(&url)
+        .json(&serde_json::json!({
+            "model": "llama3",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .expect("POST to mock /api/chat should succeed");
+
+    let (token_tx, mut token_rx) = mpsc::unbounded_channel();
+    let (error_tx, mut error_rx) = mpsc::unbounded_channel();
+    let sink = ChannelSink { token_tx, error_tx };
+    let cancel_token = CancellationToken::new();
+    let mut token_count: u64 = 0;
+
+    process_chat_stream(
+        &sink,
+        "test-req-drop-after-done",
+        response,
+        &cancel_token,
+        Duration::from_millis(500),
+        &mut token_count,
+    )
+    .await;
+
+    let done_token = token_rx
+        .try_recv()
+        .expect("the done token should be emitted");
+    assert!(done_token.done);
+    assert!(
+        error_rx.try_recv().is_err(),
+        "a transport failure after the done marker must not emit an error"
+    );
 }
 
 // ── streaming: ABORT_HANDLES cleanup ────────────────────────────
@@ -1446,10 +1616,23 @@ async fn process_chat_stream_connection_drop_mid_stream_surfaces_error() {
             .await
             .expect("stream must terminate after a dropped connection, not hang");
 
-            // The stream must not continue indefinitely: either partial tokens
-            // surfaced before the drop, or an error token was emitted — but
-            // the loop must have exited (asserted by the timeout above).
-            let _ = (token_rx.try_recv(), error_rx.try_recv());
+            // The drop happened after the first token was written, so the
+            // partial token may have been emitted — but the abnormal end must
+            // surface exactly one terminal error carrying the request id.
+            while token_rx.try_recv().is_ok() {}
+            let err = error_rx
+                .try_recv()
+                .expect("a mid-stream transport failure must emit exactly one terminal error");
+            assert_eq!(err.code, "NETWORK_ERROR");
+            assert_eq!(
+                err.message,
+                "The connection to the model server was interrupted"
+            );
+            assert_eq!(err.request_id.as_deref(), Some("test-req-drop"));
+            assert!(
+                error_rx.try_recv().is_err(),
+                "a single transport failure must not emit a second terminal error"
+            );
         }
         Err(e) => {
             // Acceptable too: hyper may report the reset at request time.

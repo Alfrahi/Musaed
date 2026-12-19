@@ -329,8 +329,23 @@ impl ModelService {
 
                             tracing::info!("Pull request accepted for model: {}", name);
 
-                            process_pull_stream(&app, &name, response, &cancel_token, pull_start)
-                                .await;
+                            // The absolute timeout below wraps this whole
+                            // future, including the progress loop: if it
+                            // fires, the loop future is dropped mid-await and
+                            // any error it was about to emit is dropped with
+                            // it. The timeout's own `pull-error` emission
+                            // after the `.await` is therefore always the
+                            // pull's single terminal event, and the loop's
+                            // emissions can never double with it.
+                            let outcome = process_pull_stream(
+                                &app,
+                                &name,
+                                response,
+                                &cancel_token,
+                                pull_start,
+                            )
+                            .await;
+                            tracing::debug!("Pull stream ended for model {}: {:?}", name, outcome);
                         }
                         Err(e) => {
                             tracing::error!("Pull request failed for model {}: {}", name, e);
