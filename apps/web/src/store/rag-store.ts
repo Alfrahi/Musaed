@@ -6,7 +6,7 @@ import { persist, createJSONStorage } from 'zustand/middleware';
 import type { RagProject, IndexProgress, IndexSummary } from '@musaed/contracts';
 import { createTauriStorage } from '@/lib/tauri-storage';
 import { useUIStore } from '@/store/ui-store';
-import { ragMigrations, validateRag } from '@/lib/migrations';
+import { migrateRagPersisted } from '@/lib/store-migrations/rag';
 import { logger } from '@/lib/logger';
 import { deriveProjectStatus } from '@/lib/rag-status';
 
@@ -152,21 +152,14 @@ export const useRagStore = createWithEqualityFn<RagState>()(
     }),
     {
       name: 'rag-state',
-      storage: createJSONStorage(() =>
-        createTauriStorage('rag-state.json', RAG_STORE_VERSION, ragMigrations)
-      ),
+      storage: createJSONStorage(() => createTauriStorage('rag-state.json')),
+      // Must stay in sync with RAG_STORE_VERSION (the transform chain's bound
+      // in @/lib/store-migrations/rag); agreement is pinned by
+      // rag-store.migrations.test.ts.
       version: RAG_STORE_VERSION,
-      migrate: (_persistedState: unknown, _version: number) => {
-        // Migrations are handled by createTauriStorage (canonical path).
-        // This is a safety-net validation pass only.
-        try {
-          const validated = validateRag(_persistedState);
-          return validated;
-        } catch (err) {
-          logger.error('RAG persist-migrate validation failed', { error: String(err) });
-          return _persistedState;
-        }
-      },
+      // Schema evolution runs through zustand's native persist migrate
+      // (single version authority: the persisted envelope's `version`).
+      migrate: migrateRagPersisted,
       skipHydration: true,
       // Only persist these fields — indexing progress and per-run summaries are ephemeral
       partialize: (state: RagState) => ({

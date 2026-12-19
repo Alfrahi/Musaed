@@ -5,17 +5,9 @@ import { shallow } from 'zustand/shallow';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { type OllamaModel, ModelStateSchema, DEFAULT_MODEL_STATE } from '@musaed/contracts';
 import { createTauriStorage } from '@/lib/tauri-storage';
+import { migrateModelPersisted } from '@/lib/store-migrations/model';
 import { useUIStore } from '@/store/ui-store';
 import { logger } from '@/lib/logger';
-
-// Migration for model state: ensure schema integrity on rehydration
-const MODEL_MIGRATIONS: Record<number, (data: unknown) => unknown> = {
-  1: (data: unknown) => {
-    const persisted =
-      typeof data === 'object' && data !== null ? (data as Partial<{ selectedModel: string }>) : {};
-    return { ...DEFAULT_MODEL_STATE, ...persisted };
-  },
-};
 
 interface PullStatus {
   status: string;
@@ -70,17 +62,14 @@ export const useModelStore = createWithEqualityFn<ModelState>()(
     }),
     {
       name: 'musaed-model-storage',
-      storage: createJSONStorage(() => createTauriStorage('model-state.json', 1, MODEL_MIGRATIONS)),
+      storage: createJSONStorage(() => createTauriStorage('model-state.json')),
+      // Must stay in sync with MODEL_STORE_VERSION (the transform chain's
+      // bound in @/lib/store-migrations/model); agreement is pinned by
+      // model-store.migrations.test.ts.
       version: 1,
-      migrate: (_persistedState, _version) => {
-        // Migrations are handled by createTauriStorage (canonical path).
-        // This is a safety-net default-state merge only.
-        const persisted =
-          typeof _persistedState === 'object'
-            ? (_persistedState as Partial<{ selectedModel: string }>)
-            : {};
-        return { ...DEFAULT_MODEL_STATE, ...persisted };
-      },
+      // Schema evolution runs through zustand's native persist migrate
+      // (single version authority: the persisted envelope's `version`).
+      migrate: migrateModelPersisted,
       skipHydration: true,
       onRehydrateStorage: () => {
         return (state, error) => {

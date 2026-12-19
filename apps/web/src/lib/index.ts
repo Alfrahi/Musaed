@@ -8,7 +8,6 @@
  * - Pure utilities
  * - Configuration
  * - Storage abstractions
- * - Migration framework
  *
  * DO NOT import feature internals from here. Features should export their public API
  * via their own index.ts files.
@@ -57,11 +56,6 @@ export { config } from '@/lib/config';
 
 // Storage - Tauri-backed Zustand persistence
 export { createTauriStorage } from '@/lib/tauri-storage';
-export type { MigrationFn } from '@/lib/tauri-storage';
-
-// Migrations - shared migration framework
-export { runMigrations, MigrationError, MigrationErrorCode } from '@/lib/migrations';
-export type { MigrationFn as StoreMigrationFn, MigrationResult } from '@/lib/migrations';
 
 // Connection management - shared Ollama connection manager
 export {

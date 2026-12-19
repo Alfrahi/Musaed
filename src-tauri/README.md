@@ -146,7 +146,7 @@ The conversation database is at schema version **7** (`migrations/conversations/
 - Migrations run automatically on app startup
 - Rollback support for rollbackable migrations
 - Idempotent execution (safe to re-run)
-- Frontend can drive migrations via `cmd_run_migrations`, `cmd_rollback_migrations`, `cmd_get_migration_status`, `cmd_list_migrations`
+- Read-only status/list are exposed to the frontend via `migrationApi` (`cmd_get_migration_status`, `cmd_list_migrations`); `cmd_run_migrations`/`cmd_rollback_migrations` are registered for the ACL validator but granted to no capability, so the webview cannot drive them
 
 See `docs/migration-framework.md` for detailed documentation.
 

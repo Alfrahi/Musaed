@@ -1,28 +1,17 @@
 import { callInternal } from './transport';
-import type { CommandMap } from '@musaed/contracts';
 
 /**
- * Migration API — drives backend SQLite schema migrations (conversations/rag).
+ * Migration API — reports backend SQLite schema migration state
+ * (conversations) for the Settings/Diagnostics surface.
  *
- * Used by the Settings/Diagnostics surface to run pending migrations, roll
- * back to a previous version, and report current state. These are the typed
- * equivalents of the four `cmd_*_migrations` Rust commands.
+ * Only the read-only commands are exposed. The destructive
+ * `cmd_run_migrations`/`cmd_rollback_migrations` commands are deliberately
+ * unreachable from the webview (registered for the ACL validator but not
+ * granted to any capability), so the frontend intentionally defines no
+ * wrappers for them. Frontend store schema evolution runs natively inside
+ * each zustand store's `migrate` — see docs/migration-framework.md.
  */
 export const migrationApi = {
-  /**
-   * Runs pending migrations for a target database.
-   * @param args - { target, targetVersion?, allowRollback? }
-   * @returns Migration result with from/to version and applied steps
-   */
-  run: (args: CommandMap['cmd_run_migrations']['args']) => callInternal('cmd_run_migrations', args),
-  /**
-   * Rolls back a target database to a previous version.
-   * @param target - 'conversations'
-   * @param toVersion - Target version to roll back to
-   * @returns Migration result with from/to version and applied steps
-   */
-  rollback: (target: 'conversations', toVersion: number) =>
-    callInternal('cmd_rollback_migrations', { target, toVersion }),
   /**
    * Reports current vs latest version for a target database.
    * @param target - 'conversations'

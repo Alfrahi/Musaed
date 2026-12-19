@@ -45,7 +45,7 @@ export const useRecentSearchesStore = createWithEqualityFn<RecentSearchesState>(
     }),
     {
       name: 'musaed-recent-searches-storage',
-      storage: createJSONStorage(() => createTauriStorage('recent-searches-state.json', 1)),
+      storage: createJSONStorage(() => createTauriStorage('recent-searches-state.json')),
       version: 1,
       skipHydration: true,
       onRehydrateStorage: () => (state, error) => {

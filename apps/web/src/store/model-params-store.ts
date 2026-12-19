@@ -12,21 +12,10 @@ import {
   DEFAULT_MODEL_PARAMS,
 } from '@musaed/contracts';
 import { createTauriStorage } from '@/lib/tauri-storage';
+import { migrateModelParamsPersisted } from '@/lib/store-migrations/model-params';
 import { useUIStore } from '@/store/ui-store';
 import { logger } from '@/lib/logger';
 import { resolveModelParams } from '@/lib/token-budget';
-
-/**
- * Migration registry for model-params-store. Add handlers as schema evolves.
- * Version 1: Initial schema with profiles map and per-model overrides.
- */
-const MODEL_PARAMS_MIGRATIONS: Record<number, (data: unknown) => unknown> = {
-  1: (data: unknown) => {
-    const persisted =
-      typeof data === 'object' && data !== null ? (data as { profiles?: unknown }) : {};
-    return { profiles: persisted.profiles ?? {} };
-  },
-};
 
 interface ModelParamsState {
   /** Per-model profiles keyed by model name. */
@@ -98,19 +87,14 @@ export const useModelParamsStore = createWithEqualityFn<ModelParamsState>()(
     }),
     {
       name: 'musaed-model-params-storage',
-      storage: createJSONStorage(() =>
-        createTauriStorage('model-params.json', 1, MODEL_PARAMS_MIGRATIONS)
-      ),
+      storage: createJSONStorage(() => createTauriStorage('model-params.json')),
+      // Must stay in sync with MODEL_PARAMS_STORE_VERSION (the transform
+      // chain's bound in @/lib/store-migrations/model-params); agreement is
+      // pinned by model-params-store.migrations.test.ts.
       version: 1,
-      migrate: (_persistedState, _version) => {
-        // Migrations are handled by createTauriStorage (canonical path).
-        // Safety-net default only.
-        if (!_persistedState || typeof _persistedState !== 'object') {
-          return { profiles: {} };
-        }
-        const persistedRoot = _persistedState as { profiles?: Record<string, unknown> };
-        return { profiles: persistedRoot.profiles ?? {} };
-      },
+      // Schema evolution runs through zustand's native persist migrate
+      // (single version authority: the persisted envelope's `version`).
+      migrate: migrateModelParamsPersisted,
       skipHydration: true,
       onRehydrateStorage: () => {
         return (state, error) => {

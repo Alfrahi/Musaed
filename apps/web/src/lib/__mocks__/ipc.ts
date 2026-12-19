@@ -180,8 +180,6 @@ export const conversationApi = {
 
 // ── migrationApi (lib/ipc/migration.ts) ─────────────────────────────────
 export const migrationApi = {
-  run: vi.fn(),
-  rollback: vi.fn(),
   status: vi.fn(),
   list: vi.fn(),
 };
@@ -307,18 +305,6 @@ export function applyIpcMockDefaults(): void {
   conversationApi.searchMessages.mockResolvedValue([]);
 
   // migrationApi
-  migrationApi.run.mockResolvedValue({
-    success: true,
-    fromVersion: 1,
-    toVersion: 1,
-    appliedMigrations: [],
-  });
-  migrationApi.rollback.mockResolvedValue({
-    success: true,
-    fromVersion: 1,
-    toVersion: 1,
-    appliedMigrations: [],
-  });
   migrationApi.status.mockResolvedValue({
     target: 'conversations',
     currentVersion: 1,

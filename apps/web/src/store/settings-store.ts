@@ -10,6 +10,7 @@ import {
   VALIDATION_LIMITS,
 } from '@musaed/contracts';
 import { createTauriStorage } from '@/lib/tauri-storage';
+import { migrateSettingsPersisted } from '@/lib/store-migrations/settings';
 import { useUIStore } from '@/store/ui-store';
 import { logger } from '@/lib/logger';
 
@@ -43,104 +44,6 @@ const clampSettingsFields = (settings: ChatSettings): ChatSettings => ({
   ),
 });
 
-/**
- * Migration registry for settings-store. Add handlers as schema evolves.
- * Version 1: Initial schema with all current ChatSettings fields.
- * Version 2: Convert snake_case fields (top_k, top_p, num_predict, num_ctx)
- *            to camelCase (topK, topP, numPredict, numCtx) to match Rust
- *            `#[serde(rename_all = "camelCase")]` on ChatSettings.
- * Version 3: Backfill `showTokenIndicator`, `closeToTray`, `sidebarWidth`
- *            from DEFAULT_SETTINGS so persisted state at v2 does not trip
- *            Rust serde on `cmd_conversation_create`
- *            contract alignment, STANDARDS §9 schema-change migration rule).
- * Version 4: Backfill `sidebarCollapsed` (boolean) from DEFAULT_SETTINGS
- *            for persisted stores at v3. Idempotent, type-tolerant.
- * Version 5: Audit F-3 — sampling config moved to per-model profiles in
- *            model-params-store. Reset the five deprecated global sampling
- *            fields to DEFAULT_SETTINGS so persisted state stops carrying
- *            stale legacy writes. Idempotent, serde-shell-preserving.
- */
-const SETTINGS_MIGRATIONS: Record<number, (data: unknown) => Partial<ChatSettings>> = {
-  1: (data: unknown) => {
-    const persisted =
-      typeof data === 'object' && data !== null ? (data as Partial<ChatSettings>) : {};
-    return { ...DEFAULT_SETTINGS, ...persisted };
-  },
-  2: (data: unknown) => {
-    const persisted =
-      typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : {};
-    const migrated: Partial<ChatSettings> = {};
-    if ('top_k' in persisted) migrated.topK = persisted['top_k'] as number;
-    if ('top_p' in persisted) migrated.topP = persisted['top_p'] as number;
-    if ('num_predict' in persisted) migrated.numPredict = persisted['num_predict'] as number;
-    if ('num_ctx' in persisted) migrated.numCtx = persisted['num_ctx'] as number;
-    // Preserve other fields if present
-    const otherKeys: (keyof ChatSettings)[] = [
-      'temperature',
-      'stop',
-      'systemPrompt',
-      'ollamaUrl',
-      'language',
-      'theme',
-      'hasDetectedLanguage',
-      'enterToSend',
-      'chatRetentionDays',
-      'enableLatex',
-      'enableMermaid',
-      'density',
-      'closeToTray',
-      'showTokenIndicator',
-    ];
-    otherKeys.forEach((k) => {
-      if (k in persisted) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (migrated as any)[k] = persisted[k];
-      }
-    });
-    return { ...DEFAULT_SETTINGS, ...migrated };
-  },
-  3: (data: unknown) => {
-    // Merge with defaults to backfill showTokenIndicator/closeToTray/
-    // sidebarWidth for users with a persisted v2 store. Idempotent and
-    // type-tolerant: invalid values fall back to the DEFAULT_SETTINGS entry
-    // already merged in `merged`.
-    const persisted =
-      typeof data === 'object' && data !== null ? (data as Partial<ChatSettings>) : {};
-    const merged: ChatSettings = { ...DEFAULT_SETTINGS, ...persisted };
-    if (typeof merged.showTokenIndicator !== 'boolean') merged.showTokenIndicator = true;
-    if (typeof merged.closeToTray !== 'boolean') merged.closeToTray = true;
-    if (typeof merged.sidebarWidth !== 'number') merged.sidebarWidth = 260;
-    return merged;
-  },
-  4: (data: unknown) => {
-    // Backfill sidebarCollapsed for persisted stores at v3. Merging with
-    // DEFAULT_SETTINGS already sets the default, but an explicit guard
-    // catches any stray non-boolean value in legacy data.
-    const persisted =
-      typeof data === 'object' && data !== null ? (data as Partial<ChatSettings>) : {};
-    const merged: ChatSettings = { ...DEFAULT_SETTINGS, ...persisted };
-    if (typeof merged.sidebarCollapsed !== 'boolean') merged.sidebarCollapsed = false;
-    return merged;
-  },
-  5: (data: unknown) => {
-    // Audit F-3: the five global sampling fields are a dead serde shell —
-    // effective values resolve per-model from model-params-store. Fold any
-    // drifted legacy values back to DEFAULT_SETTINGS so the persisted file
-    // stops carrying stale user writes. Idempotent.
-    const persisted =
-      typeof data === 'object' && data !== null ? (data as Partial<ChatSettings>) : {};
-    const merged: ChatSettings = { ...DEFAULT_SETTINGS, ...persisted };
-    return {
-      ...merged,
-      temperature: DEFAULT_SETTINGS.temperature,
-      topK: DEFAULT_SETTINGS.topK,
-      topP: DEFAULT_SETTINGS.topP,
-      numPredict: DEFAULT_SETTINGS.numPredict,
-      numCtx: DEFAULT_SETTINGS.numCtx,
-    };
-  },
-};
-
 export interface SettingsState {
   globalSettings: ChatSettings;
   setGlobalSettings: (globalSettings: ChatSettings) => void;
@@ -160,20 +63,12 @@ export const useSettingsStore = createWithEqualityFn<SettingsState>()(
     }),
     {
       name: 'musaed-settings-storage',
-      storage: createJSONStorage(() =>
-        createTauriStorage('settings-state.json', 5, SETTINGS_MIGRATIONS)
-      ),
+      storage: createJSONStorage(() => createTauriStorage('settings-state.json')),
+      // Must stay in sync with SETTINGS_STORE_VERSION (the transform chain's
+      // bound in @/lib/store-migrations/settings); agreement is pinned by
+      // settings-store.migrations.test.ts.
       version: 5,
-      migrate: (_persistedState: unknown, _version: number) => {
-        // Migrations are handled by createTauriStorage (canonical path).
-        // This is a safety-net default-state merge only.
-        if (!_persistedState || typeof _persistedState !== 'object') {
-          return { globalSettings: DEFAULT_SETTINGS };
-        }
-        const persistedRoot = _persistedState as { globalSettings?: Partial<ChatSettings> };
-        const settings = persistedRoot.globalSettings ?? {};
-        return { globalSettings: { ...DEFAULT_SETTINGS, ...settings } };
-      },
+      migrate: migrateSettingsPersisted,
       skipHydration: true,
       onRehydrateStorage: () => {
         return (state, error) => {

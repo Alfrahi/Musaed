@@ -2,22 +2,33 @@
 
 ## Overview
 
-A production-grade migration framework for managing schema evolution in the Musaed desktop AI system. Supports both **Zustand persistence migrations** (frontend) and **SQLite database migrations** (Rust backend) with version tracking, rollback support, and idempotent execution.
+Schema evolution in Musaed runs in two independent systems:
+
+- **Frontend (zustand stores):** each persisted store migrates its own state
+  through zustand's native persist `version` + `migrate` mechanism, with the
+  version transforms re-homed into per-store modules under
+  `apps/web/src/lib/store-migrations/`. See
+  [ADR 0006](./adr/0006-frontend-store-migrations-via-zustand.md) for why the
+  stores consolidate on the native mechanism.
+- **Backend (Rust/SQLite):** a code-based migration framework under
+  `src-tauri/src/migrations/` with version tracking, rollback support, and
+  idempotent execution (conversations v7, rag v6).
+
+The two systems share no runtime code. The only shared surface is the read-only
+IPC reporting API for the backend migrations (`migrationApi.status/list`).
 
 ## Architecture
 
 ```text
 Migration Framework Architecture
-├── Frontend (TypeScript)
-│   ├── apps/web/src/lib/migrations/
-│   │   ├── orchestrator.ts      # Migration execution engine
-│   │   ├── index.ts             # Public API + error types
-│   │   ├── versions/            # Version-specific migrations
-│   │   │   ├── settings.ts
-│   │   │   ├── rag.ts
-│   │   │   └── model.ts
-│   │   └── *.test.ts            # Unit tests
-│   └── packages/contracts/src/migrations.ts  # Shared contracts
+├── Frontend (TypeScript) — native zustand persist migrate
+│   ├── apps/web/src/lib/store-migrations/
+│   │   ├── settings.ts        # settings-store transform chain (v5)
+│   │   ├── rag.ts             # rag-store transform chain (v3)
+│   │   ├── model.ts           # model-store transform chain (v1)
+│   │   └── model-params.ts    # model-params-store transform chain (v1)
+│   ├── apps/web/src/lib/tauri-storage.ts   # thin StateStorage adapter
+│   └── apps/web/src/store/*.ts             # persist configs (version + migrate)
 │
 └── Backend (Rust)
     ├── src-tauri/src/migrations/
@@ -36,112 +47,118 @@ Migration Framework Architecture
 
 Migrations run in strict version order. No skipping versions ensures data transformations apply correctly.
 
-### 2. **Transaction-Based Atomicity**
+### 2. **Single Version Authority**
 
-SQLite migrations execute within transactions. Failure rolls back all changes automatically.
+- Frontend: the persisted envelope's `version`, compared by zustand's persist
+  middleware against the store's `version:` config.
+- Backend: the `_<target>_migrations` version table.
 
-### 3. **Bidirectional Support**
+### 3. **Idempotent Execution**
 
-All migrations include rollback logic where safe. Non-rollbackable migrations are explicitly marked.
-
-### 4. **Idempotent Execution**
-
-Migrations check current version before applying. Safe to re-run without side effects.
-
-### 5. **Version Tracking**
-
-Dedicated metadata tables track applied migrations with timestamps and execution times.
+Frontend transforms are written so re-application is a no-op (merges over
+defaults, guarded backfills); backend migrations check the applied version
+before running.
 
 ---
 
 ## Frontend: Zustand Persistence Migrations
 
-### Migration Contract
+### How the native mechanism works
+
+zustand's persist middleware owns the persisted envelope. On every write it
+stores `{ state, version }` under the store's `name`; on hydration it parses
+the stored envelope and compares `version` with the store's configured
+`version`:
+
+- **Equal** → the persisted state is used as-is; `migrate` is not called.
+- **Different** → `migrate(persistedState, version)` is called with the inner
+  persisted state and the persisted version; whatever it returns is merged into
+  the store and the envelope is re-written at the current version.
+- **Absent key / unparseable value** → hydration falls back to the initial
+  state; a parse failure is reported to the store's `onRehydrateStorage`
+  callback.
+
+The persisted envelope itself is therefore never hand-written by app code, and
+schema versioning needs no sidecar key.
+
+### Store contract
+
+Each persisted store:
+
+1. declares `version: <current>` in its persist config (a numeric literal —
+   the manifest validator extracts it);
+2. wires `migrate` to its per-store migration module's entry point;
+3. keeps `partialize`/`skipHydration` semantics unchanged.
 
 ```typescript
-interface BidirectionalMigration<T> {
-  migrate: (data: T) => T;
-  rollback?: (data: T) => T; // optional — only when reversible
-  isRollbackable: boolean;
-  description: string;
-}
+// apps/web/src/store/settings-store.ts (excerpt)
+storage: createJSONStorage(() => createTauriStorage('settings-state.json')),
+version: 5,                        // must equal SETTINGS_STORE_VERSION
+migrate: migrateSettingsPersisted, // canonical migration path
+skipHydration: true,
 ```
 
-### Orchestrator API
+The store `version:` literal and the migration module's chain bound
+(`SETTINGS_STORE_VERSION` etc.) must agree; the round-trip tests pin this
+(`persist.getOptions().version` vs. the module constant).
+
+### Migration modules
+
+The version transforms live in `apps/web/src/lib/store-migrations/<store>.ts`:
+
+| Module            | Store                | Chain bound                      |
+| ----------------- | -------------------- | -------------------------------- |
+| `settings.ts`     | `settings-store`     | `SETTINGS_STORE_VERSION = 5`     |
+| `rag.ts`          | `rag-store`          | `RAG_STORE_VERSION = 3`          |
+| `model.ts`        | `model-store`        | `MODEL_STORE_VERSION = 1`        |
+| `model-params.ts` | `model-params-store` | `MODEL_PARAMS_STORE_VERSION = 1` |
+
+Each module exports:
+
+- the current version constant (the chain bound);
+- the individual transforms (`migrateXxxToVN`), for unit testing;
+- the entry point zustand calls, e.g.:
 
 ```typescript
-import {
-  runMigrations,
-  rollbackMigrations,
-  createIdempotentMigration,
-  type StoreMigrationConfig,
-} from '@/lib/migrations';
-
-// Run migrations
-const result = await runMigrations(persistedState, {
-  currentVersion: 3,
-  migrations: settingsMigrations,
-  validate: validateSettings,
-  defaultState: DEFAULT_SETTINGS,
-  storeName: 'settings',
-});
-
-// Rollback migrations
-const rollback = await rollbackMigrations(
-  data,
-  3, // from version
-  2, // to version
-  settingsBidirectionalMigrations
-);
-```
-
-`StoreMigrationConfig` fields: `currentVersion`, `migrations`, optional `bidirectionalMigrations`, `validate`, `defaultState`, `storeName`.
-
-### Example: Settings Migration v1 → v2
-
-Migrations are defined with `createIdempotentMigration`, which guards against re-application:
-
-```typescript
-import { createIdempotentMigration } from '@/lib/migrations/orchestrator';
-import { DEFAULT_SETTINGS, type ChatSettings } from '@musaed/contracts';
-
-// migrateSettingsToV2
-export const migrateSettingsToV2 = createIdempotentMigration<ChatSettings>((data: ChatSettings) => {
-  // Merge with defaults to ensure all fields exist
-  const merged = { ...DEFAULT_SETTINGS, ...data };
-  if (typeof merged.density !== 'number') {
-    merged.density = 1.0; // New field in v2
+export function migrateSettingsPersisted(
+  persistedState: unknown,
+  version: number
+): { globalSettings: ChatSettings } {
+  try {
+    let settings = extractPersistedSettings(persistedState);
+    for (let target = version + 1; target <= SETTINGS_STORE_VERSION; target++) {
+      const transform = SETTINGS_TRANSFORMS[target];
+      if (transform) settings = transform(settings);
+    }
+    return { globalSettings: { ...DEFAULT_SETTINGS, ...settings } };
+  } catch (error) {
+    logger.error('Settings store migration failed; falling back to defaults', {
+      fromVersion: version,
+      error: String(error),
+    });
+    return { globalSettings: DEFAULT_SETTINGS };
   }
-  return merged;
-}, 2);
-
-// Rollback v2 → v1
-export const rollbackSettingsToV1 = (data: ChatSettings): Partial<ChatSettings> => {
-  const { density: _density, ...rest } = data;
-  return rest;
-};
-```
-
-### Integration with Store Persistence
-
-`apps/web/src/lib/tauri-storage.ts` runs store migrations on rehydration:
-
-```typescript
-// tauri-storage.ts
-const result = await runStoreMigrations(parsedData, {
-  currentVersion,
-  migrations: migrations ?? {},
-  validate: (data: unknown) => data,
-  defaultState: {},
-  storeName: filename,
-});
-
-if (result.success && result.data) {
-  await storeApi.set(filename, storageKey, JSON.stringify(result.data));
-  await storeApi.set(filename, versionKey, result.toVersion);
-  await storeApi.save(filename);
 }
 ```
+
+Entry-point rules:
+
+- transforms run strictly in ascending version order from `version + 1` to the
+  chain bound; a persisted version above the bound (payload from a newer app
+  build) runs no transform and is completed by the defaults merge;
+- the entry point **never throws**: a transform failure is logged via the
+  shared logger and hydration proceeds with a best-effort salvage (defaults
+  merge, or raw shape-valid fields for the rag store);
+- transforms are idempotent (re-applying a completed chain is a no-op).
+
+### Storage adapter
+
+`apps/web/src/lib/tauri-storage.ts` is a thin `StateStorage`:
+`createTauriStorage(filename)` maps `getItem`/`setItem`/`removeItem` onto the
+command-based `storeApi` (with a `localStorage` fallback when
+`checkIsTauri()` is false). It stores and retrieves the JSON envelope
+verbatim — it does not inspect versions or rewrite values. Envelope
+management and migration triggering belong entirely to the persist middleware.
 
 ---
 
@@ -224,22 +241,15 @@ CREATE TABLE IF NOT EXISTS _conversations_migrations (
 
 ### Frontend → Backend
 
-All four migration commands are wired into the typed IPC bridge as `migrationApi` (`apps/web/src/lib/ipc/migration.ts`). Direct `invoke()` calls bypass the typed bridge and are blocked by ESLint — always go through `migrationApi`:
+Only the **read-only** migration commands are exposed to the webview through
+the typed bridge as `migrationApi` (`apps/web/src/lib/ipc/migration.ts`).
+Direct `invoke()` calls bypass the typed bridge and are blocked by ESLint —
+always go through `migrationApi`:
 
 ```typescript
 import { migrationApi } from '@/lib/ipc';
 
-// Run pending migrations on the conversations database
-const result = await migrationApi.run({
-  target: 'conversations',
-  targetVersion: undefined, // omit to apply all pending up to latest
-  allowRollback: true,
-});
-
-// Roll back to a specific version
-const rollbackResult = await migrationApi.rollback('conversations', 2);
-
-// Check migration status (used by the Settings/Diagnostics panel)
+// Check migration status (used by the Settings/Diagnostics surface)
 const status = await migrationApi.status('conversations');
 // → { target, currentVersion, latestVersion, needsMigration }
 
@@ -248,7 +258,14 @@ const steps = await migrationApi.list('conversations');
 // → Array<{ version, description, isRollbackable }>
 ```
 
-The four backend commands are `cmd_run_migrations`, `cmd_rollback_migrations`, `cmd_get_migration_status`, and `cmd_list_migrations`.
+The backend also registers `cmd_run_migrations` and `cmd_rollback_migrations`,
+but they are granted to no capability
+(`src-tauri/permissions/migrations-destructive.toml`), so the webview cannot
+invoke them and the frontend deliberately defines no wrappers — backend
+migrations run automatically on startup, and destructive re-runs/rollbacks are
+an operator/backend concern, not a frontend one. Their `CommandMap` entries and
+transport schemas remain (the contract validator requires a TypeScript entry
+for every registered Rust command).
 
 ### Command Responses
 
@@ -275,47 +292,30 @@ interface MigrationInfo {
 }
 ```
 
-The contract types and Zod schemas live in `packages/contracts/src/migrations.ts` (`RunMigrationsRequestSchema`, `RunMigrationsResponseSchema`, `MigrationStatusSchema`, `MigrationInfoSchema`) and are the single source of truth. Rust serde structs mirror these names via `#[serde(rename_all = "camelCase")]`. Note: the contract's `MigrationStatusSchema` declares an optional `lastMigratedAt`, but the Rust `MigrationStatus` struct does **not** serialize it — the wire response omits that field.
+The contract types and Zod schemas live in `packages/contracts/src/migrations.ts` (`RunMigrationsResponseSchema`, `MigrationStatusSchema`, `MigrationInfoSchema`) and are the single source of truth. Rust serde structs mirror these names via `#[serde(rename_all = "camelCase")]`. Note: the contract's `MigrationStatusSchema` declares an optional `lastMigratedAt`, but the Rust `MigrationStatus` struct does **not** serialize it — the wire response omits that field.
 
 ---
 
 ## Error Handling
 
-### Frontend Error Codes
+### Frontend
 
-The frontend `MigrationErrorCode` enum (in `packages/contracts/src/migrations.ts`):
+Migration failures never reject out of `migrate` — the entry point catches,
+logs through the shared logger (`logger.error` with the persisted version and
+the error), and lets hydration proceed with the best-effort result:
 
-| Code                         | Description                                  |
-| ---------------------------- | -------------------------------------------- |
-| `MIGRATION_VALIDATION_ERROR` | Data failed validation against target schema |
-| `MIGRATION_FAILED`           | Migration function threw                     |
-| `INVALID_VERSION_SEQUENCE`   | Cannot migrate v2 → v5 (skipping)            |
-| `MISSING_MIGRATION`          | No migration found for version               |
-| `ROLLBACK_FAILED`            | Rollback function threw                      |
-| `DATA_CORRUPTED`             | Data corrupted or unreadable                 |
+- `settings` / `model` / `model-params`: fall back to their defaults;
+- `rag`: keeps shape-valid raw project data (`projects`/`projectIds`/
+  `activeProjectId` that survive a structural check).
+
+A payload that cannot be parsed at all (invalid JSON, wrong envelope shape)
+never reaches `migrate`: the storage adapter returns `null`/the raw value and
+the persist middleware reports it to the store's `onRehydrateStorage`
+callback, which logs and leaves the store at its initial state.
 
 ### Backend Error Handling
 
 The backend maps all migration failures to a single `MIGRATION_ERROR` code (`error_codes::MIGRATION_ERROR`). The service layer returns `ApiResponse` with a `BackendError` carrying that code and a message.
-
-### Error Recovery Pattern
-
-```typescript
-const result = await runMigrations(persistedState, config);
-
-if (!result.success) {
-  switch (result.error?.code) {
-    case MigrationErrorCode.MIGRATION_FAILED:
-      // Attempt rollback
-      await rollbackMigrations(result.fromVersion, result.toVersion);
-      break;
-    case MigrationErrorCode.MIGRATION_VALIDATION_ERROR:
-      // Data corrupted - restore from backup
-      await restoreFromBackup();
-      break;
-  }
-}
-```
 
 ---
 
@@ -323,19 +323,25 @@ if (!result.success) {
 
 ### Frontend Tests (Vitest)
 
-```typescript
-// orchestrator tests
-describe('runMigrations', () => {
-  it('should apply migrations sequentially', async () => { ... });
-  it('should fail when migration function is missing', async () => { ... });
-  it('should fail when migrated data fails validation', async () => { ... });
-});
+Two layers, both co-located:
 
-// rollback tests
-describe('rollbackMigrations', () => {
-  it('should rollback from v2 to v1 successfully', async () => { ... });
-  it('should fail when migration is not rollbackable', async () => { ... });
-});
+1. **Transform unit tests** (`src/lib/store-migrations/<store>.test.ts`) pin
+   each version transform (snake→camel conversion, defaults backfills,
+   sampling reset, RAG state normalization), the strictly-ordered chain, and
+   the never-throw/idempotency guarantees of the entry point.
+2. **Per-store round-trip tests** (`src/store/<store>.migrations.test.ts`)
+   seed the mocked Tauri store with realistic persisted envelopes
+   (`{state, version}`) for every supported older version, run
+   `store.persist.rehydrate()`, and assert the migrated state fields. They
+   also pin that a migrating hydration writes back a proper
+   `{state, version}` envelope, and that the store's configured version agrees
+   with the migration module's chain bound.
+
+```typescript
+// round-trip shape (excerpt)
+seedEnvelope(backend, { state: { projects: {...}, projectIds: [...] }, version: 2 });
+await useRagStore.persist.rehydrate();
+expect(useRagStore.getState().projects['proj-1'].retryAttempts).toBe(0);
 ```
 
 ### Backend Tests (Cargo)
@@ -363,26 +369,18 @@ fn test_idempotent_migration() {
 
 ### Frontend (Zustand Store)
 
-1. **Create migration file**: `apps/web/src/lib/migrations/versions/<store>.ts`
-
-2. **Define migration**:
-
-```typescript
-export const migrateStoreToV3 = createIdempotentMigration<StoreV3>((data) => {
-  // Transform v2 → v3
-  return { ...data, newField: defaultValue };
-}, 3);
-
-export const rollbackStoreToV2 = (data: StoreV3): Partial<StoreV2> => {
-  // Transform v3 → v2 (or identity if safe)
-  const { newField, ...rest } = data;
-  return rest;
-};
-```
-
-3. **Register in orchestrator**: Add to the migrations object with version number
-4. **Update version constant**: Increment `<STORE>_VERSION`
-5. **Add tests**: Verify forward + rollback behavior
+1. **Bump the store version**: change the numeric `version:` literal in the
+   store's persist config.
+2. **Add the transform**: append `migrateXxxStateToV<N+1>` to
+   `apps/web/src/lib/store-migrations/<store>.ts`, register it in the module's
+   transform record, and bump the module's version constant.
+3. **Keep the invariant**: store `version:` === module constant (the
+   round-trip test asserts this — update nothing there; it will fail if you
+   forget).
+4. **Add tests**: extend the module's unit tests (transform behavior,
+   idempotency) and the store's round-trip test matrix (seed an envelope at
+   the previous version, assert the migrated fields).
+5. Transforms must be idempotent and must never throw out of the entry point.
 
 ### Backend (SQLite Database)
 
@@ -432,11 +430,19 @@ pub fn get_migration(version: u32) -> Option<MigrationStep> {
 - Removing tables with dependencies
 - Data transformations that lose fidelity
 
+Frontend store downgrades are not a supported flow: persisting at a lower
+version than the running app's schema is handled defensively (no transforms
+run; the defaults merge completes the shape), not by reversing transforms.
+
 ---
 
 ## Observability
 
-Migration activity is logged through the structured logging system (`crate::logging` / `emit_trace`). The version tracking table records each applied migration:
+Frontend migration failures are logged through the shared frontend logger
+(`logger.error`, including the persisted version). Backend migration activity
+is logged through the structured logging system (`crate::logging` /
+`emit_trace`). The backend version tracking table records each applied
+migration:
 
 ```sql
 SELECT version, description, applied_at, execution_time_ms
@@ -451,32 +457,42 @@ ORDER BY version DESC;
 1. **Breaking schema changes** → Increment version
 2. **Sequential only** → No skipping versions
 3. **Idempotent** → Safe to re-run
-4. **Tested** → Forward + rollback tests required
-5. **Documented** → Description in migration metadata
+4. **Tested** → Forward + round-trip tests required
+5. **Documented** → Description in the transform/migration metadata
 
 ---
 
 ## Checklist for Migration Author
 
+### Frontend (Zustand store)
+
+- [ ] Store `version:` literal bumped (numeric literal — the manifest
+      validator requires it)
+- [ ] Transform added to `lib/store-migrations/<store>.ts` and registered in
+      the chain; module version constant bumped
+- [ ] Transform idempotent; entry point still never throws
+- [ ] Round-trip test added for the previous version's envelope
+- [ ] Unit tests updated for the new transform
+
+### Backend (SQLite)
+
 - [ ] Migration function transforms data correctly
 - [ ] Rollback function exists and is safe (or marked non-rollbackable)
-- [ ] Zod/schema validation passes post-migration
 - [ ] Tests cover: forward, rollback, idempotency, failure modes
-- [ ] Description explains what changed and why
-- [ ] Version constant incremented
-- [ ] Migration registered in orchestrator
-- [ ] IPC commands updated if new target database added
+- [ ] Version constant incremented; registered in the parent match
+- [ ] IPC commands updated if a new target database is added
 
 ---
 
 ## CI Validation
 
-Migration correctness is currently guarded by the project's unit and integration tests (frontend Vitest + Rust `cargo test`), which cover forward, rollback, and idempotency behavior. There is no dedicated migration-specific CI step in `.github/workflows/ci.yml`; the general `validate` and `rust` jobs run the test suites that exercise the migration framework.
+Migration correctness is guarded by the project's unit and integration tests (frontend Vitest + Rust `cargo test`). The `validate` job additionally pins the frontend store version literals (manifest validation), and the `rust` job runs the backend migration suites.
 
 ---
 
 ## Related Documentation
 
+- [ADR 0006 — Frontend store migrations via zustand](./adr/0006-frontend-store-migrations-via-zustand.md)
 - [Engineering Standards](../STANDARDS.md) — state management (§11), error handling (§12), and testing (§18) requirements that migrations must satisfy
 - [Rust Backend Overview](../src-tauri/README.md)
 - [Structured Logging](./structured-logging.md)

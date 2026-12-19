@@ -22,68 +22,6 @@ describe('migrationApi', () => {
     vi.clearAllMocks();
   });
 
-  it('run() invokes cmd_run_migrations with the typed payload', async () => {
-    const response = {
-      success: true,
-      fromVersion: 1,
-      toVersion: 3,
-      appliedMigrations: [2, 3],
-    };
-    vi.mocked(invoke).mockResolvedValue({ success: true, data: response });
-
-    const result = await migrationApi.run({
-      target: 'conversations',
-      targetVersion: undefined,
-      allowRollback: true,
-    });
-
-    expect(invoke).toHaveBeenCalledWith('cmd_run_migrations', {
-      target: 'conversations',
-      targetVersion: undefined,
-      allowRollback: true,
-    });
-    expect(result).toEqual(response);
-  });
-
-  it('run() forwards explicit targetVersion when provided', async () => {
-    vi.mocked(invoke).mockResolvedValue({
-      success: true,
-      data: { success: true, fromVersion: 3, toVersion: 3, appliedMigrations: [] },
-    });
-
-    await migrationApi.run({
-      target: 'conversations',
-      targetVersion: 3,
-      allowRollback: false,
-    });
-
-    expect(invoke).toHaveBeenCalledWith('cmd_run_migrations', {
-      target: 'conversations',
-      targetVersion: 3,
-      allowRollback: false,
-    });
-  });
-
-  it('rollback() invokes cmd_rollback_migrations with target + toVersion', async () => {
-    vi.mocked(invoke).mockResolvedValue({
-      success: true,
-      data: { success: true, fromVersion: 3, toVersion: 2, appliedMigrations: [3] },
-    });
-
-    const result = await migrationApi.rollback('conversations', 2);
-
-    expect(invoke).toHaveBeenCalledWith('cmd_rollback_migrations', {
-      target: 'conversations',
-      toVersion: 2,
-    });
-    expect(result).toEqual({
-      success: true,
-      fromVersion: 3,
-      toVersion: 2,
-      appliedMigrations: [3],
-    });
-  });
-
   it('status() invokes cmd_get_migration_status with target', async () => {
     const status = {
       target: 'conversations',
