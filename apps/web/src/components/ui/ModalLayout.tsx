@@ -1,6 +1,7 @@
 'use client';
 
-import React, { forwardRef, type ReactNode, useCallback, useEffect, useId, useRef } from 'react';
+import type React from 'react';
+import { forwardRef, type ReactNode, useCallback, useEffect, useId, useRef } from 'react';
 import FocusTrap from 'focus-trap-react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { cn } from '@/lib/utils';
