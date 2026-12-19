@@ -56,4 +56,4 @@ class IntersectionObserverMock {
   constructor(_callback: IntersectionObserverCallback, _options?: IntersectionObserverInit) {}
 }
 
-global.IntersectionObserver = IntersectionObserverMock;
+global.IntersectionObserver = IntersectionObserverMock as unknown as typeof IntersectionObserver;

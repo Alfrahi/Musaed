@@ -10,13 +10,13 @@
         "name": "next"
       }
     ],
-    "baseUrl": ".",
     "paths": {
       "@/*": ["./src/*"],
       "@musaed/contracts": ["../../packages/contracts/src"],
       "@musaed/contracts/*": ["../../packages/contracts/src/*"]
     },
-    "outDir": "./dist"
+    "outDir": "./dist",
+    "rootDir": "../.."
   },
   "include": [
     "next-env.d.ts",
