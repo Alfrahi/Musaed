@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useId } from 'react';
+import { useId } from 'react';
 import { Info, Shield, Cpu, X, type LucideIcon } from 'lucide-react';
 import { ModalLayout } from '@/components/ui';
 import { Button } from '@/components/ui/button';
@@ -54,7 +54,7 @@ const InfoHeader = ({
   version: string | null;
   onClose: () => void;
 }) => (
-  <div className="border-be flex shrink-0 items-center justify-between border-zinc-100 px-4 py-3 dark:border-zinc-800">
+  <div className="flex shrink-0 items-center justify-between border-be border-zinc-100 px-4 py-3 dark:border-zinc-800">
     <div className="flex items-center gap-3">
       <div className="flex h-9 w-9 items-center justify-center rounded-md border border-zinc-200 bg-zinc-100 text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100">
         <Info size={18} />
@@ -120,7 +120,7 @@ const InfoModal = ({ isOpen, onClose }: InfoModalProps) => {
         </Button>
       </div>
 
-      <div className="border-bs flex shrink-0 justify-center border-zinc-100 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
+      <div className="flex shrink-0 justify-center border-bs border-zinc-100 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
         <span className="caption-md font-bold tracking-widest text-zinc-400 uppercase">
           © {new Date().getFullYear()} Musaed
         </span>

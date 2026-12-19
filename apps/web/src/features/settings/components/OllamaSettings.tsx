@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useEffect, useRef } from 'react';
+import type React from 'react';
+import { useEffect, useRef } from 'react';
 import { Globe, Terminal } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { DEFAULT_SETTINGS } from '@musaed/contracts';
