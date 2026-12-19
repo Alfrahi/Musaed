@@ -37,6 +37,21 @@ pub enum LogMsg {
     FlushAck(tokio::sync::oneshot::Sender<()>),
 }
 
+/// Formats one backend log record as a single sanitized line.
+///
+/// User-controlled values (conversation titles, search queries) can contain
+/// newlines and control bytes; the shared entry sanitizer collapses them so
+/// one record can never forge additional `[timestamp] level` lines, strips
+/// ANSI escapes, and bounds the record length. The
+/// `[timestamp] level - payload` layout stays stable for the log-tail parser.
+fn format_log_line(timestamp: &str, level: &str, payload: Option<&str>) -> String {
+    let raw = match payload {
+        Some(payload) => format!("[{timestamp}] {level} - {payload}"),
+        None => format!("[{timestamp}] {level}"),
+    };
+    format!("{}\n", super::sanitizer::sanitize_log_entry(&raw))
+}
+
 /// Visitor to collect fields from a tracing event.
 #[derive(Default)]
 struct Fields {
@@ -83,9 +98,13 @@ where
         let mut fields = Fields::default();
         event.record(&mut fields);
         let message = if fields.parts.is_empty() {
-            format!("[{}] {}\n", timestamp, level)
+            format_log_line(&timestamp.to_string(), &level.to_string(), None)
         } else {
-            format!("[{}] {} - {}\n", timestamp, level, fields.parts.join(", "))
+            format_log_line(
+                &timestamp.to_string(),
+                &level.to_string(),
+                Some(&fields.parts.join(", ")),
+            )
         };
         let _ = self.tx.send(LogMsg::Line(message));
     }
@@ -143,7 +162,11 @@ impl log::Log for ChannelLogger {
             return;
         }
         let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-        let message = format!("[{}] {} - {}\n", timestamp, record.level(), record.args());
+        let message = format_log_line(
+            &timestamp.to_string(),
+            &record.level().to_string(),
+            Some(&record.args().to_string()),
+        );
 
         let _ = self.tx.send(LogMsg::Line(message.clone()));
 
@@ -245,6 +268,35 @@ pub fn get_log_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Path
     Ok(log_dir.join("musaed.log"))
 }
 
+/// Lists the rotated-backup paths for a primary log path, oldest first
+/// (`musaed.log.1` … `musaed.log.LOG_ROTATION_KEEP`), derived with the same
+/// `with_extension` convention [`rotate_log_file`] uses so the clear path and
+/// rotation can never disagree about which files exist.
+pub(crate) fn rotated_log_paths(log_path: &Path) -> Vec<PathBuf> {
+    (1..=LOG_ROTATION_KEEP)
+        .map(|i| log_path.with_extension(format!("log.{i}")))
+        .collect()
+}
+
+/// Empties the primary log file and removes every rotated backup inside one
+/// blocking section.
+///
+/// The primary is truncated FIRST: rotation only ever relocates the current
+/// primary's contents into a backup, so once the primary is emptied no
+/// concurrent rotation can repopulate a backup with cleared content. Deleting
+/// the backups before truncation would allow exactly that rotation — moving
+/// the not-yet-truncated primary into `.1` — to resurrect the cleared bytes.
+/// Missing files (no backups yet, or no primary) are not errors.
+pub(crate) fn clear_log_files(log_path: &Path) -> std::io::Result<()> {
+    if log_path.exists() {
+        std::fs::write(log_path, b"")?;
+    }
+    for backup in rotated_log_paths(log_path) {
+        let _ = std::fs::remove_file(backup);
+    }
+    Ok(())
+}
+
 /// Reads the most recent `max_lines` lines from the log file, scanning at
 /// most `max_bytes` from the end of the file. Returns an empty Vec when the
 /// file does not exist yet or cannot be read; a diagnostics read must never
@@ -343,6 +395,7 @@ pub fn init_file_logger<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::validation::MAX_LOG_ENTRY_LEN;
 
     /// Writes the given content to a temp log file. The returned guard
     /// removes the directory (and the file) when it goes out of scope.
@@ -351,6 +404,138 @@ mod tests {
         let path = dir.path().join("musaed.log");
         std::fs::write(&path, content).expect("write log fixture");
         (dir, path)
+    }
+
+    #[test]
+    fn format_log_line_collapses_multiline_payload_into_one_line() {
+        let line = format_log_line(
+            "2026-01-01 00:00:00.000",
+            "INFO",
+            Some("Updating conversation: title=line one\nline two"),
+        );
+        let trimmed = line.trim_end_matches('\n');
+        assert!(trimmed.starts_with("[2026-01-01 00:00:00.000] INFO - "));
+        assert!(!trimmed.contains('\n'), "record must stay single-line");
+        assert!(trimmed.contains("title=line one line two"));
+    }
+
+    #[test]
+    fn format_log_line_without_payload_keeps_the_level_only_shape() {
+        let line = format_log_line("2026-01-01 00:00:00.000", "WARN", None);
+        assert_eq!(line, "[2026-01-01 00:00:00.000] WARN\n");
+    }
+
+    #[test]
+    fn format_log_line_strips_ansi_escapes_from_payloads() {
+        let line = format_log_line(
+            "2026-01-01 00:00:00.000",
+            "INFO",
+            Some("\x1b[31mred\x1b[0m"),
+        );
+        assert!(line.contains("red"));
+        assert!(!line.contains('\x1b'));
+    }
+
+    #[test]
+    fn format_log_line_truncates_overlong_payloads() {
+        let payload = "x".repeat(MAX_LOG_ENTRY_LEN + 500);
+        let line = format_log_line("2026-01-01 00:00:00.000", "INFO", Some(&payload));
+        let trimmed = line.trim_end_matches('\n');
+        assert!(trimmed.ends_with("... [TRUNCATED]"));
+        assert!(trimmed.chars().count() <= MAX_LOG_ENTRY_LEN);
+    }
+
+    #[test]
+    fn tracing_layer_renders_multiline_field_values_as_one_log_line() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let (tx, rx) = mpsc::sync_channel::<LogMsg>(16);
+        let subscriber = tracing_subscriber::registry().with(TracingLayer::new(tx));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                title = "line one\nline two",
+                query = "q1\nq2",
+                "Updating conversation"
+            );
+        });
+
+        let line = match rx.recv() {
+            Ok(LogMsg::Line(line)) => line,
+            Ok(_) => panic!("expected a log line message"),
+            Err(e) => panic!("channel closed before the record arrived: {e}"),
+        };
+        let trimmed = line.trim_end_matches('\n');
+        assert!(
+            !trimmed.contains('\n'),
+            "record must stay single-line, got: {trimmed:?}"
+        );
+        assert!(trimmed.contains("title: line one line two"));
+        assert!(trimmed.contains("query: q1 q2"));
+        assert!(trimmed.contains("message: Updating conversation"));
+    }
+
+    #[test]
+    fn rotated_log_paths_follow_the_rotation_naming_convention() {
+        let paths = rotated_log_paths(Path::new("/data/logs/musaed.log"));
+        let names: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .expect("file name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["musaed.log.1", "musaed.log.2", "musaed.log.3"]);
+    }
+
+    #[test]
+    fn clear_log_files_empties_the_primary_and_removes_rotated_backups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("musaed.log");
+        std::fs::write(&log_path, b"cleared-content").expect("write primary");
+        for i in 1..=3 {
+            std::fs::write(
+                dir.path().join(format!("musaed.log.{i}")),
+                format!("backup-{i}"),
+            )
+            .expect("write backup");
+        }
+        let unrelated = dir.path().join("keep.txt");
+        std::fs::write(&unrelated, b"keep").expect("write unrelated file");
+
+        clear_log_files(&log_path).expect("clear");
+
+        assert_eq!(std::fs::read(&log_path).expect("read primary"), b"");
+        for i in 1..=3 {
+            assert!(!dir.path().join(format!("musaed.log.{i}")).exists());
+        }
+        assert_eq!(std::fs::read(&unrelated).expect("read unrelated"), b"keep");
+    }
+
+    #[test]
+    fn clear_log_files_succeeds_when_no_log_files_exist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("musaed.log");
+        clear_log_files(&log_path).expect("clear without files");
+        assert!(!log_path.exists());
+    }
+
+    #[test]
+    fn rotation_after_a_clear_cannot_restore_cleared_content_into_a_backup() {
+        // A rotation running after the clear must only ever relocate the
+        // emptied primary: truncation-first ordering means cleared content
+        // has nowhere left to be rotated from.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("musaed.log");
+        std::fs::write(&log_path, b"cleared-content").expect("write primary");
+        clear_log_files(&log_path).expect("clear");
+
+        rotate_log_file(&log_path).expect("rotate after clear");
+
+        let rotated = std::fs::read(dir.path().join("musaed.log.1")).expect("read rotated");
+        assert!(rotated.is_empty());
     }
 
     #[test]

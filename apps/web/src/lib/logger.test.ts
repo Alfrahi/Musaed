@@ -95,6 +95,77 @@ describe('Logger', () => {
     });
   });
 
+  describe('persisted context redaction and size bounds', () => {
+    it('persists object contexts with every string leaf redacted', async () => {
+      (window as any).__TAURI_INTERNALS__ = { invoke: () => undefined };
+      vi.mocked(checkIsTauri).mockReturnValue(true);
+
+      await logger.error('Uncaught application error', {
+        error: 'failed to read /home/user/projects/secret.md',
+        nested: {
+          endpoint: 'https://example.com/api?token=abc123',
+          apiKey: 'api_key=abcd1234',
+          attempt: 3,
+        },
+      });
+
+      const payload = vi.mocked(logApi.append).mock.calls[0][0];
+      const entry = JSON.parse(payload);
+      expect(entry.context.error).toContain('[PATH REDACTED]');
+      expect(entry.context.error).not.toContain('/home/user');
+      expect(entry.context.nested.endpoint).toBe('[URL REDACTED]');
+      expect(entry.context.nested.endpoint).not.toContain('example.com');
+      expect(entry.context.nested.apiKey).toBe('api_key=[REDACTED]');
+      expect(entry.context.nested.attempt).toBe(3);
+    });
+
+    it('collapses multi-line context values such as component stacks into single lines', async () => {
+      (window as any).__TAURI_INTERNALS__ = { invoke: () => undefined };
+      vi.mocked(checkIsTauri).mockReturnValue(true);
+
+      await logger.error('Uncaught application error', {
+        componentStack: 'at Panel\n    at /home/user/app/Panel.tsx:12:3\n    at App',
+      });
+
+      const payload = vi.mocked(logApi.append).mock.calls[0][0];
+      const entry = JSON.parse(payload);
+      expect(entry.context.componentStack).not.toContain('\n');
+      expect(entry.context.componentStack).not.toContain('/home/user');
+    });
+
+    it('replaces an oversized context with a bounded truncated preview', async () => {
+      (window as any).__TAURI_INTERNALS__ = { invoke: () => undefined };
+      vi.mocked(checkIsTauri).mockReturnValue(true);
+
+      const oversized: Record<string, unknown> = {};
+      for (let i = 0; i < 8; i += 1) {
+        oversized[`field${i}`] = 'y'.repeat(1500);
+      }
+
+      await logger.warn('wide context', oversized);
+
+      const payload = vi.mocked(logApi.append).mock.calls[0][0];
+      const entry = JSON.parse(payload);
+      // The raw ~12 KB context must not persist; the preview carries the
+      // explicit truncation marker and stays near the 4 KiB context cap.
+      expect(entry.context.preview).toBeDefined();
+      expect(entry.context.preview.length).toBeLessThanOrEqual(4096);
+      expect(entry.context.preview.endsWith('... [TRUNCATED]')).toBe(true);
+      expect(JSON.stringify(entry.context).length).toBeLessThan(4200);
+    });
+
+    it('keeps within-cap contexts as the redacted object without a preview wrapper', async () => {
+      (window as any).__TAURI_INTERNALS__ = { invoke: () => undefined };
+      vi.mocked(checkIsTauri).mockReturnValue(true);
+
+      await logger.info('small context', { id: 'conv-1', label: 'ok /home/user/small.md' });
+
+      const payload = vi.mocked(logApi.append).mock.calls[0][0];
+      const entry = JSON.parse(payload);
+      expect(entry.context).toEqual({ id: 'conv-1', label: 'ok [PATH REDACTED]' });
+    });
+  });
+
   describe('convenience methods', () => {
     it('info should call log with info level', async () => {
       expect(() => logger.info('info message')).not.toThrow();

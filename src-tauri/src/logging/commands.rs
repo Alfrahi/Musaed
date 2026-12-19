@@ -121,8 +121,11 @@ pub async fn cmd_logs_clear<R: tauri::Runtime>(
 
     let _ = tokio::task::spawn_blocking(move || match super::logger::get_log_path(&app) {
         Ok(path) => {
-            if path.exists() {
-                let _ = std::fs::write(&path, b"");
+            // Clears the primary plus every rotated backup; a clear that
+            // leaves `musaed.log.1..3` on disk would keep the cleared
+            // content readable in the backups.
+            if let Err(e) = super::logger::clear_log_files(&path) {
+                tracing::error!("Failed to clear log files: {}", e);
             }
         }
         Err(e) => tracing::error!("Failed to resolve log path: {}", e),

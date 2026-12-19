@@ -13,6 +13,7 @@ use crate::logging::LogLevel;
 use crate::payloads::{ApiResponse, BackendError};
 use chrono::Utc;
 use serde_json::Value;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------
@@ -71,22 +72,39 @@ fn validate_trace_input(input: &TraceEntryInput) -> Result<(), String> {
                 ctx.len()
             ));
         }
-        // each context value length
-        for (key, value) in ctx {
+        // context key length (values are bounded by serialized length in
+        // `bound_context_values`, for every JSON kind)
+        for key in ctx.keys() {
             if !validate_length(key, 1, MAX_FEATURE_NAME_LEN) {
                 return Err(format!("context key '{}' exceeds length limit", key));
-            }
-            if let Value::String(s) = value {
-                if s.len() > MAX_TRACE_CONTEXT_VALUE_LEN {
-                    return Err(format!(
-                        "context value for '{}' exceeds {} chars",
-                        key, MAX_TRACE_CONTEXT_VALUE_LEN
-                    ));
-                }
             }
         }
     }
     Ok(())
+}
+
+/// Placeholder swapped in for any context value whose serialized form exceeds
+/// [`MAX_TRACE_CONTEXT_VALUE_LEN`]. The placeholder itself is short, so the
+/// replacement cannot reopen the size hole it closes.
+const CONTEXT_VALUE_TRUNCATED: &str = "[CONTEXT TRUNCATED]";
+
+/// Bounds every context value by its **serialized** length, for every JSON
+/// kind. A cap on strings alone is not a cap: nested objects and arrays
+/// serialize verbatim into the log line, so their full serialized form must
+/// respect the same bound. Oversized values are replaced with a short
+/// placeholder instead of failing the whole record — one oversized field
+/// must not suppress the rest of the diagnostic entry. (A value that cannot
+/// serialize at all has no bounded form and is replaced the same way.)
+fn bound_context_values(context: &mut HashMap<String, Value>) {
+    for value in context.values_mut() {
+        let serialized_len = match serde_json::to_string(value) {
+            Ok(serialized) => serialized.len(),
+            Err(_) => MAX_TRACE_CONTEXT_VALUE_LEN + 1,
+        };
+        if serialized_len > MAX_TRACE_CONTEXT_VALUE_LEN {
+            *value = Value::String(CONTEXT_VALUE_TRUNCATED.to_string());
+        }
+    }
 }
 
 /// Emits a trace entry to the logging channel (used by all command‑related operations).
@@ -132,7 +150,7 @@ pub fn emit_trace(entry: TraceEntry) {
 // ---------------------------------------------------------------------
 
 /// Append a structured trace entry (frontend entry point).
-pub async fn append(input: TraceEntryInput) -> ApiResponse<()> {
+pub async fn append(mut input: TraceEntryInput) -> ApiResponse<()> {
     // Validate input first
     if let Err(e) = validate_trace_input(&input) {
         return ApiResponse {
@@ -140,6 +158,13 @@ pub async fn append(input: TraceEntryInput) -> ApiResponse<()> {
             data: None,
             error: Some(BackendError::new(error_codes::VALIDATION_ERROR, e)),
         };
+    }
+
+    // Enforce the per-value serialized bound on every JSON kind before the
+    // entry is shaped; the shape checks above (field count, key lengths)
+    // still ran against the original input.
+    if let Some(context) = input.context.as_mut() {
+        bound_context_values(context);
     }
 
     // Ensure we have a span_id (generate if missing)
@@ -214,5 +239,108 @@ mod tests {
         assert!(validate_trace_input(&trace_input(valid_trace_id())).is_ok());
         assert!(validate_trace_input(&trace_input("not-a-uuid".to_string())).is_err());
         assert!(validate_trace_input(&trace_input(String::new())).is_err());
+    }
+
+    #[test]
+    fn context_bound_replaces_oversized_values_of_every_json_kind() {
+        let mut context: HashMap<String, Value> = HashMap::new();
+        context.insert(
+            "long_string".to_string(),
+            Value::String("x".repeat(MAX_TRACE_CONTEXT_VALUE_LEN + 100)),
+        );
+        context.insert(
+            "nested_object".to_string(),
+            serde_json::json!({ "body": "z".repeat(MAX_TRACE_CONTEXT_VALUE_LEN) }),
+        );
+        context.insert(
+            "nested_array".to_string(),
+            serde_json::json!(["y".repeat(1200), "y".repeat(1200)]),
+        );
+        context.insert(
+            "small_object".to_string(),
+            serde_json::json!({ "id": "abc" }),
+        );
+        context.insert("number".to_string(), serde_json::json!(12345));
+        context.insert("bool".to_string(), serde_json::json!(true));
+        context.insert("nothing".to_string(), Value::Null);
+
+        bound_context_values(&mut context);
+
+        let placeholder = Value::String(CONTEXT_VALUE_TRUNCATED.to_string());
+        assert_eq!(context["long_string"], placeholder);
+        assert_eq!(context["nested_object"], placeholder);
+        assert_eq!(context["nested_array"], placeholder);
+        // Every kind that serializes within the bound passes through
+        // unchanged, so diagnostics keep their payload.
+        assert_eq!(context["small_object"], serde_json::json!({ "id": "abc" }));
+        assert_eq!(context["number"], serde_json::json!(12345));
+        assert_eq!(context["bool"], serde_json::json!(true));
+        assert_eq!(context["nothing"], Value::Null);
+    }
+
+    #[test]
+    fn context_bound_measures_serialized_length_including_wrappers() {
+        let mut context: HashMap<String, Value> = HashMap::new();
+        // 2046 payload characters serialize to exactly 2048 bytes with the
+        // surrounding quotes — within the bound.
+        context.insert(
+            "at_bound".to_string(),
+            Value::String("a".repeat(MAX_TRACE_CONTEXT_VALUE_LEN - 2)),
+        );
+        // One more character serializes to 2049 bytes — over the bound.
+        context.insert(
+            "over_bound".to_string(),
+            Value::String("b".repeat(MAX_TRACE_CONTEXT_VALUE_LEN - 1)),
+        );
+
+        bound_context_values(&mut context);
+
+        assert_eq!(
+            context["at_bound"],
+            Value::String("a".repeat(MAX_TRACE_CONTEXT_VALUE_LEN - 2))
+        );
+        assert_eq!(
+            context["over_bound"],
+            Value::String(CONTEXT_VALUE_TRUNCATED.to_string())
+        );
+    }
+
+    #[test]
+    fn context_field_count_and_key_limits_still_reject_oversized_shapes() {
+        let mut input = trace_input(valid_trace_id());
+        let mut context: HashMap<String, Value> = HashMap::new();
+        for i in 0..=MAX_TRACE_CONTEXT_FIELDS {
+            context.insert(format!("key{i}"), Value::Null);
+        }
+        input.context = Some(context);
+        assert!(validate_trace_input(&input).is_err());
+
+        let mut input = trace_input(valid_trace_id());
+        let mut context: HashMap<String, Value> = HashMap::new();
+        context.insert(
+            "k".repeat(MAX_FEATURE_NAME_LEN + 1),
+            Value::String("v".to_string()),
+        );
+        input.context = Some(context);
+        assert!(validate_trace_input(&input).is_err());
+    }
+
+    #[test]
+    fn append_accepts_a_record_whose_oversized_nested_context_gets_bounded() {
+        let mut input = trace_input(valid_trace_id());
+        input.context = Some(HashMap::from([(
+            "nested".to_string(),
+            serde_json::json!({ "blob": "q".repeat(MAX_TRACE_CONTEXT_VALUE_LEN * 4) }),
+        )]));
+
+        // The oversized field is replaced rather than rejected, so the rest
+        // of the diagnostic record still lands.
+        let response = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime")
+            .block_on(append(input));
+
+        assert!(response.success);
+        assert!(response.error.is_none());
     }
 }
