@@ -6,7 +6,10 @@ use crate::generated_validation::{
     MAX_ACTION_NAME_LEN, MAX_FEATURE_NAME_LEN, MAX_TRACE_CONTEXT_FIELDS,
     MAX_TRACE_CONTEXT_VALUE_LEN, MAX_TRACE_MESSAGE_LEN,
 };
-use crate::logging::{LogLevel, TraceEntry, TraceEntryInput};
+use crate::logging::{TraceEntry, TraceEntryInput};
+// `LogLevel` is only referenced by the debug console echo and tests.
+#[cfg(any(debug_assertions, test))]
+use crate::logging::LogLevel;
 use crate::payloads::{ApiResponse, BackendError};
 use chrono::Utc;
 use serde_json::Value;
