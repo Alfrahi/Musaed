@@ -2,7 +2,8 @@
 
 import React, { useMemo, useCallback } from 'react';
 import dynamic from 'next/dynamic';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { type ExtraProps } from 'react-markdown';
+import toast from 'react-hot-toast';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeHighlight from 'rehype-highlight';
@@ -13,6 +14,7 @@ import 'highlight.js/styles/github-dark.css';
 import CodeBlock from './CodeBlock';
 import remarkLatexNormalize from '@/features/conversation/utils/remark-latex-normalize';
 import { openerApi } from '@/lib/ipc';
+import { logger } from '@/lib/logger';
 import { resolveAllowedHref } from '@/lib/url-allowlist';
 import { useSettingsStore } from '@/store';
 import { useTranslation } from '@/lib/i18n';
@@ -87,7 +89,16 @@ const useMarkdownComponents = (
           {children}
         </blockquote>
       ),
-      a: ({ href, children, ...props }: React.ComponentPropsWithoutRef<'a'>) => {
+      // react-markdown passes its internal hast `node` object to custom
+      // components (passNode); destructuring it out keeps that metadata off
+      // the rendered DOM element — spreading it would serialize the object
+      // into a `node` attribute.
+      a: ({
+        href,
+        children,
+        node: _node,
+        ...props
+      }: React.ComponentPropsWithoutRef<'a'> & ExtraProps) => {
         const safeHref = resolveAllowedHref(href);
         if (!safeHref) {
           return (
@@ -112,7 +123,13 @@ const useMarkdownComponents = (
           </a>
         );
       },
-      code: ({ className, children, ...props }: React.HTMLAttributes<HTMLElement>) => {
+      // Same hast-node exclusion as the link renderer above.
+      code: ({
+        className,
+        children,
+        node: _node,
+        ...props
+      }: React.HTMLAttributes<HTMLElement> & ExtraProps) => {
         const match = /language-(\w+)/.exec(className || '');
         const language = match ? match[1] : '';
 
@@ -148,9 +165,25 @@ const MarkdownRenderer = ({ content }: MarkdownRendererProps) => {
         return;
       }
       e.preventDefault();
-      await openerApi.openUrl(safeHref);
+      try {
+        // Quiet at the transport layer: the click handler owns the user-facing
+        // outcome, so a refused open is reported once below with the dedicated
+        // message instead of the transport's generic envelope-error toast.
+        const opened = await openerApi.openUrl(safeHref, { quiet: true });
+        // Truthy only when the backend opener actually opened the URL; any
+        // other resolution means the authoritative allowlist (or the missing
+        // opener of a non-Tauri environment) refused it. State that outcome
+        // instead of leaving a clickable-looking dead link.
+        if (!opened) {
+          toast.error(t('error.unsupportedLink'));
+        }
+      } catch (err) {
+        // Transport-level failure (timeout, malformed response): the open did
+        // not happen. Log it so the rejection is never unhandled.
+        logger.error('Failed to open external link:', { error: String(err) });
+      }
     },
-    []
+    [t]
   );
 
   const components = useMarkdownComponents(globalSettings.enableMermaid, handleLinkClick, t);

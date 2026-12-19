@@ -1,9 +1,16 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { mockT } = vi.hoisted(() => ({
+const { mockT, mockToastError } = vi.hoisted(() => ({
   mockT: vi.fn((key: string) => key),
+  mockToastError: vi.fn(),
 }));
+
+vi.mock('react-hot-toast', () => ({
+  default: { error: mockToastError },
+}));
+
+import { openerApi } from '@/lib/ipc';
 
 vi.mock('@/lib/i18n', () => ({
   useTranslation: () => ({
@@ -57,6 +64,7 @@ describe('MarkdownRenderer', () => {
   const mermaidCodeFence = `\`\`\`mermaid\n${mermaidContent}\n\`\`\``;
   const allowedLink = '[Allowed](https://github.com/user/repo)';
   const blockedLink = '[Blocked](javascript:alert(1))';
+  const externalLink = '[External](https://example.com)';
   const gfmTable = '| Header 1 | Header 2 |\n| -------- | -------- |\n| Cell 1 | Cell 2 |';
   const boldItalic = '**Bold** and *italic* text';
   const codeBlock = `\`\`\`js\nconst x = 1;\n\`\`\``;
@@ -117,6 +125,48 @@ describe('MarkdownRenderer', () => {
       expect(screen.getByText('Blocked')).toBeTruthy();
       expect(screen.queryByRole('link', { name: 'Blocked' })).not.toBeInTheDocument();
     });
+  });
+
+  it('keeps react-markdown hast metadata off rendered link and code elements', async () => {
+    const { container } = render(
+      <MarkdownRenderer content={`${externalLink}\n\nUse \`code\` here`} />
+    );
+    const link = await screen.findByRole('link', { name: 'External' });
+    expect(link).not.toHaveAttribute('node');
+    expect(link).not.toHaveProperty('node');
+    const code = container.querySelector('code');
+    expect(code).toBeTruthy();
+    expect(code).not.toHaveAttribute('node');
+    expect(code).not.toHaveProperty('node');
+  });
+
+  it('toasts the unsupported-link message when the opener refuses the clicked link', async () => {
+    vi.mocked(openerApi.openUrl).mockResolvedValue(false);
+    render(<MarkdownRenderer content={externalLink} />);
+    fireEvent.click(await screen.findByRole('link', { name: 'External' }));
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledWith('error.unsupportedLink');
+    });
+    expect(openerApi.openUrl).toHaveBeenCalledWith('https://example.com/', { quiet: true });
+  });
+
+  it('toasts the unsupported-link message when no opener result comes back', async () => {
+    vi.mocked(openerApi.openUrl).mockResolvedValue(null);
+    render(<MarkdownRenderer content={externalLink} />);
+    fireEvent.click(await screen.findByRole('link', { name: 'External' }));
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledWith('error.unsupportedLink');
+    });
+  });
+
+  it('does not toast when the opener opens the clicked link', async () => {
+    vi.mocked(openerApi.openUrl).mockResolvedValue(true);
+    render(<MarkdownRenderer content={externalLink} />);
+    fireEvent.click(await screen.findByRole('link', { name: 'External' }));
+    await waitFor(() => {
+      expect(openerApi.openUrl).toHaveBeenCalledWith('https://example.com/', { quiet: true });
+    });
+    expect(mockToastError).not.toHaveBeenCalled();
   });
 
   it('renders GFM tables', async () => {
