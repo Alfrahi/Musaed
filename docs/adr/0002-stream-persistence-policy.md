@@ -73,6 +73,65 @@ Properties of the policy:
   completed message. Documented deliberately; changing it would be a schema
   change, not a policy tweak.
 
+## Quit-time behavior and durability ceiling
+
+The policy above covers every terminal state the stream lifecycle observes
+while the app is running. Quitting the application is not one of those
+states: the in-flight partial reply lives in the webview's in-memory stores,
+terminal-state persistence runs in the frontend coordinator, and process exit
+does not run the frontend teardown hooks (the unmount-time stream abort
+relies on React effect cleanup, which a process exit does not reach).
+Quitting the app — the tray menu's Quit item, or the native application
+menu's quit entry — while a stream is active therefore discards that stream's
+in-flight partial reply. Content already persisted (completed turns, partials
+persisted at an earlier stop or error) survives, and the close-to-tray path —
+the default window-close behavior — is unaffected because it never exits the
+process.
+
+Preserving partials across quit was evaluated as a three-way decision:
+
+- **Signal the webview on the exit request and let it tear down.** Rust would
+  emit a lifecycle event from `RunEvent::ExitRequested` and a frontend
+  listener registered at app start would run the same idempotent teardown the
+  stop button uses. Rejected: the flush window is structurally zero, not
+  merely short. An exit request reaches the event loop, which delivers the
+  exit-requested event to the run callback while the windows are still intact
+  and, unless that callback vetoes it, sets a sticky exit flag in the same
+  event-loop turn. Reaching the webview requires evaluating JavaScript inside
+  it, which is asynchronous and needs subsequent event-loop iterations that
+  never run once the exit flag is set — the evaluation is at best queued and
+  the listener never executes. The teardown is also only the first hop of a
+  fire-and-forget chain (webview invoke → IPC → write batcher → SQLite
+  commit) spanning further iterations, so even a delivered signal could not
+  promise durability within the exit turn. Shipping the signal would
+  advertise persistence that does not happen.
+- **Veto the exit and hold it for a bounded flush window.** Tauri 2 honors an
+  exit-request veto for a programmatic exit, so the app could emit the
+  signal, hold exit for a bounded window while the webview flushes, and exit
+  unconditionally afterwards. The append write is fast enough to fit such a
+  window: idle appends flush immediately (channel → blocking task → one
+  transaction). Viable, but not selected for this iteration — it introduces a
+  deferred-exit mechanism with its own failure modes (added quit latency
+  whenever tasks are active, an unresponsive webview, re-entrancy around the
+  event loop) to protect content that is bounded to the partials of the
+  streams active at the moment of quit, while completed turns are already on
+  disk.
+- **Document the limitation.** Selected: the quit path deliberately discards
+  in-flight partials, and this ADR states that openly instead of shipping a
+  mechanism whose flush cannot be delivered.
+
+Durability ceiling, stated honestly: partial-reply persistence is guaranteed
+only for terminal states the running app observes (`complete`, `abort`,
+`error`). On the quit path nothing flushes at all, and under forced
+termination — a crash, OS logout, power loss, or a process kill — no exit
+event fires either. Even the veto-and-hold variant above would remain
+best-effort: it cannot rescue an unresponsive webview, and its bounded window
+carries no durability acknowledgment. If quit-time preservation is ever
+required, the veto-and-hold variant is the mechanism to build; a signal-only
+variant is insufficient by construction. Closing the window to the tray (the
+default) remains the supported way to keep a stream running while stepping
+away.
+
 ## Migration and rollback considerations
 
 No schema or API change: the policy reuses the existing append upsert and

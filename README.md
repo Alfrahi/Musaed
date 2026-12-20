@@ -18,6 +18,7 @@ A privacy-first, fully offline native desktop AI assistant built on **Tauri 2**,
 
 - **Local AI & Real-Time Chat Engine**:
   - Streaming chat completions directly from local Ollama instances with backpressure control and stream cancellation.
+  - Partial-reply preservation: stopping a stream or letting it fail keeps the text generated so far. Quitting the app while a stream is still active discards that stream's in-flight partial (closing the window to the tray keeps the stream running).
   - Multi-turn conversation sessions with automatic title generation from message context.
   - Rich Markdown & media rendering: LaTeX formulas via KaTeX, dynamic diagrams via Mermaid, syntax-highlighted code blocks with copy-to-clipboard, and collapsible reasoning blocks for thinking models.
   - Message list virtualization powered by `react-virtuoso` for smooth scrolling in long conversations.
