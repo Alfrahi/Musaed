@@ -31,7 +31,7 @@ export const CitationChip = ({ source, onOpen, t }: CitationChipProps) => {
         <span className="block truncate font-medium">
           {source.filePath}
           <span className="text-muted-foreground ms-1 font-normal">
-            (lines {source.startLine}–{source.endLine})
+            {t('rag.lineRange', { start: source.startLine, end: source.endLine })}
           </span>
         </span>
         {source.language && (

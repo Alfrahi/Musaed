@@ -212,6 +212,7 @@
     "indexSummarySkipped": "{count} file(s) skipped (non-UTF-8 or unreadable)",
     "chunks": "{count, plural, =0 {No chunks} one {1 chunk} other {# chunks}}",
     "sourceReferenceCount": "{count, plural, one {# source file referenced} other {# source files referenced}}",
+    "lineRange": "(lines {start}–{end})",
     "chunksForFile": "Chunks for:",
     "noChunksForFile": "No chunks found for this file.",
     "searchResultCount": "{count, plural, one {{count}} result found other {{count}} results found}",

@@ -46,7 +46,7 @@
     "older": "محادثات أقدم"
   },
   "chat": {
-    "welcome": "مرحباً بك في مُساعد",
+    "welcome": "مرحباً بك في {appName}",
     "selectConversation": "اختر محادثة من القائمة الجانبية أو ابدأ محادثة جديدة للتفاعل مع النماذج المحلية.",
     "onboarding": {
       "noModels": "لا توجد نماذج مثبتة",
@@ -101,7 +101,7 @@
     "tokenContext": {
       "usage": "{used} / {context} وحدة",
       "filling": "نافذة السياق تمتلئ — {used} / {context} وحدة",
-      "nearlyFull": "نافذة السياق شارفت على الامتلاء؛ قد يتم اقتطاع الرسائل القديمة."
+      "nearlyFull": "نافذة السياق شارفت على الامتلاء؛ قد يتم اقتطاع الرسائل القديمة. ({used} / {context})"
     }
   },
   "settings": {
@@ -212,6 +212,7 @@
     "indexSummarySkipped": "تم تخطي {count} ملف (غير UTF-8 أو غير قابل للقراءة)",
     "chunks": "{count, plural, =0 {لا توجد مقاطع} one {مقطع واحد} two {مقطعان} few {# مقاطع} many {# مقطعاً} other {# مقطع}}",
     "sourceReferenceCount": "{count, plural, =0 {لا توجد مصادر} one {مصدر واحد} two {مصدران} few {# مصادر} many {# مصدراً} other {# مصدر}}",
+    "lineRange": "(الأسطر {start}–{end})",
     "chunksForFile": "المقاطع الخاصة بالملف:",
     "noChunksForFile": "لم يتم العثور على مقاطع لهذا الملف.",
     "searchResultCount": "{count, plural, =0 {لا توجد نتائج} one {نتيجة واحدة} two {نتيجتان} few {# نتائج} many {# نتيجة} other {# نتيجة}}",
