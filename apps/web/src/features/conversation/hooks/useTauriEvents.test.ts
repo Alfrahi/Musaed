@@ -241,6 +241,64 @@ describe('useTauriEvents', () => {
       expect(mockAppendTokenBulk).toHaveBeenCalledWith('conv-2', 'B', 'req-2');
     });
 
+    it('buffers tokens per request id — two streams on one conversation flush as separate batches', () => {
+      // Teardown → new-stream transition inside one rAF window: the store's
+      // gate now registers req-2 for conv-1 while req-1's tokens are still
+      // buffered. Each stream's tokens must flush under their own request id
+      // so only the stale stream's batch is dropped by the store's gate and
+      // the new stream's tokens survive.
+      mockStreamingState.activeStreams = { 'conv-1': 'req-2' };
+
+      vi.mocked(mockAppendTokenBulk).mockClear();
+
+      bufferToken('conv-1', 'stale-', 'req-1');
+      bufferToken('conv-1', 'fresh', 'req-2');
+      bufferToken('conv-1', '-tokens', 'req-1');
+
+      drainPendingTokenBatch();
+
+      expect(mockAppendTokenBulk).toHaveBeenCalledTimes(2);
+      expect(mockAppendTokenBulk).toHaveBeenCalledWith('conv-1', 'stale--tokens', 'req-1');
+      expect(mockAppendTokenBulk).toHaveBeenCalledWith('conv-1', 'fresh', 'req-2');
+    });
+
+    it('still coalesces consecutive tokens of one stream into a single batch', () => {
+      // Partitioning by request id must not fragment the coalescing that
+      // caps store mutations at ~60/sec: one stream → one batch.
+      mockStreamingState.activeStreams = { 'conv-1': 'req-1' };
+
+      vi.mocked(mockAppendTokenBulk).mockClear();
+
+      bufferToken('conv-1', 'Hel', 'req-1');
+      bufferToken('conv-1', 'lo ', 'req-1');
+      bufferToken('conv-1', 'world', 'req-1');
+
+      drainPendingTokenBatch();
+
+      expect(mockAppendTokenBulk).toHaveBeenCalledTimes(1);
+      expect(mockAppendTokenBulk).toHaveBeenCalledWith('conv-1', 'Hello world', 'req-1');
+    });
+
+    it('drainPendingTokenBatch flushes every request id partition synchronously', () => {
+      mockStreamingState.activeStreams = { 'conv-1': 'req-1', 'conv-2': 'req-2' };
+
+      vi.mocked(mockAppendTokenBulk).mockClear();
+
+      bufferToken('conv-1', 'a1', 'req-1');
+      bufferToken('conv-2', 'b1', 'req-2');
+      bufferToken('conv-1', 'a2', 'req-1');
+      bufferToken('conv-2', 'b2', 'req-3');
+
+      drainPendingTokenBatch();
+
+      // conv-1's two req-1 tokens coalesce into one batch; conv-2 has one
+      // batch per request id. Three batches total, each under its own id.
+      expect(mockAppendTokenBulk).toHaveBeenCalledTimes(3);
+      expect(mockAppendTokenBulk).toHaveBeenCalledWith('conv-1', 'a1a2', 'req-1');
+      expect(mockAppendTokenBulk).toHaveBeenCalledWith('conv-2', 'b1', 'req-2');
+      expect(mockAppendTokenBulk).toHaveBeenCalledWith('conv-2', 'b2', 'req-3');
+    });
+
     it('drainPendingTokenBatch flushes buffered tokens synchronously without waiting for rAF', () => {
       // Use the coalescer directly (not via the Tauri event handler) to
       // verify the drain function. We need an active stream so the handler
