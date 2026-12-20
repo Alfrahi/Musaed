@@ -369,6 +369,15 @@ pub struct ConfigChunker;
 
 impl Chunker for ConfigChunker {
     fn chunk(&self, content: &str, file_path: &str) -> Vec<RawChunk> {
+        // Whitespace-only config files carry nothing indexable. They pass
+        // discovery's zero-byte skip (a lone newline still has size 1), so
+        // without this guard the file becomes one whitespace chunk that is
+        // embedded, stored, and searchable. A BOM counts as content: U+FEFF
+        // is not whitespace, so a BOM-prefixed file still chunks.
+        if content.trim().is_empty() {
+            return Vec::new();
+        }
+
         let lines: Vec<&str> = content.lines().collect();
 
         // Small files: keep whole
@@ -542,16 +551,34 @@ impl Chunker for TextChunker {
                 let break_point = find_sentence_break(&current);
                 if break_point >= MIN_CHUNK_BYTES {
                     let (before, after) = current.split_at(break_point);
+                    // The retained tail is a slice of the accumulated buffer,
+                    // so it continues a line already inside the buffer — not
+                    // the line about to be appended. The buffer holds whole
+                    // `lines()` entries joined with '\n' (`lines()` strips a
+                    // trailing '\r' and reassembly appends '\n', so '\r' and
+                    // unicode separators never appear as line breaks here);
+                    // counting the newlines in the discarded prefix therefore
+                    // names the exact line the tail continues, whatever split
+                    // kind fired.
+                    let break_line = start_line + before.matches('\n').count();
                     chunks.push(RawChunk {
                         content: before.to_string(),
                         chunk_type: ChunkType::Text,
                         language: None,
                         start_line,
-                        end_line: line_num - 1,
+                        // The split piece ends where its own content ends: a
+                        // mid-line break keeps its last character on the line
+                        // the tail continues, while a break that kept the
+                        // terminating newline ends on the previous line.
+                        end_line: if before.ends_with('\n') {
+                            break_line - 1
+                        } else {
+                            break_line
+                        },
                         metadata: serde_json::json!({ "wordCount": before.split_whitespace().count() }),
                     });
                     current = after.to_string();
-                    start_line = line_num;
+                    start_line = break_line;
                 } else {
                     // The whole accumulated text is emitted, so its word
                     // count is the real one, not a placeholder.
@@ -1086,6 +1113,37 @@ Content under another section.
         let content = "";
         let chunker = ConfigChunker;
         let chunks = chunker.chunk(content, "empty.json");
+        assert!(
+            chunks.is_empty(),
+            "an empty config file carries nothing indexable"
+        );
+    }
+
+    #[test]
+    fn test_config_chunker_whitespace_only() {
+        // A whitespace-only file passes discovery's zero-byte skip (a lone
+        // newline still has size 1) but holds nothing indexable: no chunk may
+        // be emitted for it, whatever the whitespace kind and whatever its
+        // size (the guard must precede the large-file split path too).
+        let chunker = ConfigChunker;
+        let oversized = format!(" \n{}\n{}", " ".repeat(1000), "\t".repeat(1500));
+        assert!(oversized.len() > MAX_CHUNK_BYTES);
+        for content in ["\n", " \n\t  \n  ", "\t\t", "   ", oversized.as_str()] {
+            for name in ["blank.json", "blank.yaml"] {
+                assert!(
+                    chunker.chunk(content, name).is_empty(),
+                    "{name} with content {content:?} must not produce chunks"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_config_chunker_bom_is_content() {
+        // A BOM is not whitespace: a BOM-prefixed file still produces its
+        // chunk instead of being skipped.
+        let chunker = ConfigChunker;
+        let chunks = chunker.chunk("\u{FEFF}\n", "bom.json");
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].chunk_type, ChunkType::Config);
     }
@@ -1492,6 +1550,70 @@ class Foo:
             chunks[0].metadata.get("wordCount"),
             Some(&serde_json::json!(2))
         );
+    }
+
+    #[test]
+    fn test_text_chunker_split_tail_keeps_its_true_start_line() {
+        // Line 1 holds no break candidates; line 2 carries the only sentence
+        // break, and lines 3..9 push the buffer past the limit so the split
+        // fires while line 10 is being appended. The retained tail is the
+        // rest of line 2 plus lines 3..10, so the second chunk must start on
+        // line 2 — the line it actually continues — not on line 10.
+        let mut content = String::new();
+        content.push_str(&format!("{}\n", "a".repeat(200)));
+        content.push_str(&format!("Second line breaks here. {}\n", "b".repeat(175)));
+        for _ in 0..7 {
+            content.push_str(&format!("{}\n", "c".repeat(200)));
+        }
+        content.push_str(&format!("{}\n", "d".repeat(191)));
+        assert_eq!(content.len(), 2001, "fixture must cross the chunk limit");
+
+        let chunks = TextChunker.chunk(&content, "drift.txt");
+        assert_eq!(chunks.len(), 2, "fixture must produce exactly one split");
+        assert_eq!(chunks[0].start_line, 1);
+        assert_eq!(
+            chunks[0].end_line, 2,
+            "the first piece ends on the line holding its last character"
+        );
+        assert_eq!(
+            chunks[1].start_line, 2,
+            "the tail continues line 2, where the break sits"
+        );
+        assert_eq!(chunks[1].end_line, 10);
+        let tail_first_line = chunks[1].content.lines().next().unwrap_or_default();
+        assert!(
+            tail_first_line.starts_with(' ') && tail_first_line.contains("bbbb"),
+            "the tail must begin with line 2's remainder, got {tail_first_line:?}"
+        );
+
+        let reconstructed: String = chunks.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(reconstructed, content, "chunking must not lose characters");
+    }
+
+    #[test]
+    fn test_text_chunker_line_break_split_ends_before_the_newline_it_swallowed() {
+        // No sentence punctuation anywhere: the split falls back to the last
+        // newline inside the search window. The piece keeps that newline, so
+        // it must end on the line the newline terminates (not on the buffer's
+        // last line), and the tail must start on the following line.
+        let mut content = String::new();
+        for _ in 0..9 {
+            content.push_str(&format!("{}\n", "w".repeat(150)));
+        }
+        content.push_str(&format!("{}\n", "x".repeat(650)));
+
+        let chunks = TextChunker.chunk(&content, "newline-split.txt");
+        assert_eq!(chunks.len(), 2, "fixture must produce exactly one split");
+        assert_eq!(chunks[0].start_line, 1);
+        assert_eq!(
+            chunks[0].end_line, 4,
+            "the piece ends on the line its trailing newline terminates"
+        );
+        assert_eq!(chunks[1].start_line, 5, "the tail starts on the next line");
+        assert_eq!(chunks[1].end_line, 10);
+
+        let reconstructed: String = chunks.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(reconstructed, content, "chunking must not lose characters");
     }
 
     #[test]

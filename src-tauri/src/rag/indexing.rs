@@ -8,7 +8,7 @@
 use crate::rag::chunker::chunk_content;
 use crate::rag::embedder::OllamaEmbedder;
 use crate::rag::error::{RagError, RagResult};
-use crate::rag::ignore::{discover_files, DiscoveredFile, DiscoveryOutcome};
+use crate::rag::ignore::{discover_files, DiscoveryOutcome};
 use crate::rag::store::connection::MAX_EMBEDDING_DIMENSION;
 use crate::rag::store::RagStore;
 use crate::rag::types::{FileRecord, IndexPhase, IndexProgress, ProjectStatus, RawChunk};
@@ -243,8 +243,8 @@ async fn run_pipeline<R: tauri::Runtime>(ctx: PhaseContext<'_, R>) -> RagResult<
         skipped_read_failed: diff.skipped_read_failed,
         skipped_non_utf8: chunked.skipped_non_utf8,
     };
-    phase_store(&ctx, &discovered.files, &chunked, &embedded).await?;
-    phase_complete(&ctx, &discovered.files, chunked.total_chunks, summary).await?;
+    phase_store(&ctx, &chunked, &embedded).await?;
+    phase_complete(&ctx, chunked.total_chunks, summary).await?;
 
     Ok(())
 }
@@ -804,7 +804,6 @@ async fn phase_embed<R: tauri::Runtime>(
 /// foreign space.
 async fn phase_store<R: tauri::Runtime>(
     ctx: &PhaseContext<'_, R>,
-    discovered: &[DiscoveredFile],
     chunked: &ChunkOutput,
     embedded: &EmbedOutput,
 ) -> RagResult<()> {
@@ -927,11 +926,15 @@ async fn phase_store<R: tauri::Runtime>(
     // the latter from a superseded run would misdescribe its corpus.
     {
         let s = ctx.store.write().await;
-        let file_count = discovered.len() as u64;
+        // Persist the aggregate from the store's own post-write state: files
+        // stored by this run plus files left unchanged — the same tracked
+        // count the completion event and the stats command report. The
+        // discovery count would also list files this run skipped as
+        // unreadable or non-UTF-8, overstating the index.
         let stats = s.get_project_stats(ctx.project_id).await?;
         s.update_project_stats(
             ctx.project_id,
-            file_count,
+            stats.file_count,
             stats.chunk_count,
             total_bytes,
             Some(&chrono::Utc::now().to_rfc3339()),
@@ -951,7 +954,6 @@ async fn phase_store<R: tauri::Runtime>(
 /// Mark the project as ready and emit the completion event.
 async fn phase_complete<R: tauri::Runtime>(
     ctx: &PhaseContext<'_, R>,
-    discovered: &[DiscoveredFile],
     total_chunks: usize,
     summary: crate::rag::types::IndexSummary,
 ) -> RagResult<()> {
@@ -988,9 +990,9 @@ async fn phase_complete<R: tauri::Runtime>(
     }
 
     tracing::info!(
-        "Indexing complete for project {}: {} files, {} chunks",
+        "Indexing complete for project {}: {} files tracked, {} chunks",
         ctx.project_id,
-        discovered.len(),
+        file_count,
         total_chunks,
     );
 

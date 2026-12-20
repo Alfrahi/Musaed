@@ -1023,6 +1023,116 @@ async fn test_index_complete_summary_reports_reindex_diff() {
     assert_eq!(s["skippedNonUtf8"].as_u64(), Some(1));
 }
 
+// ==================== 6c. HONEST COMPLETION FILE COUNT ====================
+
+/// The completion aggregate must describe the files the index actually
+/// tracks — files stored by this run plus files left unchanged. Files the
+/// pipeline skipped (here: invalid UTF-8) were never indexed and must not be
+/// counted, while the per-category summary keeps reporting them.
+#[tokio::test]
+async fn test_completion_file_count_tracks_indexed_files_not_discovered() {
+    use tauri::Listener;
+
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "honest-count", &path_str, "test-model", &[]).await;
+
+    // 3 indexable text files + 2 invalid-UTF-8 files. The invalid files pass
+    // discovery's null-byte binary check (no 0x00 byte), so all 5 are
+    // discovered; the chunk phase then skips the 2 as non-UTF-8.
+    create_text_files(tmp.path(), 3, "doc");
+    std::fs::write(tmp.path().join("blob_a.txt"), vec![0xffu8; 64]).expect("write non-utf8 a");
+    std::fs::write(tmp.path().join("blob_b.txt"), vec![0xfeu8; 64]).expect("write non-utf8 b");
+
+    let (server, _mock) = mock_embed_server(768).await;
+    let url = mock_url(&server);
+
+    let app = tauri::test::mock_app();
+    let handle = app.handle().clone();
+    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    handle.listen_any("rag-index-complete", move |event| {
+        let _ = tx.send(serde_json::from_str(event.payload()).unwrap());
+    });
+
+    let run = |handle: &tauri::AppHandle<tauri::test::MockRuntime>| {
+        let store = store.clone();
+        let proj_id = proj_id.clone();
+        let path_str = path_str.clone();
+        let url = url.clone();
+        let handle = handle.clone();
+        async move {
+            index_project(
+                store,
+                IndexOptions {
+                    project_id: &proj_id,
+                    project_path: &path_str,
+                    embedding_model: "test-model",
+                    base_url: &url,
+                    ignore_patterns: &[],
+                    force: false,
+                },
+                Arc::new(CancellationToken::new()),
+                handle,
+            )
+            .await
+        }
+    };
+
+    // First run: 5 files discovered, 3 indexed, 2 skipped as non-UTF-8.
+    let result = run(&handle).await;
+    assert!(result.is_ok(), "first run failed: {:?}", result.err());
+    let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        first["fileCount"], 3,
+        "the completion event must count indexed files, not discovered ones"
+    );
+    assert!(
+        first["chunkCount"].as_u64().unwrap() >= 3,
+        "the 3 indexed files must have produced chunks"
+    );
+    let summary = &first["summary"];
+    assert_eq!(
+        summary["filesAdded"].as_u64(),
+        Some(5),
+        "the summary still reports every candidate the diff queued"
+    );
+    assert_eq!(
+        summary["skippedNonUtf8"].as_u64(),
+        Some(2),
+        "the summary still reports the skipped files"
+    );
+
+    // The persisted project record must agree with the event: 3 tracked
+    // files, not the 5 discovered ones.
+    {
+        let s = store.read().await;
+        let project = s.get_project(&proj_id).await.unwrap().unwrap();
+        assert_eq!(
+            project.file_count, 3,
+            "the persisted project record must count tracked files, not discovered ones"
+        );
+        let stats = s.get_project_stats(&proj_id).await.unwrap();
+        assert_eq!(stats.file_count, 3);
+    }
+
+    // Second run with no changes: the 3 tracked files are unchanged, nothing
+    // new is stored, and the aggregate stays at indexed + unchanged = 3.
+    let result = run(&handle).await;
+    assert!(result.is_ok(), "second run failed: {:?}", result.err());
+    let second = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(second["fileCount"], 3);
+    let summary = &second["summary"];
+    assert_eq!(summary["filesUnchanged"].as_u64(), Some(3));
+    // The skipped files were never persisted, so the diff re-candidates them
+    // as added every run and the chunk phase re-skips them.
+    assert_eq!(summary["filesAdded"].as_u64(), Some(2));
+    assert_eq!(summary["skippedNonUtf8"].as_u64(), Some(2));
+    let s = store.read().await;
+    let project = s.get_project(&proj_id).await.unwrap().unwrap();
+    assert_eq!(project.file_count, 3);
+}
+
 // ==================== 7. MODEL CHANGE RESETS INDEX ====================
 
 #[tokio::test]
