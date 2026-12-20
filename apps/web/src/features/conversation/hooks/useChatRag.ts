@@ -2,6 +2,8 @@
 
 import { useCallback } from 'react';
 import { useRagAssembleContext } from '@/features/rag';
+import { useRagStore } from '@/store/rag-store';
+import { logger } from '@/lib/logger';
 
 /** RAG source citation shape stored on an assistant message. */
 export type ChatRagSource = {
@@ -36,11 +38,24 @@ export function useChatRag(): {
 
   const assembleChatRag = useCallback(
     async (query: string, maxChars?: number): Promise<ChatRagResult> => {
-      const ragResult = await assembleContext(query, maxChars);
-      if (!ragResult) {
+      const assembly = await assembleContext(query, maxChars);
+      if (!assembly) {
         return { ragSources: undefined, assembledContext: undefined, ragTokenCount: 0 };
       }
-      const ragSources = ragResult.citations.map((s) => ({
+      // Compare the producing project against the active project read from
+      // the store NOW, after the await: this closure's captured value is the
+      // one from the render that started the request and would miss a switch
+      // made while it was in flight. A switch mid-request yields no RAG
+      // context for this turn rather than the previous project's citations.
+      const activeProjectId = useRagStore.getState().activeProjectId;
+      if (activeProjectId !== assembly.projectId) {
+        logger.debug('Discarding RAG context assembled for a different project', {
+          assembledFor: assembly.projectId,
+          activeProjectId,
+        });
+        return { ragSources: undefined, assembledContext: undefined, ragTokenCount: 0 };
+      }
+      const ragSources = assembly.result.citations.map((s) => ({
         filePath: s.filePath,
         startLine: s.startLine,
         endLine: s.endLine,
@@ -48,8 +63,8 @@ export function useChatRag(): {
       }));
       return {
         ragSources,
-        assembledContext: ragResult.assembledContext || undefined,
-        ragTokenCount: ragResult.tokenCount,
+        assembledContext: assembly.result.assembledContext || undefined,
+        ragTokenCount: assembly.result.tokenCount,
       };
     },
     [assembleContext]

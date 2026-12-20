@@ -296,6 +296,7 @@ pub async fn start_indexing<'a, R: Runtime>(req: IndexRequest<'a, R>) -> ApiResp
                         current: 0,
                         total: 0,
                         message: "Indexing ended unexpectedly. Retry indexing.".to_string(),
+                        retry_attempt: 0,
                     },
                 );
                 let index_event = IndexError {
@@ -380,7 +381,10 @@ async fn run_indexing<R: Runtime>(run: IndexRunRequest<R>) -> ApiResponse<bool> 
                 project_id,
                 last_error
             );
-            // Emit a retry progress event so the frontend can show status
+            // Emit a retry progress event so the frontend can show status.
+            // The attempt is carried in the explicit `retryAttempt` field
+            // (not inferred from `current`/`total`) so retry detection never
+            // depends on a phase-progress constant.
             let _ = app_handle.emit(
                 crate::shared::EVENT_RAG_INDEX_PROGRESS,
                 &crate::rag::types::IndexProgress {
@@ -392,6 +396,7 @@ async fn run_indexing<R: Runtime>(run: IndexRunRequest<R>) -> ApiResponse<bool> 
                         "Retrying indexing (attempt {}/{})...",
                         attempt, INDEX_MAX_RETRIES
                     ),
+                    retry_attempt: attempt as usize,
                 },
             );
             // Exponential backoff with jitter. The wait must observe

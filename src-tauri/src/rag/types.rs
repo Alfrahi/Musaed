@@ -53,6 +53,13 @@ pub struct IndexProgress {
     pub current: usize,
     pub total: usize,
     pub message: String,
+    /// Explicit retry signal so the frontend never has to infer a retry from
+    /// `current`/`total` (which carry phase progress, not attempt state):
+    /// 0 = a fresh run, >0 = the attempt number of the retry that emitted
+    /// this event. Every emission site sets it; `default` keeps payloads
+    /// from an older binary parseable (they read as fresh runs).
+    #[serde(default)]
+    pub retry_attempt: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -276,6 +283,35 @@ mod tests {
         assert!(json.contains("\"embeddingChunks\""));
         let back: IndexPhase = serde_json::from_str(&json).unwrap();
         assert_eq!(back, IndexPhase::EmbeddingChunks);
+    }
+
+    #[test]
+    fn index_progress_serializes_the_camel_case_retry_attempt() {
+        let progress = IndexProgress {
+            project_id: "p".to_string(),
+            phase: IndexPhase::DiscoveringFiles,
+            current: 2,
+            total: 3,
+            message: "Retrying indexing (attempt 2/3)...".to_string(),
+            retry_attempt: 2,
+        };
+        let json = serde_json::to_string(&progress).unwrap();
+        assert!(json.contains("\"retryAttempt\":2"));
+        let back: IndexProgress = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.retry_attempt, 2);
+    }
+
+    #[test]
+    fn index_progress_without_the_retry_attempt_field_parses_as_a_fresh_run() {
+        let legacy = serde_json::json!({
+            "projectId": "p",
+            "phase": "discoveringFiles",
+            "current": 2,
+            "total": 3,
+            "message": "Retrying indexing (attempt 2/3)..."
+        });
+        let parsed: IndexProgress = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.retry_attempt, 0);
     }
 
     #[test]

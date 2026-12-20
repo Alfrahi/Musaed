@@ -1016,6 +1016,9 @@ fn emit_progress<R: tauri::Runtime>(
         current,
         total,
         message,
+        // Pipeline emissions always describe the current attempt; the retry
+        // signal itself is owned by the service-level retry loop.
+        retry_attempt: 0,
     };
 
     if let Err(e) = app_handle.emit(crate::shared::EVENT_RAG_INDEX_PROGRESS, &progress) {

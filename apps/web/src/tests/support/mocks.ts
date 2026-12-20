@@ -132,7 +132,8 @@ export const mockStores = {
     getState: vi.fn(),
   },
   ragStore: {
-    activeProjectId: null,
+    // Widened so tests can simulate switching the active project.
+    activeProjectId: null as string | null,
     projects: {},
     getState: vi.fn(),
   },
@@ -176,11 +177,19 @@ const mockStoreHooks = {
   useSettingsStore: Object.assign(mockUseSettingsStore, {
     getState: () => mockStores.settingsStore,
   }),
-  useRagStore: vi.fn(() => ({
-    ...mockStores.ragStore,
-    activeProjectId: mockStores.ragStore.activeProjectId,
-    projects: mockStores.ragStore.projects,
-  })),
+  useRagStore: Object.assign(
+    vi.fn(() => ({
+      ...mockStores.ragStore,
+      activeProjectId: mockStores.ragStore.activeProjectId,
+      projects: mockStores.ragStore.projects,
+    })),
+    {
+      // Attached so hooks that read the active project imperatively (e.g.
+      // the post-await project check in useChatRag) resolve against the same
+      // mutable state the tests manipulate.
+      getState: () => mockStores.ragStore,
+    }
+  ),
   useUpdateConversation: vi.fn(() => mockStores.conversationStore.updateConversation),
   useBatchUpdate: vi.fn(() => mockStores.conversationStore.batchUpdate),
   useCurrentConversationId: vi.fn(() => mockStores.conversationStore.currentConversationId),
@@ -204,6 +213,9 @@ export const mockUtils = {
   persistMessage: vi.fn(),
   logger: {
     error: vi.fn(),
+    warn: vi.fn(),
+    info: vi.fn(),
+    debug: vi.fn(),
   },
 };
 

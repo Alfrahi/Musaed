@@ -25,6 +25,7 @@ const progress: IndexProgress = {
   current: 3,
   total: 8,
   message: 'Embedding batch 1/2',
+  retryAttempt: 0,
 };
 
 describe('rag-store indexing progress', () => {

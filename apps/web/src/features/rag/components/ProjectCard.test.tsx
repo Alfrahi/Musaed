@@ -252,6 +252,7 @@ describe('ProjectCard', () => {
       current: 12,
       total: 20,
       message: 'Embedding batch 1/2',
+      retryAttempt: 0,
     };
 
     it('renders progress fed by the shared rag-store listener', () => {

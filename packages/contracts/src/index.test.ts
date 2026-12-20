@@ -12,6 +12,7 @@ import {
   findThinkingTags,
   PullErrorSchema,
   ModelValidationSchema,
+  IndexProgressSchema,
   REDACTED_THINKING_TAG_START,
   REDACTED_THINKING_TAG_END,
   THINK_TAG_START,
@@ -635,5 +636,36 @@ describe('Contracts: stripThinkingBlocks parity', () => {
 
   it.each(cases)('%s', (_description, input, expected) => {
     expect(stripThinkingBlocks(input)).toBe(expected);
+  });
+});
+
+describe('Contracts: IndexProgress schema', () => {
+  it('parses a progress event carrying an explicit retry attempt', () => {
+    const parsed = IndexProgressSchema.safeParse({
+      projectId: 'proj-1',
+      phase: 'discoveringFiles',
+      current: 2,
+      total: 3,
+      message: 'Retrying indexing (attempt 2/3)...',
+      retryAttempt: 2,
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.retryAttempt).toBe(2);
+    }
+  });
+
+  it('defaults the retry attempt to 0 when the field is absent', () => {
+    const parsed = IndexProgressSchema.safeParse({
+      projectId: 'proj-1',
+      phase: 'discoveringFiles',
+      current: 0,
+      total: 1,
+      message: 'Discovering files...',
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.retryAttempt).toBe(0);
+    }
   });
 });

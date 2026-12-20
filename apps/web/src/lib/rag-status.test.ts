@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { IndexProgressSchema } from '@musaed/contracts';
 import type { IndexProgress, RagProject } from '@musaed/contracts';
 import { deriveProjectStatus } from './rag-status';
 
@@ -28,6 +29,7 @@ const makeProgress = (
   current: 0,
   total: 0,
   message: '',
+  retryAttempt: 0,
   ...overrides,
 });
 
@@ -71,34 +73,61 @@ describe('deriveProjectStatus', () => {
   });
 
   describe('retryAttempts derivation', () => {
-    it('resets to 0 on a fresh discoveringFiles phase (current === 0)', () => {
+    it('resets to 0 on a fresh discoveringFiles event (retryAttempt === 0)', () => {
       const existing: RagProject = { ...baseProject, retryAttempts: 3 };
       const result = deriveProjectStatus(
-        makeProgress('discoveringFiles', { current: 0, total: 10 }),
+        makeProgress('discoveringFiles', { current: 0, total: 10, retryAttempt: 0 }),
         existing
       );
       expect(result.retryAttempts).toBe(0);
     });
 
-    it('treats total === 3 with current > 0 as a retry sentinel — uses current as the count', () => {
+    it('uses the explicit retryAttempt field as the retry count', () => {
       const result = deriveProjectStatus(
-        makeProgress('discoveringFiles', { current: 2, total: 3 }),
+        makeProgress('discoveringFiles', { retryAttempt: 2 }),
         baseProject
       );
       expect(result.retryAttempts).toBe(2);
     });
 
-    it('does not interpret total === 3 with current === 0 as a retry', () => {
+    it('does not infer a retry from phase-progress values without the explicit signal', () => {
+      // Retry detection reads only the explicit field: a discovery event
+      // whose phase progress happens to show current 2 of 3 files still
+      // counts as a fresh run.
       const result = deriveProjectStatus(
-        makeProgress('discoveringFiles', { current: 0, total: 3 }),
+        makeProgress('discoveringFiles', { current: 2, total: 3, retryAttempt: 0 }),
         baseProject
       );
+      expect(result.retryAttempts).toBe(0);
+    });
+
+    it('treats an event without the retryAttempt field as a fresh run after schema parsing', () => {
+      // Events emitted by a backend that predates the field carry no
+      // retryAttempt; the schema default (0) must parse them as fresh runs.
+      const legacyEvent = IndexProgressSchema.parse({
+        projectId: 'proj-1',
+        phase: 'discoveringFiles',
+        current: 0,
+        total: 1,
+        message: 'Discovering files...',
+      });
+      const existing: RagProject = { ...baseProject, retryAttempts: 2 };
+      const result = deriveProjectStatus(legacyEvent, existing);
       expect(result.retryAttempts).toBe(0);
     });
 
     it('preserves the existing retryAttempts for non-discoveringFiles phases', () => {
       const existing: RagProject = { ...baseProject, retryAttempts: 5 };
       const result = deriveProjectStatus(makeProgress('embeddingChunks'), existing);
+      expect(result.retryAttempts).toBe(5);
+    });
+
+    it('ignores a retryAttempt > 0 on a non-discoveringFiles phase', () => {
+      const existing: RagProject = { ...baseProject, retryAttempts: 5 };
+      const result = deriveProjectStatus(
+        makeProgress('embeddingChunks', { retryAttempt: 2 }),
+        existing
+      );
       expect(result.retryAttempts).toBe(5);
     });
 
@@ -155,9 +184,9 @@ describe('deriveProjectStatus', () => {
         retryAttempts: 1,
         lastError: 'boom',
       };
-      // A retry kickoff: phase is discoveringFiles with the sentinel shape
+      // A retry kickoff: the explicit field carries the attempt number
       const result = deriveProjectStatus(
-        makeProgress('discoveringFiles', { current: 2, total: 3 }),
+        makeProgress('discoveringFiles', { retryAttempt: 2 }),
         existing
       );
       expect(result).toEqual({ status: 'indexing', retryAttempts: 2, lastError: 'boom' });

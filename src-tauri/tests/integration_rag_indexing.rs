@@ -3634,6 +3634,115 @@ async fn superseded_indexing_run_exits_without_evicting_the_superseding_runs_abo
     );
 }
 
+/// The service-level retry signals its attempt explicitly: the retry's
+/// progress event carries `retryAttempt` with the attempt number, while every
+/// event emitted inside an attempt (discovery through completion) reports 0.
+/// The frontend derives the retry count from this field instead of guessing
+/// it from phase-progress values.
+#[tokio::test]
+async fn retry_progress_event_carries_the_attempt_and_pipeline_events_report_fresh_runs() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "retry-signal", &path_str, "test-model", &[]).await;
+    create_text_files(tmp.path(), 2, "doc");
+
+    // /api/embed fails the FIRST request (a transient embedder fault that
+    // fails the whole run) and serves every later request: the service
+    // retries once and the second attempt completes.
+    let mut server = mockito::Server::new_async().await;
+    let _fail_once = server
+        .mock("POST", "/api/embed")
+        .with_status(500)
+        .with_body(r#"{"error":"model unavailable"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let _ok = server
+        .mock("POST", "/api/embed")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body_from_request(|req| {
+            let parsed: serde_json::Value = req
+                .utf8_lossy_body()
+                .ok()
+                .and_then(|b| serde_json::from_str(&b).ok())
+                .unwrap_or_else(|| serde_json::json!({"input": []}));
+            let count = parsed["input"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(1)
+                .max(1);
+            let embeddings: Vec<Vec<f32>> = (0..count)
+                .map(|i| {
+                    let mut v = vec![0.0f32; 8];
+                    v[i % 8] = 1.0;
+                    v
+                })
+                .collect();
+            serde_json::json!({ "embeddings": embeddings })
+                .to_string()
+                .into_bytes()
+        })
+        .create_async()
+        .await;
+
+    let app = tauri::test::mock_app();
+    app.manage(store.clone());
+    let progress = capture_progress(app.handle(), &proj_id);
+    let complete = capture_complete(app.handle(), &proj_id);
+
+    let task = spawn_indexing(
+        &app,
+        proj_id.clone(),
+        mock_url(&server),
+        "retry-signal-run".to_string(),
+    );
+    let accepted = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the command task must not hang")
+        .unwrap();
+    assert!(
+        accepted.success && accepted.data == Some(true),
+        "the run must report acceptance, got {accepted:?}"
+    );
+
+    wait_until(
+        || saw_complete(&complete),
+        Duration::from_secs(10),
+        "the run's completed terminal event after one retry",
+    )
+    .await;
+    assert_eq!(project_status(&store, &proj_id).await, ProjectStatus::Ready);
+
+    let mut payloads = Vec::new();
+    while let Ok(payload) = progress.try_recv() {
+        payloads.push(payload);
+    }
+    assert!(
+        payloads.iter().all(|p| p.get("retryAttempt").is_some()),
+        "every progress event must carry the explicit retryAttempt field, got {payloads:?}"
+    );
+    // Exactly one event signals a retry: the second attempt's kickoff, which
+    // carries the attempt number in the explicit field.
+    let retry_events: Vec<&serde_json::Value> =
+        payloads.iter().filter(|p| p["retryAttempt"] != 0).collect();
+    assert_eq!(
+        retry_events.len(),
+        1,
+        "exactly one retry signal event expected, got {payloads:?}"
+    );
+    assert_eq!(retry_events[0]["retryAttempt"], 1);
+    assert_eq!(retry_events[0]["phase"], "discoveringFiles");
+    assert_eq!(retry_events[0]["current"], 1);
+    assert_eq!(retry_events[0]["total"], 3);
+    let completed = payloads
+        .iter()
+        .find(|p| p["phase"] == "completed")
+        .expect("the run must have emitted a completed event");
+    assert_eq!(completed["retryAttempt"], 0);
+}
+
 /// Removing a project cancels its live indexing run first: the run stops
 /// promptly with its cancelled terminal event instead of running on against
 /// deleted rows, the project's rows are gone, and the registry holds no

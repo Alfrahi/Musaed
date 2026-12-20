@@ -7,10 +7,13 @@ export type ProjectStatusPatch = Pick<RagProject, 'status' | 'retryAttempts' | '
  * from an incoming indexing-progress event together with the existing project
  * record.
  *
- * The retry detection relies on a sentinel convention: a `discoveringFiles`
- * phase with `current > 0` and `total === 3` signals a retry attempt, in
- * which case `current` carries the retry count. Any other `discoveringFiles`
- * event resets the counter to 0 (a fresh indexing operation).
+ * Retry detection reads the event's explicit `retryAttempt` field: a
+ * `discoveringFiles` event with `retryAttempt > 0` carries the retry count.
+ * Any other `discoveringFiles` event (`retryAttempt === 0`) resets the
+ * counter to 0 (a fresh indexing operation). The IndexProgress schema
+ * defaults the field to 0, so events emitted by an older backend without it
+ * parse and behave as fresh runs. Other phases never touch the counter —
+ * only a new discovery run or an explicit retry signal changes it.
  *
  * Pure: reads only its two inputs and produces a patch — no I/O, no store
  * mutation. Lives in `src/lib/` so both `src/store/` and `src/features/rag/`
@@ -22,11 +25,11 @@ export function deriveProjectStatus(
   existing: RagProject
 ): ProjectStatusPatch {
   const retryAttempts =
-    progress?.phase === 'discoveringFiles' && progress.current > 0 && progress.total === 3
-      ? progress.current // This indicates a retry attempt
-      : progress?.phase === 'discoveringFiles'
-        ? 0 // New indexing operation
-        : (existing.retryAttempts ?? 0);
+    progress?.phase === 'discoveringFiles'
+      ? progress.retryAttempt > 0
+        ? progress.retryAttempt // Explicit retry attempt signal
+        : 0 // Fresh indexing operation
+      : (existing.retryAttempts ?? 0);
 
   const lastError =
     progress?.phase === 'failed' && progress.message

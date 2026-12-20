@@ -39,6 +39,11 @@ export const IndexProgressSchema = z.object({
   current: z.number(),
   total: z.number(),
   message: z.string(),
+  // Explicit retry signal: 0 = a fresh run, >0 = the attempt number of the
+  // retry that emitted this event. Always set by the backend; optional with
+  // a default here so progress events emitted by an older backend (before
+  // the field existed) still parse and read as fresh runs.
+  retryAttempt: z.number().optional().default(0),
 });
 export const SearchResultSchema = z.object({
   chunkId: z.number(),
