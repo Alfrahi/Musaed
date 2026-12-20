@@ -2,18 +2,27 @@ import { render, waitFor, act } from '@testing-library/react';
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { handlerBoxes, mockUnlisten } = vi.hoisted(() => {
+const { handlerBoxes, unlistens, heldListenResolvers } = vi.hoisted(() => {
   const boxes: Record<string, ((payload: unknown) => void) | null> = {};
-  return {
-    handlerBoxes: boxes,
-    mockUnlisten: vi.fn(),
-  };
+  // One fresh unlisten per listen() call, in call order, so tests can pin
+  // that a specific registration is torn down exactly once.
+  const unlistens: Array<ReturnType<typeof vi.fn>> = [];
+  // Arming an event name here holds its listen() promise pending until the
+  // test releases it — used to race registration against unmount.
+  const heldListenResolvers: Record<string, Array<() => void>> = {};
+  return { handlerBoxes: boxes, unlistens, heldListenResolvers };
 });
 
 vi.mock('@/lib/ipc', () => ({
   listen: vi.fn((event: string, handler: (payload: unknown) => void) => {
     handlerBoxes[event] = handler;
-    return Promise.resolve(mockUnlisten);
+    const unlisten = vi.fn();
+    unlistens.push(unlisten);
+    const resolvers = heldListenResolvers[event];
+    if (resolvers) {
+      return new Promise<() => void>((resolve) => resolvers.push(() => resolve(unlisten)));
+    }
+    return Promise.resolve(unlisten);
   }),
   ollamaApi: {
     // Constructor-arg default so it survives the global per-test mock reset
@@ -72,13 +81,14 @@ function renderHook<Result>(hook: () => Result) {
     ref.current = hook();
     return null;
   };
-  render(React.createElement(TestComponent));
+  const { unmount } = render(React.createElement(TestComponent));
   return {
     result: {
       get current() {
         return ref.current!;
       },
     },
+    unmount,
   };
 }
 
@@ -87,6 +97,10 @@ describe('useLibraryTauriEvents', () => {
     vi.clearAllMocks();
     Object.keys(handlerBoxes).forEach((k) => {
       handlerBoxes[k] = null;
+    });
+    unlistens.length = 0;
+    Object.keys(heldListenResolvers).forEach((k) => {
+      delete heldListenResolvers[k];
     });
   });
 
@@ -97,6 +111,40 @@ describe('useLibraryTauriEvents', () => {
       expect(handlerBoxes['pull-progress']).not.toBeNull();
     });
     expect(handlerBoxes['pull-error']).not.toBeNull();
+  });
+
+  it('unmount removes every registered listener', async () => {
+    const { unmount } = renderHook(() => useLibraryTauriEvents());
+
+    await waitFor(() => {
+      expect(handlerBoxes['pull-error']).not.toBeNull();
+    });
+    expect(handlerBoxes['pull-progress']).not.toBeNull();
+
+    unmount();
+
+    expect(unlistens).toHaveLength(2);
+    unlistens.forEach((un) => expect(un).toHaveBeenCalledTimes(1));
+  });
+
+  it('unmount before registration resolves tears down the late listeners exactly once', async () => {
+    // Hold the first registration in flight so cleanup runs before its
+    // listen() promise resolves.
+    heldListenResolvers['pull-progress'] = [];
+    const { unmount } = renderHook(() => useLibraryTauriEvents());
+    unmount();
+
+    // Releasing the pending registration after unmount must tear that
+    // listener down immediately instead of parking it in the drained
+    // array. The error registration then starts (and resolves) after
+    // unmount too, and must meet the same fate — all microtask work.
+    await act(async () => {
+      heldListenResolvers['pull-progress'][0]();
+    });
+
+    expect(unlistens).toHaveLength(2);
+    expect(unlistens[0]).toHaveBeenCalledTimes(1);
+    expect(unlistens[1]).toHaveBeenCalledTimes(1);
   });
 
   it('fires toast.success on pull-progress success event', async () => {

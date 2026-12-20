@@ -74,6 +74,12 @@ export function useLibraryTauriEvents() {
       handler: (payload: T) => void
     ) => {
       const un = await listen<T>(event, (payload) => isMounted && handler(payload), schema);
+      if (!isMounted) {
+        // Cleanup already ran: tear down this registration immediately
+        // instead of leaking it in the pending array.
+        un();
+        return;
+      }
       unlisteners.push(un);
     };
 
