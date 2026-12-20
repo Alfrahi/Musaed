@@ -136,7 +136,8 @@ pub fn adopt_checksum(
     Ok(())
 }
 
-/// Ensures the version tracking table exists
+/// Ensures the version tracking table exists and carries every column the
+/// framework's queries reference.
 fn ensure_version_table(conn: &Connection, target: MigrationTarget) -> MigrationResult<()> {
     let table_name = target.version_table();
 
@@ -168,6 +169,39 @@ fn ensure_version_table(conn: &Connection, target: MigrationTarget) -> Migration
         ),
         [],
     )?;
+
+    // `CREATE TABLE IF NOT EXISTS` cannot extend a tracker table recorded by
+    // an older build: one that predates checksum/execution-time recording
+    // keeps its narrower shape, and every framework query against the new
+    // columns would fail with "no such column" — permanently, because a
+    // database already at its target version never re-runs a migration step
+    // that might have extended the table. Add the missing columns in place;
+    // their values read back as NULL on the recorded rows, which the
+    // checksum adoption in `verify_recorded_steps` backfills with the
+    // shipped digests on this very run.
+    for (column, declaration) in [
+        ("execution_time_ms", "INTEGER DEFAULT 0"),
+        ("checksum", "TEXT"),
+    ] {
+        if conn
+            .prepare(&format!("SELECT {column} FROM {table_name} LIMIT 0"))
+            .is_err()
+        {
+            // A concurrent opener may have added the column between the
+            // probe and the ALTER; re-probe before treating that as fatal.
+            if let Err(alter_err) = conn.execute(
+                &format!("ALTER TABLE {table_name} ADD COLUMN {column} {declaration}"),
+                [],
+            ) {
+                if conn
+                    .prepare(&format!("SELECT {column} FROM {table_name} LIMIT 0"))
+                    .is_err()
+                {
+                    return Err(alter_err.into());
+                }
+            }
+        }
+    }
 
     Ok(())
 }

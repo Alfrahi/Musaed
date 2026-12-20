@@ -1117,6 +1117,58 @@ mod tests {
     }
 
     #[test]
+    fn tracker_table_predating_checksum_columns_is_extended_in_place() {
+        let mut conn = create_test_db(MigrationTarget::Conversations);
+        run_migrations(&mut conn, MigrationTarget::Conversations, None)
+            .expect("baseline migration failed");
+
+        // Rebuild the tracker with the column set a build predating checksum
+        // and execution-time recording created — the columns absent
+        // entirely, not merely NULL, and `description` nullable — while
+        // keeping the recorded version rows. A database in this shape is
+        // already at its target version, so no migration step will ever run
+        // that could have extended the table.
+        conn.execute_batch(
+            "CREATE TABLE tracker_legacy_shape (
+                version INTEGER PRIMARY KEY,
+                description TEXT,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO tracker_legacy_shape (version, description, applied_at)
+                SELECT version, description, applied_at FROM _conversations_migrations;
+            DROP TABLE _conversations_migrations;
+            ALTER TABLE tracker_legacy_shape RENAME TO _conversations_migrations;",
+        )
+        .expect("downgrade to the legacy tracker shape failed");
+
+        // The run must extend the table in place — never failing with
+        // "no such column: checksum" — and adopt the shipped digests for
+        // every recorded row so tamper detection is active from here on.
+        let first = run_migrations(&mut conn, MigrationTarget::Conversations, None)
+            .expect("a tracker table predating checksum recording must be extended, not fail");
+        assert!(first.applied_migrations.is_empty());
+        for version in 1..=7 {
+            let step = get_migration(MigrationTarget::Conversations, version).expect("step exists");
+            assert_eq!(
+                version_tracker::get_recorded_checksum(
+                    &conn,
+                    MigrationTarget::Conversations,
+                    version
+                )
+                .expect("checksum read failed"),
+                Some(step.checksum()),
+                "v{version} must be adopted to the shipped checksum"
+            );
+        }
+
+        // A second run stays green, now verifying like any other database.
+        let second = run_migrations(&mut conn, MigrationTarget::Conversations, None)
+            .expect("post-extension run must succeed");
+        assert!(second.success);
+        assert!(second.applied_migrations.is_empty());
+    }
+
+    #[test]
     fn legacy_checksums_are_adopted_even_when_no_migration_is_pending() {
         let mut conn = create_test_db(MigrationTarget::Conversations);
         run_migrations(&mut conn, MigrationTarget::Conversations, None)
