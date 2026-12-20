@@ -3,6 +3,7 @@
 //! These tests exercise the `RagStore` public API through the `musaed_lib` crate,
 //! following Cargo's integration test convention (`tests/` directory).
 
+use musaed_lib::rag::error::RagError;
 use musaed_lib::rag::store::connection::DEFAULT_EMBEDDING_DIMENSION;
 use musaed_lib::rag::store::RagStore;
 use musaed_lib::rag::types::{
@@ -516,6 +517,25 @@ async fn test_get_project_stats() {
     let stats = store.get_project_stats("p1").await.unwrap();
     assert_eq!(stats.file_count, 0);
     assert_eq!(stats.chunk_count, 0);
+}
+
+/// A lookup for a project that does not exist must come back as a typed
+/// not-found error, permanently classified: the indexing retry loop treats
+/// a missing project as terminal instead of burning retries (and a
+/// retryable affordance in the UI) against rows that cannot reappear.
+#[tokio::test]
+async fn test_get_project_stats_missing_project_is_non_transient_not_found() {
+    let store = test_store();
+
+    let err = store
+        .get_project_stats("missing-project")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RagError::NotFound(_)),
+        "expected the typed not-found error, got: {err:?}"
+    );
+    assert!(!err.is_transient(), "a missing project must not be retried");
 }
 
 #[tokio::test]

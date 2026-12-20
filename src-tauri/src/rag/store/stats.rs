@@ -1,11 +1,18 @@
 //! Project statistics computation.
 
 use super::connection::MAX_EMBEDDING_DIMENSION;
-use crate::rag::error::RagResult;
+use crate::rag::error::{RagError, RagResult};
 use crate::rag::types::ProjectStats;
 use rusqlite::OptionalExtension;
 
 /// Compute statistics for a project.
+///
+/// # Errors
+///
+/// Returns [`RagError::NotFound`] when the project row does not exist — a
+/// permanent classification, so the indexing retry loop treats it as
+/// terminal and callers surface a project-gone condition instead of
+/// retrying a lookup that cannot succeed.
 pub(super) async fn get_project_stats(
     store: &super::RagStore,
     project_id: &str,
@@ -30,11 +37,21 @@ pub(super) async fn get_project_stats(
         |row| row.get(0),
     )?;
 
-    let embedding_dimension: i64 = conn.query_row(
-        "SELECT embedding_dimension FROM projects WHERE id = ?1",
-        rusqlite::params![project_id],
-        |row| row.get(0),
-    )?;
+    // The project lookup doubles as the existence check: an absent row maps
+    // to the typed not-found error, never to a bare SQLite "no rows" error,
+    // which would otherwise classify as a transient database fault.
+    let embedding_dimension: Option<i64> = conn
+        .query_row(
+            "SELECT embedding_dimension FROM projects WHERE id = ?1",
+            rusqlite::params![project_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(embedding_dimension) = embedding_dimension else {
+        return Err(RagError::NotFound(format!(
+            "project '{project_id}' does not exist"
+        )));
+    };
 
     let last_indexed: Option<String> = conn
         .query_row(

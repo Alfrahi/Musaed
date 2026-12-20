@@ -664,9 +664,10 @@ pub fn migrate_rag_db(conn: &mut Connection) -> MigrationResult<MigrationExecuti
         )?;
     }
 
-    // 2. Truly-fresh DB (SCHEMA_SQL just ran, no status column is the probe):
-    //    stamp to latest without re-running. A legacy v0 DB (no pragma ever
-    //    set, no status column) must still run v1..v3.
+    // 2. Truly-fresh DB (the RAG schema just ran; its status column is the
+    //    probe): stamp to latest without re-running. A legacy v0 DB (no
+    //    pragma ever set, no status column) must still run every step from
+    //    v1 up to the current latest version.
     if tracker_version == 0 && legacy_version == 0 {
         let has_status = conn.prepare("SELECT status FROM projects LIMIT 0").is_ok();
         if has_status {

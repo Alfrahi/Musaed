@@ -60,9 +60,12 @@ impl RagStore {
     /// file so multiple readers can run concurrently (the single writer is
     /// enforced by the outer `RwLock` in the services layer).
     ///
-    /// If the sqlite-vec extension fails to load, RAG features (vector
-    /// embeddings and similarity search) are disabled and a warning is logged.
-    /// The store still opens successfully for basic metadata operations.
+    /// If the primary open fails — the sqlite-vec module is unavailable, or
+    /// any other primary initialization error (WAL unavailable on the
+    /// filesystem, migration or integrity refusal) — the degraded fallback
+    /// opens instead: RAG features (vector embeddings and similarity
+    /// search) are disabled, a warning is logged, and the store still opens
+    /// for metadata reads.
     pub fn open(db_path: &Path) -> RagResult<Self> {
         match open_connection(db_path) {
             Ok(conn) => {
@@ -94,20 +97,72 @@ impl RagStore {
             }
             Err(e) => {
                 tracing::warn!(
-                    "Failed to load sqlite-vec extension: {}. \
-                     RAG features (embeddings, similarity search) are disabled.",
+                    "RAG store primary open failed ({}). Opening the degraded \
+                     store without vector support: metadata reads remain \
+                     available; vector operations, embeddings, similarity \
+                     search, and writes referencing vector tables are \
+                     unavailable until a healthy open recreates them.",
                     e
                 );
-                // Open a basic connection without the vector extension for
-                // metadata operations (projects, files, chunks without vectors).
-                let conn = rusqlite::Connection::open(db_path).map_err(RagError::from)?;
-                Ok(Self {
-                    conns: vec![Mutex::new(conn)],
-                    next_slot: std::sync::atomic::AtomicUsize::new(0),
-                    rag_enabled: false,
-                })
+                Self::open_degraded(db_path)
             }
         }
+    }
+
+    /// Opens the degraded fallback store used when the primary open fails:
+    /// a single connection initialized with the vec-free subset of the
+    /// primary path — pragmas, [`connection::SCHEMA_SQL_CORE`], and the
+    /// migration chain. The migration framework recognizes a fresh
+    /// core-schema database (the `status` column probe) and stamps it to the
+    /// latest version without executing any step, so the vec-bearing
+    /// migration steps are never needed on a fresh file.
+    ///
+    /// Initialization is deliberately best-effort. The fallback exists to
+    /// keep the app booting when the primary open failed, so a step that
+    /// cannot complete — a legacy database whose pending steps include vec
+    /// statements the absent extension cannot create, an integrity refusal
+    /// the primary path already produced, or a busy lock at open time — is
+    /// logged and left as per-query errors instead of aborting the open.
+    /// Only a file that cannot be opened at all fails the open. With the
+    /// vec-free schema the fallback can serve metadata queries on a file it
+    /// creates itself, instead of only working against a database a
+    /// previous primary open fully created. Vector operations stay rejected
+    /// by the `rag_enabled = false` gate (the established
+    /// [`RagError::VecDisabled`] error); note that on a database the
+    /// fallback created itself the `vec_chunks` table does not exist, so
+    /// write paths that reference it (project/file/chunk deletion, index
+    /// purge) fail until a healthy open recreates the table.
+    fn open_degraded(db_path: &Path) -> RagResult<Self> {
+        let mut conn = rusqlite::Connection::open(db_path)?;
+        if let Err(e) = conn.execute_batch(connection::PRAGMAS_SQL) {
+            tracing::warn!("Degraded RAG store could not apply pragmas: {e}");
+        } else {
+            // WAL is not required for the degraded store's single
+            // connection, but the primary path refuses non-WAL filesystems
+            // loudly; surface the same condition here so a silently
+            // downgraded journal mode is diagnosable rather than invisible.
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap_or_default();
+            if !journal_mode.eq_ignore_ascii_case("wal") {
+                tracing::warn!(
+                    path = %db_path.display(),
+                    journal_mode = %journal_mode,
+                    "Degraded RAG store is running without WAL journal mode"
+                );
+            }
+        }
+        if let Err(e) = conn.execute_batch(connection::SCHEMA_SQL_CORE) {
+            tracing::warn!("Degraded RAG store could not apply the core schema: {e}");
+        }
+        if let Err(e) = crate::migrations::migrate_rag_db(&mut conn) {
+            tracing::warn!("Degraded RAG store could not run migrations: {e}");
+        }
+        Ok(Self {
+            conns: vec![Mutex::new(conn)],
+            next_slot: std::sync::atomic::AtomicUsize::new(0),
+            rag_enabled: false,
+        })
     }
 
     /// Returns whether RAG vector features are enabled.
@@ -531,6 +586,88 @@ mod tests {
         assert_eq!(stats.doc_freq.get("alpha"), Some(&2));
         assert_eq!(stats.doc_freq.get("beta"), Some(&1));
         assert_eq!(stats.doc_freq.get("gamma"), Some(&1));
+    }
+
+    /// The degraded fallback store must be self-sufficient on a fresh file:
+    /// opened through the same `open_degraded` construction the open-failure
+    /// arm uses (pragmas + vec-free core schema + migrations), it serves
+    /// metadata queries out of the box, holds no `vec_chunks` table, and
+    /// rejects vector operations with the established vector-unavailable
+    /// error.
+    #[tokio::test]
+    async fn degraded_fallback_serves_metadata_on_a_fresh_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rag.db");
+
+        let store = RagStore::open_degraded(&db_path).unwrap();
+        assert!(!store.is_rag_enabled());
+
+        // Metadata queries succeed on the file the fallback created.
+        let projects = timeout(Duration::from_secs(5), store.list_projects())
+            .await
+            .expect("metadata query must complete on a fresh fallback file")
+            .unwrap();
+        assert!(projects.is_empty());
+
+        // The fallback is genuinely vector-free: the vec virtual table is
+        // absent, and vector operations fail with the established
+        // vector-unavailable error.
+        {
+            let conn = store.read_conn().await;
+            let vec_tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'vec_chunks'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(vec_tables, 0, "the fallback must not create vec_chunks");
+        }
+        let err = store
+            .search_similar("any-project", &[0.0f32; 4], 5, 0.5)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RagError::VecDisabled(_)),
+            "expected the vector-unavailable error, got: {err:?}"
+        );
+
+        // The core schema reached the latest migration version, so a later
+        // healthy open (which creates the vec table idempotently) sees a
+        // database the migration chain considers current.
+        let conn = store.read_conn().await;
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            version,
+            crate::migrations::rag::LATEST_VERSION,
+            "a fallback-created database must be stamped to the latest version"
+        );
+    }
+
+    /// Initialization failures must not abort the degraded open: the
+    /// fallback exists to keep the app booting when the primary open
+    /// failed, so a file that opens but cannot be initialized (here, one
+    /// that is not a SQLite database at all) still yields a store whose
+    /// queries fail per-query — the same availability a bare connection
+    /// previously provided.
+    #[tokio::test]
+    async fn degraded_fallback_open_survives_failed_initialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rag.db");
+        std::fs::write(&db_path, b"this is not a sqlite database").unwrap();
+
+        let store = RagStore::open_degraded(&db_path).unwrap();
+        assert!(!store.is_rag_enabled());
+
+        let result = timeout(Duration::from_secs(5), store.list_projects())
+            .await
+            .expect("the degraded open must not hang");
+        assert!(
+            result.is_err(),
+            "queries against a store whose initialization failed must error, got: {result:?}"
+        );
     }
 
     /// A project whose statistics are already populated takes the read-only

@@ -19,7 +19,7 @@ use crate::rag::search::RagSearchEngine;
 use crate::rag::store::RagStore;
 use crate::rag::types::{AssembledContext, ChunkRecord, FileRecord, IndexError, ProjectStatus};
 use crate::rag::validation::{
-    rag_validation_error, validate_assemble_context, validate_project_id,
+    rag_validation_error, validate_assemble_context, validate_project_id, MAX_FILE_PATH_LEN,
 };
 use crate::rate_limiter::RATE_LIMITER;
 use crate::shared::{remove_abort_handle_if_current, AbortHandleGuard, AbortHandleRegistry};
@@ -513,6 +513,14 @@ async fn run_indexing<R: Runtime>(run: IndexRunRequest<R>) -> ApiResponse<bool> 
 pub async fn get_file_chunks<'a>(req: GetFileChunksRequest<'a>) -> ApiResponse<Vec<ChunkRecord>> {
     if let Err(e) = validate_project_id(&req.project_id) {
         return rag_validation_error(e);
+    }
+    // Shared file-path length bound (the same constant the message
+    // validation applies to stored RAG source paths, and the transport
+    // schema enforces structurally). Applied at the boundary before the
+    // project lookup, so an oversized input is rejected without touching
+    // the filesystem or the database.
+    if req.file_path.len() > MAX_FILE_PATH_LEN {
+        return rag_validation_error(format!("File path exceeds {} bytes", MAX_FILE_PATH_LEN));
     }
     let store = req.state.inner();
     let s = store.read().await;

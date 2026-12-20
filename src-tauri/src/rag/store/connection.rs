@@ -14,7 +14,13 @@ pub const DEFAULT_EMBEDDING_DIMENSION: usize = 768;
 /// cap imposed on every row (RAG P1).
 pub(crate) const MAX_EMBEDDING_DIMENSION: usize = 1024;
 
-pub(super) const SCHEMA_SQL: &str = r#"
+/// Core schema for the RAG database: every table, trigger, and index except
+/// the `vec_chunks` virtual table, which only the sqlite-vec module can
+/// create. The primary open path runs this followed by [`SCHEMA_VEC_SQL`];
+/// the degraded fallback store runs this subset alone so a database it
+/// creates itself can still serve metadata queries (project, file, and
+/// chunk reads) without the vector extension.
+pub(super) const SCHEMA_SQL_CORE: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
     id              TEXT PRIMARY KEY,
     name            TEXT NOT NULL,
@@ -54,11 +60,6 @@ CREATE TABLE IF NOT EXISTS chunks (
     end_line        INTEGER,
     metadata        TEXT DEFAULT '{}',
     UNIQUE(file_id, chunk_index)
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
-    chunk_id  INTEGER PRIMARY KEY,
-    embedding float[1024] distance_metric=cosine
 );
 
 -- Corpus-wide full-text index over chunk content, kept in sync by triggers.
@@ -109,6 +110,18 @@ CREATE TABLE IF NOT EXISTS bm25_doc_len (
     chunk_id   INTEGER NOT NULL,
     len        INTEGER NOT NULL,
     PRIMARY KEY (project_id, chunk_id)
+);
+"#;
+
+/// The `vec_chunks` virtual table, kept as its own statement so the primary
+/// open path runs it right after [`SCHEMA_SQL_CORE`] while the degraded
+/// fallback (no vector extension) skips it. A database created without it
+/// gains the table on the next successful primary open, which re-runs this
+/// idempotent statement.
+pub(super) const SCHEMA_VEC_SQL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
+    chunk_id  INTEGER PRIMARY KEY,
+    embedding float[1024] distance_metric=cosine
 );
 "#;
 
@@ -187,8 +200,10 @@ pub(super) fn open_connection(db_path: &Path) -> RagResult<Connection> {
         )));
     }
 
-    // Create schema
-    conn.execute_batch(SCHEMA_SQL)?;
+    // Create schema: core tables, then the vec virtual table (the degraded
+    // fallback store runs only the core subset — see SCHEMA_SQL_CORE).
+    conn.execute_batch(SCHEMA_SQL_CORE)?;
+    conn.execute_batch(SCHEMA_VEC_SQL)?;
 
     // Unify versioning through the migrations framework (`_rag_migrations`
     // table + per-step apply loop). `migrate_rag_db` bridges legacy
@@ -410,8 +425,9 @@ mod tests {
             load_vec_extension().unwrap();
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(PRAGMAS_SQL).unwrap();
-            conn.execute_batch(SCHEMA_SQL).unwrap();
-            // Force the old 4096-dim table (SCHEMA_SQL now creates 1024).
+            conn.execute_batch(SCHEMA_SQL_CORE).unwrap();
+            conn.execute_batch(SCHEMA_VEC_SQL).unwrap();
+            // Force the old 4096-dim table (SCHEMA_VEC_SQL now creates 1024).
             conn.execute_batch(
                 "DROP TABLE vec_chunks;
                  CREATE VIRTUAL TABLE vec_chunks USING vec0(
@@ -506,7 +522,8 @@ mod tests {
             load_vec_extension().unwrap();
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(PRAGMAS_SQL).unwrap();
-            conn.execute_batch(SCHEMA_SQL).unwrap();
+            conn.execute_batch(SCHEMA_SQL_CORE).unwrap();
+            conn.execute_batch(SCHEMA_VEC_SQL).unwrap();
             conn.execute_batch("PRAGMA user_version = 5").unwrap();
 
             conn.execute(
@@ -578,7 +595,8 @@ mod tests {
             load_vec_extension().unwrap();
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(PRAGMAS_SQL).unwrap();
-            conn.execute_batch(SCHEMA_SQL).unwrap();
+            conn.execute_batch(SCHEMA_SQL_CORE).unwrap();
+            conn.execute_batch(SCHEMA_VEC_SQL).unwrap();
             conn.execute_batch("PRAGMA user_version = 5").unwrap();
 
             // Root whose name itself contains backslashes: a naive
@@ -624,7 +642,8 @@ mod tests {
             load_vec_extension().unwrap();
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(PRAGMAS_SQL).unwrap();
-            conn.execute_batch(SCHEMA_SQL).unwrap();
+            conn.execute_batch(SCHEMA_SQL_CORE).unwrap();
+            conn.execute_batch(SCHEMA_VEC_SQL).unwrap();
             conn.execute_batch("PRAGMA user_version = 5").unwrap();
 
             conn.execute(
@@ -689,8 +708,9 @@ mod tests {
     }
 
     /// Fresh-vs-upgraded schema parity for the RAG database: comparing
-    /// PRAGMA table_info between a fresh SCHEMA_SQL database and a legacy v0
-    /// database migrated up catches schema/migration drift (Rust #13).
+    /// PRAGMA table_info between a fresh core+vec schema database and a
+    /// legacy v0 database migrated up catches schema/migration drift
+    /// (Rust #13).
     #[test]
     fn fresh_vs_upgraded_schema_parity() {
         let table_info = |conn: &Connection, table: &str| -> Vec<String> {
@@ -702,7 +722,7 @@ mod tests {
                 .unwrap()
         };
 
-        // Fresh: open_connection runs full SCHEMA_SQL + migrate_rag_db.
+        // Fresh: open_connection runs the core + vec schema and migrations.
         let dir = tempfile::tempdir().unwrap();
         let fresh = open_connection(&dir.path().join("rag.db")).unwrap();
 

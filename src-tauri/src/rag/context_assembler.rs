@@ -27,6 +27,15 @@ path and line numbers when referring to specific code.\n\n",
         project_path
     );
 
+    // The header is part of the assembled output, so it obeys the caller's
+    // budget exactly like the source blocks: a budget that cannot hold the
+    // header cannot hold any honest context, and emitting the header alone
+    // would overrun the budget the caller was promised. The empty assembly
+    // (no header, no blocks, no citations) is the truthful result.
+    if header.chars().count() > max_chars {
+        return (String::new(), Vec::new(), 0);
+    }
+
     let mut context = header.clone();
     let mut total_chars = context.chars().count();
     let mut citations: Vec<Citation> = Vec::new();
@@ -219,6 +228,71 @@ mod tests {
 
         // Verify source block format
         assert!(ctx.contains("### Source 1: src/lib.ts (lines 10-12) `typescript`\n```\nexport const x = 1;\n```\n\n"));
+    }
+
+    /// A budget too small to hold even the header cannot produce an honest
+    /// context: the header is part of the output and must respect the same
+    /// budget the blocks do, so the assembly is empty end to end.
+    #[test]
+    fn sub_header_budget_returns_an_empty_assembly() {
+        let results = vec![make_result("a.rs", "fn a() {}", 1, 3, Some("rust"))];
+        let (ctx, citations, tokens) = build_rag_system_context(&results, "/project", 10);
+        assert!(ctx.is_empty(), "got: {ctx:?}");
+        assert!(citations.is_empty());
+        assert_eq!(tokens, 0);
+    }
+
+    /// `max_chars` = 0 is the degenerate sub-header budget: nothing fits.
+    #[test]
+    fn zero_budget_returns_an_empty_assembly() {
+        let results = vec![make_result("a.rs", "fn a() {}", 1, 3, Some("rust"))];
+        let (ctx, citations, tokens) = build_rag_system_context(&results, "/project", 0);
+        assert!(ctx.is_empty());
+        assert!(citations.is_empty());
+        assert_eq!(tokens, 0);
+    }
+
+    /// A budget that exactly holds the header produces the header alone —
+    /// within budget — with no citations; every block exceeds what remains.
+    #[test]
+    fn budget_equal_to_header_length_keeps_only_the_header() {
+        let results = vec![make_result("a.rs", "fn a() {}", 1, 3, Some("rust"))];
+        let header = format!(
+            "You have access to the following codebase context from the project at \"{}\". \
+Use this information to answer the user's question. Always reference the file \
+path and line numbers when referring to specific code.\n\n",
+            "/project"
+        );
+        let budget = header.chars().count();
+        let (ctx, citations, tokens) = build_rag_system_context(&results, "/project", budget);
+        assert_eq!(ctx, header);
+        assert_eq!(ctx.chars().count(), budget);
+        assert!(citations.is_empty());
+        assert_eq!(tokens, budget / 3);
+    }
+
+    /// Golden pin at a normal budget: the assembled output is exactly the
+    /// header followed by the formatted source block, with the citation and
+    /// token estimate derived from it.
+    #[test]
+    fn normal_budget_output_is_unchanged_golden() {
+        let results = vec![make_result(
+            "src/lib.ts",
+            "export const x = 1;",
+            10,
+            12,
+            Some("typescript"),
+        )];
+        let (ctx, citations, tokens) =
+            build_rag_system_context(&results, "/home/user/proj", 20_000);
+        let expected = "You have access to the following codebase context from the project at \"/home/user/proj\". Use this information to answer the user's question. Always reference the file path and line numbers when referring to specific code.\n\n### Source 1: src/lib.ts (lines 10-12) `typescript`\n```\nexport const x = 1;\n```\n\n";
+        assert_eq!(ctx, expected);
+        assert_eq!(citations.len(), 1);
+        assert_eq!(citations[0].file_path, "src/lib.ts");
+        assert_eq!(citations[0].start_line, 10);
+        assert_eq!(citations[0].end_line, 12);
+        assert_eq!(citations[0].language.as_deref(), Some("typescript"));
+        assert_eq!(tokens, expected.chars().count() / 3);
     }
 
     #[test]

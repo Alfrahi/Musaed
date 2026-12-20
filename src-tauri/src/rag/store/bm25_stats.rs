@@ -503,7 +503,7 @@ pub(super) fn rebuild_project_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rag::store::connection::SCHEMA_SQL;
+    use crate::rag::store::connection::{SCHEMA_SQL_CORE, SCHEMA_VEC_SQL};
 
     fn test_conn() -> rusqlite::Connection {
         // The schema includes the sqlite-vec virtual table, so the extension
@@ -511,7 +511,8 @@ mod tests {
         // dispatch runs at open time); registration is idempotent.
         super::super::connection::load_vec_extension().unwrap();
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch(SCHEMA_SQL_CORE).unwrap();
+        conn.execute_batch(SCHEMA_VEC_SQL).unwrap();
         conn
     }
 
