@@ -233,4 +233,95 @@ describe('useConversationMessages', () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(mockSetMessages).not.toHaveBeenCalled();
   });
+
+  it('keeps messages added while the fetch was in flight when the fetch resolves with older data', async () => {
+    const { useMessageStore } = await import('@/store/message-store');
+    const { logger } = await import('@/lib/logger');
+
+    let resolveFetch: (value: Conversation) => void = () => {};
+    mockGetConversation.mockReturnValue(
+      new Promise<Conversation>((resolve) => {
+        resolveFetch = resolve;
+      })
+    );
+    mockCurrentConversationId = 'convA';
+
+    renderHook(() => useConversationMessages());
+
+    // The fetch is in flight against an empty cache. A send during this
+    // window adds the user turn and its assistant placeholder to the store.
+    await new Promise((r) => setTimeout(r, 0));
+    const sentTurn = [
+      makeMessage('sent-user', 'user', 'sent while loading'),
+      makeMessage('sent-assistant', 'assistant', ''),
+    ];
+    mockMessages = { ...mockMessages, convA: sentTurn };
+
+    // The fetch resolves with the pre-send backend snapshot. Committing it
+    // would replace the placeholder, after which the stream's
+    // request-id-targeted writes would find no matching assistant message
+    // and discard the reply — so the loader must keep the sent turn.
+    resolveFetch(
+      makeConversation('convA', [makeMessage('stale', 'user', 'pre-send backend data')])
+    );
+
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockSetMessages).not.toHaveBeenCalled();
+    // The send's array survives untouched — the assistant placeholder the
+    // stream targets is still the store's last message.
+    expect(useMessageStore.getState().messages.convA).toBe(sentTurn);
+    expect(logger.debug).toHaveBeenCalledWith(
+      expect.stringContaining('Skipped applying fetched messages'),
+      expect.objectContaining({ conversationId: 'convA' })
+    );
+  });
+
+  it('re-fetches a conversation whose stale commit was skipped once its cache empties again', async () => {
+    let resolveFirstFetch: (value: Conversation) => void = () => {};
+    let convAFetchCount = 0;
+    const refetchedMessages = [makeMessage('refetched', 'user', 'after cache emptied')];
+    mockGetConversation.mockImplementation((id: string) => {
+      if (id === 'convA') {
+        convAFetchCount += 1;
+        if (convAFetchCount === 1) {
+          return new Promise<Conversation>((resolve) => {
+            resolveFirstFetch = resolve;
+          });
+        }
+        return Promise.resolve(makeConversation('convA', refetchedMessages));
+      }
+      return Promise.resolve(makeConversation(id, []));
+    });
+    mockCurrentConversationId = 'convA';
+
+    const { rerender } = renderHook(() => useConversationMessages());
+    await new Promise((r) => setTimeout(r, 0));
+
+    // A send populates the cache mid-flight; the resolving fetch is skipped
+    // as stale.
+    const sentTurn = [makeMessage('sent-user', 'user', 'sent while loading')];
+    mockMessages = { ...mockMessages, convA: sentTurn };
+    resolveFirstFetch(makeConversation('convA', [makeMessage('stale', 'user', 'pre-send')]));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockSetMessages).not.toHaveBeenCalled();
+
+    // The cache empties again later (e.g. every message removed in-session).
+    // The skipped conversation was not pinned as loaded, so returning to it
+    // fetches again instead of showing an empty conversation forever.
+    mockMessages = {};
+    mockCurrentConversationId = 'convB';
+    act(() => {
+      rerender();
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    mockCurrentConversationId = 'convA';
+    act(() => {
+      rerender();
+    });
+
+    await waitFor(() => {
+      expect(mockGetConversation).toHaveBeenCalledTimes(3);
+      expect(mockSetMessages).toHaveBeenCalledWith('convA', refetchedMessages);
+    });
+  });
 });
