@@ -333,4 +333,59 @@ describe('stream stop persists the partial assistant reply (real stores)', () =>
       })
     );
   });
+
+  // The backend emits a NETWORK_ERROR terminal event when the response
+  // stream ends (or the connection drops) before the done marker. The
+  // frontend must treat that event exactly like any other terminal error:
+  // flush the buffered partial and persist the content the user saw.
+  it('persists the partial reply when the connection ends before the done marker', async () => {
+    seedConversationWithActiveStream();
+    mountListeners();
+    await waitForEventHandlers();
+
+    streamPartialContent();
+    deliver('ollama-error', {
+      code: 'NETWORK_ERROR',
+      message: 'The connection to the model server was interrupted',
+      requestId: REQUEST_A,
+    });
+
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      CONV_A,
+      expect.objectContaining({
+        id: `asst-${REQUEST_A}`,
+        role: 'assistant',
+        content: PARTIAL_CONTENT,
+        done: true,
+      })
+    );
+  });
+
+  // The backend's idle watchdog emits a STREAM_IDLE_TIMEOUT terminal event
+  // when no data arrives for too long. The partial reply the user saw must
+  // still reach the backend through the same append wrapper.
+  it('persists the partial reply when the idle watchdog times the stream out', async () => {
+    seedConversationWithActiveStream();
+    mountListeners();
+    await waitForEventHandlers();
+
+    streamPartialContent();
+    deliver('ollama-error', {
+      code: 'STREAM_IDLE_TIMEOUT',
+      message: 'No data received for too long',
+      requestId: REQUEST_A,
+    });
+
+    expect(mockPersistMessage).toHaveBeenCalledTimes(1);
+    expect(mockPersistMessage).toHaveBeenCalledWith(
+      CONV_A,
+      expect.objectContaining({
+        id: `asst-${REQUEST_A}`,
+        role: 'assistant',
+        content: PARTIAL_CONTENT,
+        done: true,
+      })
+    );
+  });
 });

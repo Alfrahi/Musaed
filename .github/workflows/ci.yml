@@ -116,7 +116,7 @@ jobs:
         run: pnpm test
 
       # Re-runs the unit suite with V8 coverage collection so the thresholds
-      # in apps/web/vitest.config.ts are enforced here: coverage thresholds
+      # in apps/web/vitest.config.mts are enforced here: coverage thresholds
       # are only evaluated when coverage is collected, so a plain `pnpm test`
       # run can never fail on them.
       - name: Enforce coverage thresholds

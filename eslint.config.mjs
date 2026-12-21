@@ -510,7 +510,7 @@ export default tseslint.config(
 
   // ── Vitest config exception ──────────────────────────────
   {
-    files: ['**/vitest*.config.ts'],
+    files: ['**/vitest*.config.{ts,mts}'],
     rules: {
       'no-restricted-syntax': 'off',
       'no-restricted-imports': 'off',

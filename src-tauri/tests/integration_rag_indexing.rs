@@ -4228,3 +4228,177 @@ The pipeline must store exactly what the chunker produces.
         }
     }
 }
+
+// ==================== CRASH MID-INDEX RESUMABILITY ====================
+
+/// A run that dies partway through the store phase must leave a usable,
+/// partially populated index: the file whose per-file transaction committed
+/// stays stored (durable), the interrupted file stores nothing, and the
+/// project surfaces the error. The next run resumes from the persisted
+/// state — the committed file is skipped by its unchanged content hash
+/// (never re-embedded), only the missing work is done, and the run
+/// completes to Ready with every file tracked.
+///
+/// The two corpus files are byte-length-identical twins except for one
+/// word, so both produce the same chunk count and the same number of embed
+/// batches regardless of the walker's file order; the trigger aborts only
+/// the marked twin's chunk inserts, making the interrupted file
+/// order-independent.
+#[tokio::test]
+async fn test_interrupted_run_preserves_committed_files_and_the_resume_embeds_only_missing_work() {
+    let tmp = TempDir::new().unwrap();
+    let path_str = tmp.path().to_str().unwrap().to_string();
+    let store = test_store(&tmp);
+    let proj_id = create_project(&store, "resume", &path_str, "test-model", &[]).await;
+
+    // Twins: identical length and shape → identical chunk counts and batch
+    // counts. The marker word aborts chunk inserts for its file only.
+    let body = "REPLACED large body for the resume test.\n".to_owned()
+        + &"Additional paragraph to grow the chunk count well past one batch.\n".repeat(1200);
+    std::fs::write(tmp.path().join("doc_0000.txt"), body.clone()).unwrap();
+    std::fs::write(
+        tmp.path().join("zz_blocked.txt"),
+        body.replace("Additional", "BLOCKED-ME"),
+    )
+    .unwrap();
+
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (server, _mock) = mock_embed_server_counting(768, counter.clone()).await;
+    let url = mock_url(&server);
+    let cancel = Arc::new(CancellationToken::new());
+
+    // Block chunk inserts for the marked twin's content only: its store
+    // transaction aborts (the interrupting event), while whichever file the
+    // walker reached first keeps its committed rows.
+    {
+        let s = store.write().await;
+        let conn = s.write_conn().await;
+        conn.execute_batch(
+            "CREATE TRIGGER block_marked_file_chunks BEFORE INSERT ON chunks
+             WHEN NEW.content LIKE '%BLOCKED-ME%'
+             BEGIN
+                 SELECT RAISE(ABORT, 'chunk insert blocked for the marked file');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let failed = run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        cancel.clone(),
+    )
+    .await;
+    assert!(
+        failed.is_err(),
+        "the interrupted store phase must fail the run"
+    );
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Error,
+        "the interrupted run must surface as a project error"
+    );
+
+    // Committed work survived the interruption: exactly the unmarked twin
+    // is stored (with its full chunk payload), the marked twin stores
+    // nothing.
+    let stored_before: Vec<(String, i64)> = {
+        let s = store.read().await;
+        let files = s.get_project_files(&proj_id).await.unwrap();
+        let mut out = Vec::new();
+        for f in files {
+            let chunks = s.get_file_chunks(f.id.unwrap()).await.unwrap().len() as i64;
+            out.push((f.relative_path, chunks));
+        }
+        out
+    };
+    assert_eq!(
+        stored_before.len(),
+        1,
+        "exactly the file committed before the interruption must be durable, got {stored_before:?}"
+    );
+    assert_ne!(
+        stored_before[0].0, "zz_blocked.txt",
+        "the interrupted file must not appear stored"
+    );
+    assert!(
+        stored_before[0].1 > 64,
+        "the committed file must span several embed batches for the resume count pin, got {}",
+        stored_before[0].1
+    );
+    let committed_chunks = stored_before[0].1;
+    let requests_interrupted = counter.load(std::sync::atomic::Ordering::SeqCst);
+
+    // The interrupting condition is gone (drop the trigger); the next run
+    // resumes from persisted state.
+    {
+        let s = store.write().await;
+        let conn = s.write_conn().await;
+        conn.execute_batch("DROP TRIGGER block_marked_file_chunks;")
+            .unwrap();
+    }
+
+    run_pipeline(
+        &store,
+        &proj_id,
+        &path_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        cancel.clone(),
+    )
+    .await
+    .expect("the resuming run must complete");
+
+    assert_eq!(
+        project_status(&store, &proj_id).await,
+        ProjectStatus::Ready,
+        "the resume must reach the ready state"
+    );
+    let stored_after: std::collections::HashMap<String, String> = {
+        let s = store.read().await;
+        s.get_project_files(&proj_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.relative_path, f.file_hash))
+            .collect()
+    };
+    assert_eq!(
+        stored_after.len(),
+        2,
+        "every file must be tracked after the resume, got {stored_after:?}"
+    );
+    // Already-stored files were skipped by hash: their rows kept the hashes
+    // recorded by the interrupted run.
+    {
+        let s = store.read().await;
+        for (path, _) in &stored_before {
+            let file = s
+                .get_file_by_path(&proj_id, path)
+                .await
+                .unwrap()
+                .expect("previously stored file must remain tracked");
+            assert_eq!(
+                Some(&file.file_hash),
+                stored_after.get(path),
+                "the resume must keep the committed hash for {path}"
+            );
+        }
+    }
+    // The resumed run embedded only the missing twin: exactly the dimension
+    // probe plus the missing file's batches — re-embedding the committed
+    // twin would need strictly more requests.
+    let expected_resume_requests = 1 + (committed_chunks as usize).div_ceil(64);
+    let requests_resume = counter.load(std::sync::atomic::Ordering::SeqCst) - requests_interrupted;
+    assert_eq!(
+        requests_resume, expected_resume_requests,
+        "the resume must embed only the missing file (probe + its batches), got {requests_resume}"
+    );
+}

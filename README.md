@@ -261,7 +261,7 @@ pnpm gate
 Powered by **Vitest** and **React Testing Library**:
 
 - Unit tests co-located with feature components and hooks, with coverage thresholds enforced in CI.
-- A dedicated integration suite (`vitest.integration.config.ts`) runs the `*.integration.test.ts` files, which drive the real Zustand stores and stream-lifecycle coordination with only the IPC transport mocked. The suite never passes vacuously: it is configured to fail when no integration files match.
+- A dedicated integration suite (`vitest.integration.config.mts`) runs the `*.integration.test.ts` files, which drive the real Zustand stores and stream-lifecycle coordination with only the IPC transport mocked. The suite never passes vacuously: it is configured to fail when no integration files match.
 
 ### 2. Visual Regression Testing (RTL / LTR)
 

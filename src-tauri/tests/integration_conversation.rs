@@ -783,3 +783,325 @@ async fn test_reopen_on_zero_byte_db_treats_as_fresh() {
     let convs = store.list_conversations().expect("list on fresh DB");
     assert!(convs.is_empty());
 }
+
+/// A database whose version-tracker table was created by a build predating
+/// checksum and execution-time recording — the columns absent entirely, not
+/// merely NULL — must be extended in place on the next open, its recorded
+/// rows adopted to the shipped digests, and every stored conversation and
+/// message must survive the upgrade byte-identically, serve, and accept new
+/// writes. Locale-specific content (Arabic title, Arabic message with emoji)
+/// must round-trip through the upgrade exactly as stored.
+#[tokio::test]
+async fn test_data_survives_the_pre_checksum_tracker_upgrade_and_the_store_serves_it() {
+    let (_dir, path) = temp_db_path();
+    let arabic_title = "مرحبا بالعالم";
+    let arabic_content = "هذا ردّ بالعربية مع رمز تعبيري 🎉 وترقيم LTR مختلط 123.";
+
+    // Build a current store with data before the tracker loses its columns.
+    {
+        let store = ConversationStore::new(&path).expect("initial store must open");
+        let conv = Conversation {
+            id: "upgrade-conv".into(),
+            title: arabic_title.into(),
+            model: "m".into(),
+            settings: ChatSettings::default(),
+            created_at: 1,
+            updated_at: 1,
+            messages: vec![],
+        };
+        store
+            .create_conversation(&conv)
+            .expect("create conversation");
+        store
+            .add_message(
+                "upgrade-conv",
+                &Message {
+                    id: "upgrade-msg".into(),
+                    role: "assistant".into(),
+                    content: arabic_content.into(),
+                    images: None,
+                    timestamp: 2,
+                    model: Some("m".into()),
+                    done: Some(true),
+                    request_id: Some("req-upgrade".into()),
+                    eval_count: Some(7),
+                    completion_tokens: None,
+                    prompt_eval_count: None,
+                    prompt_tokens: None,
+                    total_tokens: None,
+                    total_duration: None,
+                    eval_duration: None,
+                    rag_sources: None,
+                    error: None,
+                },
+            )
+            .expect("append message");
+    }
+
+    // Rebuild the tracker with the column set a build predating checksum
+    // recording created — columns gone entirely, `description` nullable,
+    // recorded version rows preserved — the exact shape an at-target
+    // database of that build carried on disk.
+    {
+        let conn = rusqlite::Connection::open(&path).expect("reopen raw connection");
+        conn.execute_batch(
+            "CREATE TABLE tracker_legacy_shape (
+                version INTEGER PRIMARY KEY,
+                description TEXT,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO tracker_legacy_shape (version, description, applied_at)
+                SELECT version, description, applied_at FROM _conversations_migrations;
+            DROP TABLE _conversations_migrations;
+            ALTER TABLE tracker_legacy_shape RENAME TO _conversations_migrations;",
+        )
+        .expect("downgrade the tracker to the pre-checksum shape");
+    }
+
+    // Reopen: the open path must extend the tracker in place, adopt the
+    // shipped digests, and serve the surviving data byte-identically.
+    {
+        let store = ConversationStore::new(&path)
+            .expect("a tracker predating checksum recording must be extended, not fail");
+        let fetched = store
+            .get_conversation_with_messages("upgrade-conv")
+            .expect("fetch upgraded conversation");
+        assert_eq!(fetched.title, arabic_title, "title must round-trip exactly");
+        assert_eq!(
+            fetched.messages.len(),
+            1,
+            "message must survive the upgrade"
+        );
+        assert_eq!(
+            fetched.messages[0].content, arabic_content,
+            "message content must round-trip exactly, including Arabic and emoji"
+        );
+        assert_eq!(fetched.messages[0].done, Some(true));
+        assert_eq!(fetched.messages[0].eval_count, Some(7));
+
+        // The upgraded database accepts new writes.
+        store
+            .add_message(
+                "upgrade-conv",
+                &Message {
+                    id: "post-upgrade-msg".into(),
+                    role: "user".into(),
+                    content: "سؤال بعد الترقية".into(),
+                    images: None,
+                    timestamp: 3,
+                    model: None,
+                    done: None,
+                    request_id: None,
+                    eval_count: None,
+                    completion_tokens: None,
+                    prompt_eval_count: None,
+                    prompt_tokens: None,
+                    total_tokens: None,
+                    total_duration: None,
+                    eval_duration: None,
+                    rag_sources: None,
+                    error: None,
+                },
+            )
+            .expect("write to the upgraded database");
+        let reloaded = store
+            .get_conversation_with_messages("upgrade-conv")
+            .expect("re-fetch after post-upgrade write");
+        assert_eq!(reloaded.messages.len(), 2);
+    }
+
+    // The tracker now carries the shipped checksum for every recorded row,
+    // so the next open verifies like any other database. (A fresh-stamped
+    // database records a single at-latest row; an incrementally upgraded one
+    // records every applied step — either way no recorded row may stay
+    // digest-less after adoption.)
+    {
+        let conn = rusqlite::Connection::open(&path).expect("reopen raw connection");
+        let (rows, with_digest, max_version): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*),
+                        COUNT(checksum),
+                        COALESCE(MAX(version), 0)
+                 FROM _conversations_migrations",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read tracker state");
+        assert!(rows > 0, "the tracker must still record versions");
+        assert_eq!(
+            rows, with_digest,
+            "every recorded version must carry a digest after adoption"
+        );
+        assert_eq!(
+            max_version, 7,
+            "the database must be recorded at the latest version"
+        );
+    }
+}
+
+/// The store's durability contract rests on its connection pragmas: WAL
+/// journaling (readers never block behind a writer), the busy timeout, and
+/// enforced foreign keys. The pragmas must be active on an opened store, and
+/// a reader on a second connection must see the pre-write snapshot while a
+/// write transaction is in flight instead of failing or blocking.
+#[tokio::test]
+async fn test_wal_pragmas_active_and_readers_unblocked_during_a_write() {
+    let (_dir, path) = temp_db_path();
+    {
+        let store = ConversationStore::new(&path).expect("open store");
+        let conv = Conversation {
+            id: "wal-conv".into(),
+            title: "wal".into(),
+            model: "m".into(),
+            settings: ChatSettings::default(),
+            created_at: 1,
+            updated_at: 1,
+            messages: vec![],
+        };
+        store
+            .create_conversation(&conv)
+            .expect("create conversation");
+    }
+
+    {
+        let conn = rusqlite::Connection::open(&path).expect("reopen raw connection");
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("read journal mode");
+        assert_eq!(journal_mode, "wal", "the store must run in WAL mode");
+    }
+
+    // A write transaction in flight on one connection must not block or
+    // fail a reader on another: WAL readers snapshot the pre-write state.
+    let writer = rusqlite::Connection::open(&path).expect("open writer connection");
+    writer
+        .execute_batch("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;")
+        .expect("begin write transaction");
+    writer
+        .execute(
+            "INSERT INTO messages (id, conversation_id, role, content, timestamp)
+             VALUES ('wal-msg', 'wal-conv', 'user', 'in-flight write', 5)",
+            [],
+        )
+        .expect("insert inside the open transaction");
+
+    let reader = rusqlite::Connection::open(&path).expect("open reader connection");
+    let visible_rows: i64 = reader
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+        .expect("a WAL reader must read while a write transaction is open");
+    assert_eq!(
+        visible_rows, 0,
+        "the reader must see the pre-write snapshot"
+    );
+
+    writer.execute_batch("COMMIT;").expect("commit");
+    let committed: i64 = reader
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+        .expect("re-read after commit");
+    assert_eq!(committed, 1, "the reader must observe the commit");
+}
+
+/// Locale-specific content must persist byte-identically: Arabic titles and
+/// messages (with emoji and mixed-direction text) written through the store
+/// and read back from a fresh connection are exactly what was stored, and
+/// re-persisting the same message id overwrites in place (one row, latest
+/// content wins).
+#[tokio::test]
+async fn test_arabic_titles_and_messages_round_trip_through_persistence() {
+    let (_dir, path) = temp_db_path();
+    let title = "محادثة التجربة";
+    let first = "السطر الأول بالعربية 🎉";
+    let replaced = "النص المُحدَّث بعد الإعادة — same message id, new content.";
+
+    {
+        let store = ConversationStore::new(&path).expect("open store");
+        let conv = Conversation {
+            id: "arabic-conv".into(),
+            title: title.into(),
+            model: "m".into(),
+            settings: ChatSettings::default(),
+            created_at: 1,
+            updated_at: 1,
+            messages: vec![],
+        };
+        store
+            .create_conversation(&conv)
+            .expect("create conversation");
+        store
+            .add_message(
+                "arabic-conv",
+                &Message {
+                    id: "arabic-msg".into(),
+                    role: "assistant".into(),
+                    content: first.into(),
+                    images: None,
+                    timestamp: 2,
+                    model: Some("m".into()),
+                    done: Some(true),
+                    request_id: Some("req-arabic".into()),
+                    eval_count: None,
+                    completion_tokens: None,
+                    prompt_eval_count: None,
+                    prompt_tokens: None,
+                    total_tokens: None,
+                    total_duration: None,
+                    eval_duration: None,
+                    rag_sources: None,
+                    error: None,
+                },
+            )
+            .expect("append Arabic message");
+    }
+
+    // A fresh connection (new store instance on the same file) reads back
+    // exactly what was stored.
+    {
+        let store = ConversationStore::new(&path).expect("reopen store");
+        let listed = store.list_conversations().expect("list conversations");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].title, title,
+            "Arabic title must round-trip exactly"
+        );
+        let fetched = store
+            .get_conversation_with_messages("arabic-conv")
+            .expect("fetch conversation");
+        assert_eq!(fetched.messages.len(), 1);
+        assert_eq!(fetched.messages[0].content, first);
+
+        // Re-persisting the same message id overwrites: one row, latest
+        // content wins (upsert, no duplicate).
+        store
+            .add_message(
+                "arabic-conv",
+                &Message {
+                    id: "arabic-msg".into(),
+                    role: "assistant".into(),
+                    content: replaced.into(),
+                    images: None,
+                    timestamp: 2,
+                    model: Some("m".into()),
+                    done: Some(true),
+                    request_id: Some("req-arabic".into()),
+                    eval_count: None,
+                    completion_tokens: None,
+                    prompt_eval_count: None,
+                    prompt_tokens: None,
+                    total_tokens: None,
+                    total_duration: None,
+                    eval_duration: None,
+                    rag_sources: None,
+                    error: None,
+                },
+            )
+            .expect("re-persist the same message id");
+        let after = store
+            .get_conversation_with_messages("arabic-conv")
+            .expect("fetch after upsert");
+        assert_eq!(after.messages.len(), 1, "upsert must not duplicate rows");
+        assert_eq!(
+            after.messages[0].content, replaced,
+            "latest content must win"
+        );
+    }
+}

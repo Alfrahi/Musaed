@@ -14,8 +14,8 @@ export default defineConfig({
     globals: true,
     setupFiles: ['./src/tests/setup.ts'],
     alias: {
-      '@': path.resolve(__dirname, './src'),
-      '@musaed/contracts': path.resolve(__dirname, '../../packages/contracts/src'),
+      '@': path.resolve(import.meta.dirname, './src'),
+      '@musaed/contracts': path.resolve(import.meta.dirname, '../../packages/contracts/src'),
     },
   },
 });

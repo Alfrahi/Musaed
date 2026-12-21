@@ -42,7 +42,7 @@ export default defineConfig({
             '../../packages/contracts/src/**/*.{test,spec}.?(c|m)[jt]s?(x)',
           ],
           // The three error-boundary suites run in the project below; the
-          // integration suite has its own config (vitest.integration.config.ts).
+          // integration suite has its own config (vitest.integration.config.mts).
           exclude: [
             'src/components/ui/ErrorBoundary.test.tsx',
             'src/components/ui/FeatureErrorBoundary.test.tsx',
@@ -54,8 +54,8 @@ export default defineConfig({
           globals: true,
           setupFiles: ['./src/tests/setup.ts', './vitest.setup.ts'],
           alias: {
-            '@': path.resolve(__dirname, './src'),
-            '@musaed/contracts': path.resolve(__dirname, '../../packages/contracts/src'),
+            '@': path.resolve(import.meta.dirname, './src'),
+            '@musaed/contracts': path.resolve(import.meta.dirname, '../../packages/contracts/src'),
           },
           pool: 'vmThreads',
         },
@@ -83,8 +83,8 @@ export default defineConfig({
           globals: true,
           setupFiles: ['./src/tests/setup.ts', './vitest.setup.ts'],
           alias: {
-            '@': path.resolve(__dirname, './src'),
-            '@musaed/contracts': path.resolve(__dirname, '../../packages/contracts/src'),
+            '@': path.resolve(import.meta.dirname, './src'),
+            '@musaed/contracts': path.resolve(import.meta.dirname, '../../packages/contracts/src'),
           },
         },
       },

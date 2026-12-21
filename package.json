@@ -50,11 +50,11 @@
     "vitest": "^5.1.2"
   },
   "lint-staged": {
-    "apps/**/*.{js,jsx,ts,tsx}": [
+    "apps/**/*.{js,jsx,mjs,ts,tsx,mts}": [
       "eslint --fix",
       "prettier --write"
     ],
-    "packages/**/*.{js,jsx,ts,tsx}": [
+    "packages/**/*.{js,jsx,mjs,ts,tsx,mts}": [
       "eslint --fix",
       "prettier --write"
     ],
