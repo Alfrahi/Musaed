@@ -4,6 +4,8 @@ import { useEffect, useState } from 'react';
 import dynamic from 'next/dynamic';
 import Image from 'next/image';
 import { useIsHydrated, useActiveModal, useOpenModal, useCloseModal } from '@/store/hooks';
+import { useCurrentConversationId } from '@/store/conversation-store';
+import { useMessageStore } from '@/store/message-store';
 import { useLanguage } from '@/store/settings-store';
 import { Sliders, Library } from 'lucide-react';
 import { AnimatePresence } from 'framer-motion';
@@ -14,6 +16,7 @@ import { cn } from '@/lib/utils';
 import { isMac as detectIsMac, isWindows as detectIsWindows } from '@/lib/platform';
 import { checkIsTauri } from '@/lib/ipc';
 import { Button } from '@/components/ui/button';
+import { FeatureErrorBoundary } from '@/components/ui';
 
 import {
   useTauriEvents,
@@ -147,6 +150,15 @@ const HomeClient = () => {
   const { reconnect } = useOllamaConnection();
   const [mounted, setMounted] = useState(false);
   const { t, isRtl } = useTranslation(language);
+  const currentConversationId = useCurrentConversationId();
+  // Primitive selector on purpose: the chat boundary's reset key tracks how
+  // many messages the active conversation holds, not the array identity —
+  // token streaming rewrites the last message in place, so only a real
+  // message add/remove/load (or a conversation switch) re-renders the shell
+  // and can clear a tripped chat boundary.
+  const activeMessageCount = useMessageStore((s) =>
+    currentConversationId ? (s.messages[currentConversationId]?.length ?? 0) : 0
+  );
 
   useTauriEvents();
   useAbortStreamsOnUnmount();
@@ -168,7 +180,14 @@ const HomeClient = () => {
 
   return (
     <main id="main" className="bg-background flex h-screen overflow-hidden font-sans">
-      <Sidebar />
+      {/* Feature containment: a render failure in the sidebar or the chat
+          window shows an in-place fallback instead of unmounting the whole
+          app; the root boundary remains the last resort. The chat boundary
+          also resets when the active conversation or its message count
+          changes, so arriving messages recover the view without a reload. */}
+      <FeatureErrorBoundary>
+        <Sidebar />
+      </FeatureErrorBoundary>
       <div className="border-is border-sidebar-border flex min-w-0 flex-1 flex-col">
         <AppHeader
           isTauri={isTauri}
@@ -181,20 +200,50 @@ const HomeClient = () => {
           t={t}
         />
         <div className="relative flex min-h-0 flex-1 flex-col">
-          <ChatWindowDynamic
-            onInstallModel={() => openModal('library')}
-            onStartOllama={() => void reconnect()}
-          />
+          <FeatureErrorBoundary resetKeys={[currentConversationId, activeMessageCount]}>
+            <ChatWindowDynamic
+              onInstallModel={() => openModal('library')}
+              onStartOllama={() => void reconnect()}
+            />
+          </FeatureErrorBoundary>
           <InputAreaDynamic />
         </div>
       </div>
+      {/* Each modal is guarded individually so one modal's render failure
+          shows its own overlay fallback instead of unmounting the app shell.
+          The explicit keys keep a tripped boundary from surviving a direct
+          modal-to-modal switch — a fresh modal always gets a fresh boundary. */}
       <AnimatePresence>
-        {activeModal === 'settings' && <SettingsModal isOpen={true} onClose={closeModal} />}
-        {activeModal === 'library' && <ModelLibrary isOpen={true} onClose={closeModal} />}
-        {activeModal === 'info' && <InfoModal isOpen={true} onClose={closeModal} />}
-        {activeModal === 'search' && <SearchModalDynamic isOpen={true} onClose={closeModal} />}
-        {activeModal === 'cheatsheet' && <ShortcutCheatsheet isOpen={true} onClose={closeModal} />}
-        {activeModal === 'commandPalette' && <CommandPalette isOpen={true} onClose={closeModal} />}
+        {activeModal === 'settings' && (
+          <FeatureErrorBoundary key="settings" presentation="overlay">
+            <SettingsModal isOpen={true} onClose={closeModal} />
+          </FeatureErrorBoundary>
+        )}
+        {activeModal === 'library' && (
+          <FeatureErrorBoundary key="library" presentation="overlay">
+            <ModelLibrary isOpen={true} onClose={closeModal} />
+          </FeatureErrorBoundary>
+        )}
+        {activeModal === 'info' && (
+          <FeatureErrorBoundary key="info" presentation="overlay">
+            <InfoModal isOpen={true} onClose={closeModal} />
+          </FeatureErrorBoundary>
+        )}
+        {activeModal === 'search' && (
+          <FeatureErrorBoundary key="search" presentation="overlay">
+            <SearchModalDynamic isOpen={true} onClose={closeModal} />
+          </FeatureErrorBoundary>
+        )}
+        {activeModal === 'cheatsheet' && (
+          <FeatureErrorBoundary key="cheatsheet" presentation="overlay">
+            <ShortcutCheatsheet isOpen={true} onClose={closeModal} />
+          </FeatureErrorBoundary>
+        )}
+        {activeModal === 'commandPalette' && (
+          <FeatureErrorBoundary key="commandPalette" presentation="overlay">
+            <CommandPalette isOpen={true} onClose={closeModal} />
+          </FeatureErrorBoundary>
+        )}
       </AnimatePresence>
     </main>
   );

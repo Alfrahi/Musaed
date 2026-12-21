@@ -10,9 +10,22 @@ import { sanitizeError } from '@musaed/contracts';
 import { config } from '@/lib/config';
 import { Button } from '@/components/ui/button';
 
+/** Custom fallback renderer for contained boundaries. `reset` clears the
+ * trapped error so the guarded subtree re-renders in place. */
+type FallbackRender = (info: { error: Error | null; reset: () => void }) => ReactNode;
+
 interface Props {
   children: ReactNode;
   t: (key: string) => string;
+  /**
+   * Values whose change clears a trapped error so children render again in
+   * place. Compared element-wise between renders: a freshly-created array
+   * with equal elements never resets, so unrelated parent re-renders cannot
+   * clear a live error (or loop a tripped boundary).
+   */
+  resetKeys?: unknown[];
+  /** Renders the error UI instead of the built-in full-page fallback. */
+  fallback?: FallbackRender;
 }
 
 interface State {
@@ -20,6 +33,18 @@ interface State {
   error: Error | null;
   errorType: 'network' | 'ollama' | 'general';
 }
+
+/**
+ * Whether any resetKeys value actually changed between renders. `undefined`
+ * counts as an empty list, matching the "no keys" default, so adding or
+ * removing the prop while tripped also recovers.
+ */
+const resetKeysChanged = (prev: Props['resetKeys'], next: Props['resetKeys']): boolean => {
+  const prevKeys = prev ?? [];
+  const nextKeys = next ?? [];
+  if (prevKeys.length !== nextKeys.length) return true;
+  return nextKeys.some((key, index) => !Object.is(key, prevKeys[index]));
+};
 
 class ErrorBoundary extends Component<Props, State> {
   public state: State = {
@@ -45,6 +70,22 @@ class ErrorBoundary extends Component<Props, State> {
       componentStack: errorInfo.componentStack,
     });
   }
+
+  public componentDidUpdate(prevProps: Props) {
+    // In-place recovery: when the caller signals that the guarded region
+    // changed (resetKeys, e.g. the active conversation or its message count)
+    // while this boundary is tripped, clear the error so the subtree renders
+    // again instead of waiting for a reload. Unchanged keys leave the error
+    // in place — a deterministically-failing subtree re-trips immediately and
+    // stays tripped rather than looping render → catch → reset.
+    if (this.state.hasError && resetKeysChanged(prevProps.resetKeys, this.props.resetKeys)) {
+      this.setState({ hasError: false, error: null, errorType: 'general' });
+    }
+  }
+
+  private resetInPlace = () => {
+    this.setState({ hasError: false, error: null, errorType: 'general' });
+  };
 
   private getErrorUI = () => {
     const { t } = this.props;
@@ -106,9 +147,16 @@ class ErrorBoundary extends Component<Props, State> {
   };
 
   public render() {
-    const { t } = this.props;
+    const { t, fallback } = this.props;
 
     if (this.state.hasError) {
+      // Contained (feature-level) boundaries supply their own fallback —
+      // typically a localized in-region notice whose retry resets in place.
+      // Without one, the built-in full-page UI renders as before.
+      if (fallback) {
+        return fallback({ error: this.state.error, reset: this.resetInPlace });
+      }
+
       const errorUI = this.getErrorUI();
       const Icon = errorUI.icon;
 
@@ -159,11 +207,23 @@ class ErrorBoundary extends Component<Props, State> {
   }
 }
 
-const ErrorBoundaryWithTranslation = ({ children }: { children: ReactNode }) => {
+const ErrorBoundaryWithTranslation = ({
+  children,
+  resetKeys,
+  fallback,
+}: {
+  children: ReactNode;
+  resetKeys?: unknown[];
+  fallback?: FallbackRender;
+}) => {
   const globalSettings = useSettingsStore((s) => s.globalSettings);
   const { t } = useTranslation(globalSettings.language);
 
-  return <ErrorBoundary t={t}>{children}</ErrorBoundary>;
+  return (
+    <ErrorBoundary t={t} resetKeys={resetKeys} fallback={fallback}>
+      {children}
+    </ErrorBoundary>
+  );
 };
 
 export default ErrorBoundaryWithTranslation;
