@@ -72,6 +72,18 @@ Properties of the policy:
   schema does not store it, so after a restart a truncated reply renders as a
   completed message. Documented deliberately; changing it would be a schema
   change, not a policy tweak.
+- The policy can only persist what the coordinator observes, so the stream
+  loop guarantees every exit path reaches the coordinator as a terminal
+  state. A transport read failure, or a clean stream close arriving before
+  the `done` completion marker, emits exactly one terminal `ollama-error`
+  event (`NETWORK_ERROR` code, request id attached) — `stopStream` then
+  flushes and persists the partial instead of the UI waiting on its
+  inactivity watchdog with no resolution. Normal completion and
+  cancellation stay silent, and once the `done` marker is seen the
+  transport-failure and early-EOF paths stay silent too, so those paths can
+  never produce a second terminal outcome after completion; the idle
+  timeout keeps its pre-existing single-emission behavior, and a late
+  timeout after completion is absorbed by the frontend's resolution guard.
 
 ## Quit-time behavior and durability ceiling
 

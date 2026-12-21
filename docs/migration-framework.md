@@ -11,8 +11,9 @@ Schema evolution in Musaed runs in two independent systems:
   [ADR 0006](./adr/0006-frontend-store-migrations-via-zustand.md) for why the
   stores consolidate on the native mechanism.
 - **Backend (Rust/SQLite):** a code-based migration framework under
-  `src-tauri/src/migrations/` with version tracking, rollback support, and
-  idempotent execution (conversations v7, rag v6).
+  `src-tauri/src/migrations/` with version tracking, checksum-verified step
+  integrity, rollback support, and idempotent execution (conversations v7,
+  rag v7).
 
 The two systems share no runtime code. The only shared surface is the read-only
 IPC reporting API for the backend migrations (`migrationApi.status/list`).

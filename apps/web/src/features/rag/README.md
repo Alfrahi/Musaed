@@ -73,6 +73,8 @@ The components below live in `components/` but are **not** re-exported from `ind
 | `cmd_rag_set_embedding_model` | Set the embedding model for a project         |
 | `cmd_dialog_open_file`        | Open file dialog for project selection        |
 
+The three indexing commands (`cmd_rag_index_project`, `cmd_rag_reindex_project`, `cmd_rag_retry_index_project`) are acceptance-style: they validate the request, supersede any live run, and return as soon as the background run task is spawned — the run's progress, completion, and failure outcomes then arrive only through the `rag-index-progress`, `rag-index-complete`, and `rag-index-error` events. Request-level failures (invalid input, unknown project, rate limiting) still return a synchronous error envelope before any run exists.
+
 ## State Schemas
 
 | Store      | Version | Persistence Key |

@@ -30,10 +30,10 @@ A privacy-first, fully offline native desktop AI assistant built on **Tauri 2**,
   - **Hybrid Retrieval Engine**: Combines vector cosine similarity (`sqlite-vec`) and lexical BM25 ranking via a weighted linear formula (0.6 vector weight / 0.4 saturating BM25 score).
   - **Context Assembly & Citation Tracking**: Formats retrieved code and text chunks into structured system context within a configurable character budget (`MAX_RAG_CONTEXT_CHARS`), preserving source file paths, line ranges, and citations.
   - **Deduplication & Incremental Indexing**: Fast file and chunk content hashing via `xxhash-rust` (XXH3) to skip unchanged content during re-indexing.
-  - **Non-Blocking Background Pipeline**: Asynchronous, cancellable indexing pipeline reporting real-time progress events.
+  - **Non-Blocking Background Pipeline**: Asynchronous, cancellable indexing pipeline — the index command returns as soon as the run is accepted, and progress, completion, and failure outcomes arrive as real-time events.
 - **Ollama Model Management**:
   - Model library browser to inspect installed Ollama models, pull new models with progress tracking, and delete models.
-  - Real-time download progress tracking with byte-level streaming updates and cancellation support.
+  - Real-time download progress tracking with byte-level streaming updates and cancellation support; a pull that ends without success (a transport failure, or a clean close before the success marker) surfaces a terminal error instead of stalling.
   - Per-model sampling parameters (temperature, top-p, context length) via `ModelParamsPanel`.
   - Model switching with active stream abort on unmount or switch to prevent orphaned requests.
 - **Conversation Organization & Search**:
@@ -57,7 +57,7 @@ A privacy-first, fully offline native desktop AI assistant built on **Tauri 2**,
   - Domain-Driven Design (DDD) frontend modules gated by machine-validated manifests (`feature.manifest.ts`).
   - Centralized IPC bridge (`apps/web/src/lib/ipc.ts`) preventing unauthorized Tauri calls or internal leaks.
   - Strict compile-time and CI contract alignment (`pnpm validate:contracts --strict`) between Rust commands and TypeScript interfaces.
-  - Transactional, code-based SQLite migration framework with automated version tracking (Conversation DB v7, RAG DB v6) and rollback support for reversible conversation migrations. RAG DB v6 is a data migration that rewrites indexed file paths stored with Windows separators (`\`) to the canonical `/`-separated form, so Windows-authored indexes resolve like natively indexed ones.
+  - Transactional, code-based SQLite migration framework with automated version tracking and checksum-verified integrity (Conversation DB v7, RAG DB v7) and rollback support for reversible conversation migrations. RAG DB v7 rebuilds the vector index table with a per-project partition key so one project's search window can no longer be crowded out by another project's vectors; v6 is the data migration that rewrites indexed file paths stored with Windows separators (`\`) to the canonical `/`-separated form, so Windows-authored indexes resolve like natively indexed ones.
   - Structured logging with trace IDs, IPC latency statistics, error redaction, and log sanitization.
 
 ---
@@ -309,7 +309,7 @@ For in-depth architectural specifications and subsystem guides, refer to:
 - **Zero Network Telemetry**: Musaed makes zero external network requests. All LLM operations communicate strictly with local loopback endpoints (e.g., `http://127.0.0.1:11434`).
 - **Local-Only Storage**: All conversation transcripts, vector embeddings, and configurations are stored in local SQLite databases within the user's application data directory.
 - **Path Traversal Protection**: All filesystem operations are validated through `path_guard.rs` to prevent directory traversal exploits.
-- **Log Sanitization & Error Redaction**: Structured trace logs and backend error payloads are sanitized to strip system paths, ANSI codes, and control characters before output.
+- **Log Sanitization & Error Redaction**: Structured trace logs and backend error payloads are sanitized to strip system paths, ANSI codes, and control characters before output. Persisted log context passes through the same redaction pipeline (nested paths, URLs, and credentials), oversized context degrades to a bounded preview instead of an unbounded record, and backend log records are collapsed to single lines so user-controlled values cannot forge additional log entries.
 
 ---
 

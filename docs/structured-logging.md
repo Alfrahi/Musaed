@@ -63,7 +63,7 @@ The IPC latency layer uses the same pipeline: `callInternal` dispatches a `budge
 
 ### One-Off Logging
 
-For simple, non-structured logging use the `logger` utility in `apps/web/src/lib/logger.ts`. It sanitizes messages (redacts paths/URLs via the contract's `sanitizeError`), truncates at 2048 chars, and persists through `cmd_logs_append` when running inside Tauri:
+For simple, non-structured logging use the `logger` utility in `apps/web/src/lib/logger.ts`. It sanitizes messages (redacts paths/URLs via the contract's `sanitizeError`), truncates messages at 2048 chars, redacts the structured context through the contract's `redactContext` (every string leaf and object key, so nested paths, URLs, and credentials never reach disk verbatim), bounds the serialized context at 4096 characters — beyond it the context degrades to a bounded `preview` value — and persists through `cmd_logs_append` when running inside Tauri:
 
 ```typescript
 import { logger } from '@/lib/logger';
@@ -82,7 +82,7 @@ The Rust logging domain lives in `src-tauri/src/logging/` (module `crate::loggin
 
 ### Appending a trace entry
 
-The `cmd_trace_append` command validates the input (`validate_trace_input`: UUID trace id, feature/action/message lengths, context field/value caps), assigns `timestamp` and a `spanId` when the caller omitted one, serializes the entry to a JSON line, and writes it through the channel logger.
+The `cmd_trace_append` command validates the input (`validate_trace_input`: UUID trace id, feature/action/message lengths, context field-count and key-length caps), bounds every context value by its serialized length (`bound_context_values` — an oversized value becomes the `[CONTEXT TRUNCATED]` placeholder instead of failing the record), assigns `timestamp` and a `spanId` when the caller omitted one, serializes the entry to a JSON line, and writes it through the channel logger.
 
 Backend code emits a trace entry through `emit_trace`:
 
@@ -97,7 +97,7 @@ emit_trace(entry);
 
 `logger.rs` owns the channel-based writer: log lines flow through a bounded channel to a dedicated writer thread that flushes periodically and rotates the file (`musaed.log` → `musaed.log.1` → `musaed.log.2`) at 5 MiB, keeping three backups. `get_log_path` resolves the log file location (`<app_data_dir>/musaed/logs/musaed.log`) and is shared by the read and clear commands.
 
-Frontend-originated entries are written with a `[FRONTEND]` prefix and pass through `sanitizer::sanitize_log_entry` first, so cross-origin injection into the log stream is visible and sensitive content is redacted.
+Frontend-originated entries are written with a `[FRONTEND]` prefix and pass through `sanitizer::sanitize_log_entry` first, so cross-origin injection into the log stream is visible and sensitive content is redacted. Every backend record rendered by `format_log_line` (`[timestamp] LEVEL - payload`) goes through the same sanitizer: multi-line payloads collapse into a single line, ANSI escapes are stripped, and the record is length-bounded, so a user-controlled value (a conversation title, a search query) can never forge additional log lines.
 
 ## IPC Surface
 
@@ -118,14 +118,14 @@ The settings Log Viewer fetches the real log file through `cmd_logs_read`:
 
 Trace entries are validated against these constraints (see `src-tauri/src/generated_validation.rs`):
 
-| Field            | Limit       | Description               |
-| ---------------- | ----------- | ------------------------- |
-| `feature`        | 1-64 chars  | Feature domain name       |
-| `action`         | 1-128 chars | Action name               |
-| `message`        | 1-10 KiB    | Human-readable message    |
-| `context` fields | ≤50         | Number of key-value pairs |
-| `context` value  | ≤2 KiB      | Per-value string length   |
-| `traceId`        | —           | Must parse as a UUID      |
+| Field            | Limit       | Description                                                                                                                                            |
+| ---------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `feature`        | 1-64 chars  | Feature domain name                                                                                                                                    |
+| `action`         | 1-128 chars | Action name                                                                                                                                            |
+| `message`        | 1-10 KiB    | Human-readable message                                                                                                                                 |
+| `context` fields | ≤50         | Number of key-value pairs                                                                                                                              |
+| `context` value  | ≤2 KiB      | Serialized length per value (every JSON kind); oversized values are replaced with `[CONTEXT TRUNCATED]` after validation instead of failing the record |
+| `traceId`        | —           | Must parse as a UUID                                                                                                                                   |
 
 ## Best Practices
 

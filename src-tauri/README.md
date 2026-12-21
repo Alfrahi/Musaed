@@ -55,14 +55,14 @@ src-tauri/
     │   ├── mod.rs
     │   ├── commands.rs   # chat, abort, check_health commands
     │   ├── service.rs    # Chat streaming service
-    │   ├── streaming.rs   # Stream processing + backpressure
+    │   ├── streaming.rs   # Stream processing + backpressure; every abnormal stream end emits exactly one terminal error event
     │   ├── abort_service.rs # Stream cancellation
     │   ├── health_service.rs
     │   ├── model_service.rs
     │   ├── title_service.rs
     │   ├── title.rs       # Title generation command
     │   ├── modelfile.rs   # Modelfile handling
-    │   ├── pull_stream.rs # Model pull streaming
+    │   ├── pull_stream.rs # Model pull streaming; classifies every ending (Completed/Cancelled/Failed) and emits `pull-error` for every failure ending
     │   └── models.rs      # Model management commands (get, pull, delete, validate)
     ├── rag/              # RAG domain
     │   ├── mod.rs
@@ -94,7 +94,7 @@ src-tauri/
     │   ├── version_tracker.rs
     │   ├── service.rs
     │   ├── commands.rs   # Tauri commands (run, rollback, status, list)
-    │   ├── rag.rs        # RAG DB migrations (v1–v6)
+    │   ├── rag.rs        # RAG DB migrations (v1–v7)
     │   └── conversations/ # Conversation DB migrations (v1–v7)
     └── logging/         # Structured logging & tracing
         ├── mod.rs
@@ -112,7 +112,7 @@ Each domain follows the same pattern: commands are thin adapters, business logic
 | Domain          | Modules                          | Store type               | Schema versions |
 | --------------- | -------------------------------- | ------------------------ | --------------- |
 | `ollama/`       | chat, streaming, models, health  | Stateless (HTTP client)  | —               |
-| `rag/`          | indexing, search, embedder        | `RagStore` (SQLite)      | v1–v6           |
+| `rag/`          | indexing, search, embedder        | `RagStore` (SQLite)      | v1–v7           |
 | `conversation/` | CRUD, search                      | `ConversationStore` (SQLite) | v1–v7      |
 | `migrations/`    | run, rollback, version tracking   | — (operates on DBs)      | —               |
 | `logging/`      | trace, file logger, sanitizer     | — (in-memory + file)      | —               |
@@ -141,7 +141,7 @@ Command names follow the `cmd_<domain>_<action>` convention and are mirrored in 
 
 Musaed uses a code-based (not SQL file) migration framework. Migrations are Rust functions that execute SQL within transactions, with version tracking stored in SQLite metadata tables (`_conversations_migrations`).
 
-The conversation database is at schema version **7** (`migrations/conversations/mod.rs`). The RAG database is at schema version **6** (`migrations/rag.rs`; v6 rewrites indexed file paths stored with Windows separators to the canonical `/` form). Both run through the migration framework — RAG versioning is unified through `_rag_migrations`.
+The conversation database is at schema version **7** (`migrations/conversations/mod.rs`). The RAG database is at schema version **7** (`migrations/rag.rs`; v7 rebuilds `vec_chunks` with a per-project partition key so the vector top-k window is computed per queried project, and v6 rewrites indexed file paths stored with Windows separators to the canonical `/` form). Both run through the migration framework — RAG versioning is unified through `_rag_migrations`.
 
 - Migrations run automatically on app startup
 - Rollback support for rollbackable migrations
@@ -197,6 +197,7 @@ Integration tests live in `src-tauri/tests/`:
 - `hybrid_search.rs` — RAG hybrid search correctness tests
 - `integration_migrations_ipc.rs` — migration IPC command integration tests
 - `integration_rag_indexing.rs` — RAG indexing integration tests
+- `integration_rag_services.rs` — RAG service-layer integration tests
 - `legacy_tracker_table.rs` — legacy version-table migration tests
 - `serde_fixtures.rs` — serializes representative Rust models and compares the JSON against checked-in fixtures that the contracts package parses with the matching zod schemas
 

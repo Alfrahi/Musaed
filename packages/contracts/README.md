@@ -10,7 +10,7 @@ Shared TypeScript contracts — the single source of truth for types, schemas, a
 - Define **migration framework contracts** (schemas, error types) for the SQLite schema migration system (`migrations.ts`)
 - Define **IPC latency budgets** per command (`latency.ts`)
 - Define **structured error types** (`errors.ts`)
-- Provide shared **utility functions** (sanitize)
+- Provide shared **utility functions** (error sanitization and log-context redaction)
 
 ## Architecture
 
@@ -51,7 +51,8 @@ packages/contracts/
     │   └── validation.ts
     └── utils/
         ├── sanitize.ts
-        └── sanitize.test.ts
+        ├── sanitize.test.ts
+        └── redact-context.test.ts
 ```
 
 ## Public API

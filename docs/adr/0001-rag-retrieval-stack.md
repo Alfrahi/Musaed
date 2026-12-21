@@ -121,6 +121,16 @@ cannot:
 - The tokenizer must stay shared between indexing, statistics maintenance,
   and query scoring (single `tokenize` function); divergent tokenization on
   any side would silently skew document frequencies.
+- The vector leg's candidate window is scoped per project the same way the
+  lexical statistics are: `vec_chunks.project_id` is a vec0 `PARTITION KEY`
+  (migration v7 rebuilt the table; fresh databases are created partitioned),
+  so sqlite-vec computes the top-k window per partition and the query's
+  `project_id` constraint is pushed into the KNN scan. Before the key
+  existed, the window was cut across the shared table — another project's
+  vectors could crowd a queried project's best matches out of the top-k
+  result set. Scoping both legs at the storage layer keeps hybrid ranking
+  consistent: a project's candidates are always that project's corpus, under
+  either scoring path.
 
 ## Migration and rollback considerations
 
