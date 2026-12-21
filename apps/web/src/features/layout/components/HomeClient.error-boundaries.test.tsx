@@ -67,11 +67,14 @@ vi.mock('@/lib/i18n', () => ({
   }),
 }));
 
-vi.mock('@/lib/ipc', () => ({
-  checkIsTauri: () => false,
-  trayApi: { setTaskStatus: vi.fn() },
-  openerApi: { openUrl: vi.fn() },
-}));
+// Run the real IPC module: no test here drives a Tauri-only edge (the
+// fallback buttons that open external links are never clicked, and the
+// containment fallbacks recover in place), and the browser-preview rendering
+// path comes from the real environment detection reporting false — the
+// beforeEach below removes the bridge the shared setup installs. Outside
+// Tauri the transport resolves every call benignly (null results, no-op
+// listeners), so nothing needs to be fabricated.
+vi.unmock('@/lib/ipc');
 
 vi.mock('@/lib/platform', () => ({
   isMac: () => false,
@@ -170,6 +173,9 @@ describe('HomeClient feature containment', () => {
   let originalLocation: Location;
 
   beforeEach(() => {
+    // The shared setup installs a Tauri bridge for every file; these suites
+    // exercise the browser-preview path, so remove it before each test.
+    delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     // React logs caught errors to console — keep test output clean.
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     // jsdom's location.reload is non-configurable — swap the whole location

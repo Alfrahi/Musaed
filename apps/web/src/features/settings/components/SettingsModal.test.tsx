@@ -33,7 +33,7 @@ vi.mock('@/lib/i18n', () => ({
 // Mock the IPC dialog.ask — the reset flow opens a native dialog.
 // Constructor-arg implementation: the global per-test mock reset strips
 // chained stubs, so the default must be passed to vi.fn itself.
-vi.mock('@/lib/ipc', () => ({ dialog: { ask: vi.fn(async () => false) } }));
+vi.mock('@/lib/ipc', () => ({ dialogApi: { ask: vi.fn(async () => false) } }));
 
 // SettingsModal composes several feature sub-panels; mock them to keep the
 // smoke test isolated to SettingsModal's own contract with ModalLayout.

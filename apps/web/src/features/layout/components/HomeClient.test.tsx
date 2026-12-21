@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { AppHeader, default as HomeClient } from './HomeClient';
 
@@ -50,9 +50,19 @@ vi.mock('@/lib/i18n', () => ({
   }),
 }));
 
-vi.mock('@/lib/ipc', () => ({
-  checkIsTauri: () => false,
-}));
+// Run the real IPC module: this suite renders the browser-preview path, where
+// the real environment detection reports false because no Tauri bridge is
+// installed. The shared setup defines `__TAURI_INTERNALS__` for every file, so
+// the beforeEach below removes it — outside Tauri the transport resolves every
+// call benignly (null results, no-op listeners), so the real module is safe
+// and nothing is fabricated.
+vi.unmock('@/lib/ipc');
+
+beforeEach(() => {
+  // The shared setup installs a Tauri bridge for every file; these suites
+  // exercise the browser-preview path, so remove it before each test.
+  delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+});
 
 vi.mock('@/lib/platform', () => ({
   isMac: () => false,

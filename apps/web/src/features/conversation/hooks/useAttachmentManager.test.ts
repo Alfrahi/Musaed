@@ -3,13 +3,8 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { useAttachmentManager } from './useAttachmentManager';
 
-// Mock the IPC and utility modules
-vi.mock('@/lib/ipc', () => ({
-  checkIsTauri: vi.fn(() => true),
-  dialog: { open: vi.fn() },
-  fs: { readFile: vi.fn(), readTextFile: vi.fn() },
-}));
-
+// Mock the utility modules — the hook under test only orchestrates them; the
+// file/clipboard I/O they perform is the utils' own contract, not the hook's.
 vi.mock('@/lib/logger', () => ({
   logger: { error: vi.fn() },
 }));
