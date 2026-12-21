@@ -246,6 +246,10 @@ describe('useTauriEvents', () => {
     expect(unlistens[3]).toHaveBeenCalledTimes(1);
   });
 
+  // Suite-level anchor — the coalescer-partitioning failure class: token
+  // batches are keyed per (conversation, request id), so concurrent or
+  // back-to-back streams on one conversation flush under their own request
+  // ids and a stale stream's batch can never carry a newer stream's tokens.
   describe('rAF token coalescing', () => {
     it('buffers multiple tokens and flushes them in a single appendTokenBulk call on rAF', async () => {
       // Simulate an active stream

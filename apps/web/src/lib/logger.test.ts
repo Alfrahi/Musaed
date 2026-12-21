@@ -95,6 +95,9 @@ describe('Logger', () => {
     });
   });
 
+  // Suite-level anchor — the log-redaction failure class at the frontend
+  // persistence boundary: the context that reaches the backend log is the
+  // redacted, size-bounded shape, never the raw caller input.
   describe('persisted context redaction and size bounds', () => {
     it('persists object contexts with every string leaf redacted', async () => {
       (window as any).__TAURI_INTERNALS__ = { invoke: () => undefined };

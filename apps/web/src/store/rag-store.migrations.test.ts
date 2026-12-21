@@ -50,6 +50,10 @@ function seedEnvelope(
   backend.seed(STORE_FILE, STORE_KEY, { state, version });
 }
 
+// Suite-level anchor — the hydration-envelope failure class: every older
+// persisted envelope version rehydrates into salvaged state through the real
+// adapter, corrupt/foreign values fall back to a safe shape, and the
+// write-back keeps the `{state, version}` envelope shape.
 describe('rag store persisted-state migration (round-trip)', () => {
   let backend: ReturnType<typeof installTauriStoreBackend>;
 

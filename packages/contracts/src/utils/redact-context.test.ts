@@ -1,6 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import { redactContext } from '../index';
 
+// Suite-level anchor — the log-redaction failure class: anything a caller
+// passes as context (nested paths, URLs, credentials, stacks, hostile keys)
+// must leave the persistence boundary carrying no secret-bearing material,
+// whatever shape it arrived in.
+
 /**
  * Walks a redacted result along a key path so deep assertions do not need
  * intermediate casts.
