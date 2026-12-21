@@ -10,6 +10,10 @@
 //! - v2: rebuild `vec_chunks` with cosine distance metric
 //! - v3: shrink `vec_chunks` to 1024 dims + add `chunks_fts` full-text index
 //!
+//! Versions 1..=3 map 1:1 onto the legacy `PRAGMA user_version` steps that
+//! lived in `rag/store/connection.rs`; later steps (v4–v7) are framework-
+//! native. v7 rebuilds `vec_chunks` with a per-project partition key.
+//!
 //! Rollback is not supported for RAG steps (embedding rebuilds are
 //! one-directional; the index is re-derived from source files on the next
 //! indexing pass after any downgrade).
@@ -17,7 +21,7 @@
 use crate::migrations::MigrationStep;
 
 /// Latest migration version for the RAG database
-pub const LATEST_VERSION: u32 = 6;
+pub const LATEST_VERSION: u32 = 7;
 
 /// Gets the migration step for a specific version
 pub fn get_migration(version: u32) -> Option<MigrationStep> {
@@ -197,6 +201,43 @@ fn rag_step(version: u32) -> Option<MigrationStep> {
                                = replace(files.relative_path, '\\', '/')
                          AND converging.rowid < files.rowid
                    )",
+            ],
+        )),
+        // v7: rebuild `vec_chunks` with a `project_id` partition key. vec0
+        // computes the KNN top-k window over the whole virtual table, so in
+        // a multi-project database the rows of one project's window could
+        // all come from other projects' vectors; a partition key column
+        // makes the KNN scan read only the queried project's partition
+        // (`WHERE project_id = ?` is applied inside the vec0 scan), matching
+        // the deliberately per-project BM25 statistics.
+        //
+        // The embedding blobs live only in `vec_chunks` (the `chunks` table
+        // never stores them), so the vectors are copied out to a TEMP table
+        // before the virtual table is dropped, and reinserted afterwards.
+        // `chunks.project_id` is the authoritative project mapping for the
+        // reinsert; a vector whose chunk row no longer exists has no project
+        // to map to and is dropped by the inner join (it was already
+        // unusable: every search joins through `chunks`).
+        //
+        // Project statistics are deliberately NOT reset: vectors survive,
+        // so no reindex is forced (unlike the v2/v3 dimension rebuilds).
+        7 => Some(MigrationStep::irreversible(
+            7,
+            "Rebuild vec_chunks with a per-project partition key",
+            &[
+                "CREATE TEMP TABLE vec_chunks_project_backup AS
+                 SELECT chunk_id, embedding FROM vec_chunks",
+                "DROP TABLE vec_chunks",
+                "CREATE VIRTUAL TABLE vec_chunks USING vec0(
+                    chunk_id   INTEGER PRIMARY KEY,
+                    project_id TEXT PARTITION KEY,
+                    embedding  float[1024] distance_metric=cosine
+                )",
+                "INSERT INTO vec_chunks (chunk_id, project_id, embedding)
+                 SELECT b.chunk_id, c.project_id, b.embedding
+                 FROM vec_chunks_project_backup b
+                 JOIN chunks c ON c.id = b.chunk_id",
+                "DROP TABLE vec_chunks_project_backup",
             ],
         )),
         _ => None,

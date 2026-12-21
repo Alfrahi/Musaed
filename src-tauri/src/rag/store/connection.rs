@@ -118,10 +118,18 @@ CREATE TABLE IF NOT EXISTS bm25_doc_len (
 /// fallback (no vector extension) skips it. A database created without it
 /// gains the table on the next successful primary open, which re-runs this
 /// idempotent statement.
+///
+/// `project_id` is a partition key: sqlite-vec computes the KNN top-k
+/// window per partition, so a query constrained to one project scans only
+/// that project's vectors instead of cutting the window across the shared
+/// table. Legacy databases still holding the unpartitioned shape are
+/// rebuilt by migration v7 at open; existing tables are left untouched by
+/// the `IF NOT EXISTS` here.
 pub(super) const SCHEMA_VEC_SQL: &str = r#"
 CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
-    chunk_id  INTEGER PRIMARY KEY,
-    embedding float[1024] distance_metric=cosine
+    chunk_id   INTEGER PRIMARY KEY,
+    project_id TEXT PARTITION KEY,
+    embedding  float[1024] distance_metric=cosine
 );
 "#;
 
@@ -761,7 +769,7 @@ mod tests {
         }
         let upgraded = open_connection(&upgraded_path).unwrap();
 
-        for table in ["projects", "files", "chunks"] {
+        for table in ["projects", "files", "chunks", "vec_chunks"] {
             assert_eq!(
                 table_info(&fresh, table),
                 table_info(&upgraded, table),
@@ -803,5 +811,200 @@ mod tests {
                 table
             );
         }
+    }
+
+    /// A pre-partitioning (v6) database with committed vectors upgrades to
+    /// v7: every vector survives the vec_chunks rebuild, each carries the
+    /// project recorded on its chunk row, project statistics stay intact (a
+    /// reindex is NOT forced — the vectors were preserved, unlike the v2/v3
+    /// dimension rebuilds), and vector search works against the migrated
+    /// table.
+    #[test]
+    fn migration_v6_to_v7_preserves_vectors_and_partitions_them_per_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rag.db");
+        let padded_blob = |first: f32| -> Vec<u8> {
+            let mut v = vec![0.0f32; MAX_EMBEDDING_DIMENSION];
+            v[0] = first;
+            v.iter().flat_map(|f| f.to_le_bytes()).collect()
+        };
+
+        {
+            load_vec_extension().unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(PRAGMAS_SQL).unwrap();
+            conn.execute_batch(SCHEMA_SQL_CORE).unwrap();
+            conn.execute_batch(SCHEMA_VEC_SQL).unwrap();
+            // Force the pre-partitioning shape: SCHEMA_VEC_SQL now creates
+            // the partitioned table directly on fresh databases.
+            conn.execute_batch(
+                "DROP TABLE vec_chunks;
+                 CREATE VIRTUAL TABLE vec_chunks USING vec0(
+                     chunk_id  INTEGER PRIMARY KEY,
+                     embedding float[1024] distance_metric=cosine
+                 );",
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 6").unwrap();
+
+            conn.execute(
+                "INSERT INTO projects (id, name, path, embedding_model, created_at, updated_at, chunk_count, indexed_at)
+                 VALUES ('p', 'P', '/x', 'm', 't', 't', 2, 't')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (project_id, relative_path, file_hash, file_size, modified_at)
+                 VALUES ('p', 'a.rs', 'h', 1, 't')",
+                [],
+            )
+            .unwrap();
+            for (i, first) in [0.25f32, 0.5].into_iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO chunks (project_id, file_id, chunk_index, content, start_line, end_line)
+                     VALUES ('p', 1, ?1, ?2, ?3, ?3)",
+                    rusqlite::params![i as i64, format!("chunk {i}"), i as i64 + 1],
+                )
+                .unwrap();
+                let chunk_id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO vec_chunks (chunk_id, embedding) VALUES (?1, ?2)",
+                    rusqlite::params![chunk_id, padded_blob(first)],
+                )
+                .unwrap();
+            }
+            // A vector whose chunk row is gone has no project to map to; the
+            // rebuild must drop it rather than abort (it was already
+            // unreachable through search, which joins through chunks).
+            conn.execute(
+                "INSERT INTO vec_chunks (chunk_id, embedding) VALUES (9999, ?1)",
+                rusqlite::params![padded_blob(0.75)],
+            )
+            .unwrap();
+        }
+
+        let conn = open_connection(&db_path).unwrap();
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, rag_migrations::LATEST_VERSION);
+
+        // The rebuilt table exposes the partition column.
+        let rows: Vec<(i64, String)> = conn
+            .prepare("SELECT chunk_id, project_id FROM vec_chunks ORDER BY chunk_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![(1, "p".to_string()), (2, "p".to_string())],
+            "both vectors must survive, mapped to their chunk's project"
+        );
+
+        // Project statistics were NOT reset: no reindex is forced.
+        let (chunk_stat, indexed_at): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT chunk_count, indexed_at FROM projects WHERE id = 'p'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(chunk_stat, 2);
+        assert_eq!(indexed_at.as_deref(), Some("t"));
+
+        // Vector search works against the migrated table through the
+        // regular store path.
+        drop(conn);
+        let store = super::super::RagStore::open(&db_path).unwrap();
+        let results = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(store.search_similar(
+                "p",
+                &{
+                    let mut q = vec![0.0f32; MAX_EMBEDDING_DIMENSION];
+                    q[0] = 1.0;
+                    q
+                },
+                10,
+                0.0,
+            ))
+            .unwrap();
+        assert_eq!(
+            results.len(),
+            2,
+            "both preserved vectors must be searchable"
+        );
+        // Cosine distance orders the 0.5-weighted vector (closer) first.
+        assert_eq!(results[0].content, "chunk 1");
+        assert_eq!(results[1].content, "chunk 0");
+    }
+
+    /// A failure during the vec_chunks rebuild must leave the database at
+    /// its previous version with the original table intact: the step runs
+    /// inside the migration transaction, so the drop, the recreation, and
+    /// the backup table all roll back together and the next open retries.
+    #[test]
+    fn migration_v7_failure_mid_rebuild_rolls_back_to_the_prior_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rag.db");
+        {
+            load_vec_extension().unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(PRAGMAS_SQL).unwrap();
+            conn.execute_batch(SCHEMA_SQL_CORE).unwrap();
+            // Simulate a v6 database whose vector table cannot be read back
+            // (no embedding column): the rebuild's backup statement fails
+            // mid-step.
+            conn.execute_batch(
+                "CREATE TABLE vec_chunks (chunk_id INTEGER PRIMARY KEY, payload BLOB);
+                 INSERT INTO vec_chunks (chunk_id, payload) VALUES (7, x'0102');",
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 6").unwrap();
+        }
+
+        let err = open_connection(&db_path)
+            .expect_err("the rebuild must fail on an unreadable vector table");
+        assert!(
+            err.to_string().contains("migrations failed"),
+            "expected a migration failure, got: {err}"
+        );
+
+        // The failed step left no trace: version unchanged, the original
+        // table byte-intact, and no backup table left behind.
+        let conn = Connection::open(&db_path).unwrap();
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        let shape: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'vec_chunks'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            shape.contains("payload"),
+            "the original vec_chunks must be intact after the rollback: {shape}"
+        );
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM vec_chunks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master
+                 WHERE name = 'vec_chunks_project_backup'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            leftover, 0,
+            "the backup table must not survive the rollback"
+        );
     }
 }

@@ -2542,3 +2542,239 @@ async fn test_concurrent_statistics_rebuilds_agree_and_terminate() {
         assert_eq!(stats.avg_doc_len, first.avg_doc_len);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Vector window scoping: within one shared database file, the KNN candidate
+// window must be computed per queried project, and single-project results
+// must be byte-identical to the unscoped window.
+// ---------------------------------------------------------------------------
+
+/// Seeds one project with a single file whose chunks carry the given
+/// (content, embedding) pairs, through the combined write path production
+/// uses. Returns the file id.
+async fn seed_project_with_embeddings(
+    store: &RagStore,
+    project_id: &str,
+    relative_path: &str,
+    chunks: &[(&str, Vec<f32>)],
+) -> i64 {
+    store
+        .create_project(&make_test_project(
+            project_id,
+            project_id,
+            &format!("/tmp/{project_id}"),
+        ))
+        .await
+        .unwrap();
+    let file = FileRecord {
+        id: None,
+        project_id: project_id.to_string(),
+        relative_path: relative_path.to_string(),
+        file_hash: format!("hash-{project_id}"),
+        file_size: 10,
+        modified_at: "2024-01-01".to_string(),
+        chunk_count: chunks.len(),
+    };
+    let file_id = store.upsert_file(&file).await.unwrap();
+    let rows: Vec<ChunkRow> = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, (content, _))| ChunkRow {
+            id: None,
+            project_id: project_id.to_string(),
+            file_id,
+            chunk_index: i,
+            content: content.to_string(),
+            chunk_type: "text".to_string(),
+            language: None,
+            start_line: i + 1,
+            end_line: i + 1,
+            metadata: serde_json::json!({}),
+        })
+        .collect();
+    let embeddings: Vec<Vec<f32>> = chunks.iter().map(|(_, e)| e.clone()).collect();
+    store
+        .insert_chunks_with_embeddings(&rows, &embeddings, 768)
+        .await
+        .unwrap();
+    file_id
+}
+
+/// Unit vector along e0 with a second component `s`: `[c, s, 0, …]`.
+fn two_dim_unit(c: f32) -> Vec<f32> {
+    let mut v = vec![0.0f32; 768];
+    v[0] = c;
+    v[1] = (1.0 - c * c).sqrt();
+    v
+}
+
+/// Within a single project, vector search must rank candidates strictly by
+/// cosine similarity to the query. The fixture uses axis-aligned unit
+/// embeddings against a query mixing the same axes, so the expected order is
+/// computable by hand (descending query coefficient): the ranking below is
+/// the reference ordering for a single-project corpus, and any change to the
+/// search path must reproduce it exactly.
+#[tokio::test]
+async fn test_vector_search_orders_single_project_by_similarity() {
+    let store = test_store();
+    let basis = |axis: usize| {
+        let mut v = vec![0.0f32; 768];
+        v[axis] = 1.0;
+        v
+    };
+    seed_project_with_embeddings(
+        &store,
+        "golden",
+        "src/golden.rs",
+        &[
+            ("chunk-e0", basis(0)),
+            ("chunk-e1", basis(1)),
+            ("chunk-e2", basis(2)),
+            ("chunk-e3", basis(3)),
+        ],
+    )
+    .await;
+
+    // Coefficients 0.9 > 0.5 > 0.2 > 0.1 against unit basis vectors fix the
+    // expected ranking: cosine similarity to eᵢ is coeffᵢ / |query|.
+    let mut query = vec![0.0f32; 768];
+    query[0] = 0.9;
+    query[1] = 0.5;
+    query[2] = 0.2;
+    query[3] = 0.1;
+
+    let results = store
+        .search_similar("golden", &query, 10, 0.0)
+        .await
+        .unwrap();
+    let contents: Vec<&str> = results.iter().map(|r| r.content.as_str()).collect();
+    assert_eq!(
+        contents,
+        vec!["chunk-e0", "chunk-e1", "chunk-e2", "chunk-e3"],
+        "single-project ordering must follow cosine similarity exactly"
+    );
+
+    // Scores are 1 - distance and must come back in strictly descending
+    // order, matching the hand-computed similarities.
+    let similarities = [0.9f32, 0.5, 0.2, 0.1].map(|c| {
+        let norm = (0.9f32 * 0.9 + 0.5 * 0.5 + 0.2 * 0.2 + 0.1 * 0.1).sqrt();
+        c / norm
+    });
+    for (result, expected) in results.iter().zip(similarities) {
+        assert!(
+            (result.score - expected).abs() < 1e-4,
+            "score {} deviates from expected similarity {expected}",
+            result.score
+        );
+    }
+    for pair in results.windows(2) {
+        assert!(
+            pair[0].score > pair[1].score,
+            "scores must strictly descend: {} then {}",
+            pair[0].score,
+            pair[1].score
+        );
+    }
+}
+
+/// When two projects share one database, a flood of near matches in one
+/// project must not be able to push another project's matches out of the
+/// KNN window: the candidate window is scoped to the queried project before
+/// the top-k cut, mirroring the per-project BM25 statistics. Project A holds
+/// one chunk at cosine 0.9 to the query; project B holds five chunks all
+/// closer than that (cosines 0.99 down to 0.982). With k = 3 a globally
+/// windowed scan returns only B's three nearest rows and A's match is lost;
+/// a per-project window returns A's match.
+#[tokio::test]
+async fn test_vector_window_scopes_candidates_to_the_queried_project() {
+    let store = test_store();
+
+    // Project A: one strong (but not strongest) match at cosine 0.9.
+    seed_project_with_embeddings(
+        &store,
+        "iso-a",
+        "src/alpha.rs",
+        &[("alpha-match", two_dim_unit(0.9))],
+    )
+    .await;
+    // Project B: five closer matches (cosines 0.99 … 0.982) flooding the
+    // global window.
+    let flood: Vec<(String, Vec<f32>)> = [0.99f32, 0.988, 0.986, 0.984, 0.982]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (format!("bravo-{i}"), two_dim_unit(*c)))
+        .collect();
+    let flood_refs: Vec<(&str, Vec<f32>)> =
+        flood.iter().map(|(c, e)| (c.as_str(), e.clone())).collect();
+    seed_project_with_embeddings(&store, "flood-b", "src/bravo.rs", &flood_refs).await;
+
+    let mut query = vec![0.0f32; 768];
+    query[0] = 1.0;
+
+    // Searching the flooded project returns its own three nearest matches.
+    let b_results = store
+        .search_similar("flood-b", &query, 3, 0.0)
+        .await
+        .unwrap();
+    assert_eq!(b_results.len(), 3, "B must fill its own window");
+    assert!(
+        b_results.iter().all(|r| r.content.starts_with("bravo-")),
+        "B's results must all be B's chunks"
+    );
+
+    // Searching project A with the same k must surface A's match: the
+    // window is cut within A's partition, not across the shared table.
+    let a_results = store.search_similar("iso-a", &query, 3, 0.0).await.unwrap();
+    assert_eq!(
+        a_results.len(),
+        1,
+        "A's match must survive the k-cut once the window is project-scoped"
+    );
+    assert_eq!(a_results[0].content, "alpha-match");
+    assert!((a_results[0].score - 0.9).abs() < 1e-4);
+
+    // The score threshold is still applied after the per-project window: a
+    // threshold above A's 0.9 similarity filters the match out entirely.
+    let strict = store
+        .search_similar("iso-a", &query, 3, 0.95)
+        .await
+        .unwrap();
+    assert!(
+        strict.is_empty(),
+        "threshold filter must still apply after per-project windowing"
+    );
+}
+
+/// A project whose corpus holds no vectors searches to an empty result
+/// without error, alongside a populated project in the same database.
+#[tokio::test]
+async fn test_search_on_project_without_vectors_returns_empty() {
+    let store = test_store();
+    let mut query = vec![0.0f32; 768];
+    query[0] = 1.0;
+    seed_project_with_embeddings(
+        &store,
+        "populated",
+        "src/populated.rs",
+        &[("populated-chunk", two_dim_unit(1.0))],
+    )
+    .await;
+    store
+        .create_project(&make_test_project("hollow", "Hollow", "/tmp/hollow"))
+        .await
+        .unwrap();
+
+    let results = store
+        .search_similar("hollow", &query, 5, 0.0)
+        .await
+        .unwrap();
+    assert!(results.is_empty(), "a vectorless project must search empty");
+
+    // The populated sibling is unaffected.
+    let populated = store
+        .search_similar("populated", &query, 5, 0.0)
+        .await
+        .unwrap();
+    assert_eq!(populated.len(), 1);
+    assert_eq!(populated[0].content, "populated-chunk");
+}

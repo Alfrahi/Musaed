@@ -21,7 +21,11 @@ pub(super) async fn search_similar(
 
     let query_bytes: Vec<u8> = padded.iter().flat_map(|f| f.to_le_bytes()).collect();
 
-    // Use sqlite-vec for similarity search with JOIN to get chunk metadata
+    // Use sqlite-vec for similarity search with JOIN to get chunk metadata.
+    // `v.project_id` is a vec0 partition key: the predicate is pushed into
+    // the KNN scan itself, so the top-k window is cut within the queried
+    // project's vectors rather than across the whole shared table (the
+    // vector leg is scoped like the per-project BM25 statistics).
     let sql = r#"
         SELECT
             c.id,
@@ -37,7 +41,7 @@ pub(super) async fn search_similar(
         JOIN chunks c ON c.id = v.chunk_id
         JOIN files f ON f.id = c.file_id
         WHERE v.embedding MATCH ?1
-          AND c.project_id = ?2
+          AND v.project_id = ?2
           AND k = ?3
         ORDER BY v.distance
     "#;

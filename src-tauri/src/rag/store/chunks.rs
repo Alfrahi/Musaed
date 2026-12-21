@@ -148,8 +148,13 @@ pub(super) fn insert_chunks_with_embeddings_in_tx(
         let mut chunk_stmt = tx.prepare(
             "INSERT INTO chunks (project_id, file_id, chunk_index, content, chunk_type, language, start_line, end_line, metadata) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
-        let mut embed_stmt =
-            tx.prepare("INSERT INTO vec_chunks (chunk_id, embedding) VALUES (?1, ?2)")?;
+        // The partition key column must be supplied with every vector: the
+        // KNN scan is partitioned by project, so a vector written without
+        // its project would be invisible to every search. The value is the
+        // same NOT NULL `project_id` the chunk row just carried.
+        let mut embed_stmt = tx.prepare(
+            "INSERT INTO vec_chunks (chunk_id, project_id, embedding) VALUES (?1, ?2, ?3)",
+        )?;
 
         const CANCEL_CHECK_INTERVAL: usize = 100;
         for (i, chunk) in chunks.iter().enumerate() {
@@ -176,7 +181,7 @@ pub(super) fn insert_chunks_with_embeddings_in_tx(
                 let copy_len = embedding.len().min(MAX_EMBEDDING_DIMENSION);
                 padded[..copy_len].copy_from_slice(&embedding[..copy_len]);
                 let bytes: Vec<u8> = padded.iter().flat_map(|f| f.to_le_bytes()).collect();
-                embed_stmt.execute(params![chunk_id, bytes])?;
+                embed_stmt.execute(params![chunk_id, chunk.project_id, bytes])?;
             }
         }
     }

@@ -896,7 +896,13 @@ mod tests {
             let rc = unsafe {
                 rusqlite::ffi::sqlite3_prepare_v2(db, remaining, -1, &mut stmt, &mut tail)
             };
-            assert_eq!(rc, rusqlite::ffi::SQLITE_OK, "element must compile: {sql}");
+            assert_eq!(
+                rc,
+                rusqlite::ffi::SQLITE_OK,
+                "element must compile: {sql} — sqlite says: {}",
+                unsafe { std::ffi::CStr::from_ptr(rusqlite::ffi::sqlite3_errmsg(db)) }
+                    .to_string_lossy()
+            );
 
             if stmt.is_null() {
                 // Only whitespace, comments, or stray semicolons remained;
@@ -926,24 +932,38 @@ mod tests {
 
     #[test]
     fn every_step_element_is_exactly_one_sql_statement() {
-        // `up` elements compile against the pre-chain base schema; `down`
+        // `up` elements compile against the chain state in which they run:
+        // every prior element has already been executed on the fixture
+        // connection, so an element that references a table an earlier step
+        // creates (the RAG vec-rebuild elements read `vec_chunks`, which
+        // v2/v3 create unconditionally) resolves it exactly as it would on
+        // a real database — a static base schema cannot satisfy both the
+        // creating and the referencing elements at once. After counting,
+        // the element is executed so later elements see its effect. `down`
         // elements drop what the ups added, so they compile against the
         // fully migrated schema.
-        let up_conn = create_tokenizer_db();
-        let mut down_conn = create_test_db(MigrationTarget::Conversations);
-        run_migrations(&mut down_conn, MigrationTarget::Conversations, None)
-            .expect("migrated fixture schema");
-
         for target in [MigrationTarget::Conversations, MigrationTarget::Rag] {
+            let chain_conn = create_tokenizer_db();
+            let mut down_conn = create_test_db(MigrationTarget::Conversations);
+            run_migrations(&mut down_conn, MigrationTarget::Conversations, None)
+                .expect("migrated fixture schema");
+
             for step in list_migrations(target) {
                 for element in step.up {
                     assert_eq!(
-                        count_sql_statements(&up_conn, element),
+                        count_sql_statements(&chain_conn, element),
                         1,
                         "{target:?} v{} up element must contain exactly one statement: \
                          {element}",
                         step.version
                     );
+                    chain_conn.execute_batch(element).unwrap_or_else(|e| {
+                        panic!(
+                            "{target:?} v{} up element failed to execute for chain \
+                             emulation: {e}\n{element}",
+                            step.version
+                        )
+                    });
                 }
                 for element in step.down.unwrap_or(&[]) {
                     assert_eq!(
@@ -972,7 +992,9 @@ mod tests {
         // Columns the shipped steps resolve at prepare time (CREATE INDEX,
         // UPDATE targets). Columns that shipped ALTERs add (model, settings,
         // …) must NOT pre-exist here — ADD COLUMN duplicates are rejected at
-        // prepare time.
+        // prepare time. Tables a step creates (vec_chunks, the FTS triggers'
+        // targets) are produced by the chain itself as the statement-count
+        // test executes its elements in order.
         conn.execute_batch(
             "CREATE TABLE conversations (
                 id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT
@@ -991,7 +1013,7 @@ mod tests {
                 id INTEGER PRIMARY KEY, project_id TEXT, relative_path TEXT
             );
              CREATE TABLE chunks (
-                id INTEGER PRIMARY KEY, file_id INTEGER, content TEXT
+                id INTEGER PRIMARY KEY, project_id TEXT, file_id INTEGER, content TEXT
             );
              CREATE VIRTUAL TABLE chunks_fts USING fts5(
                  content, content='chunks', content_rowid='rowid'
