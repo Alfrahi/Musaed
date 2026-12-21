@@ -12,15 +12,24 @@ use tokio::sync::RwLock;
 // ====================== PROJECT MANAGEMENT COMMANDS ======================
 
 #[tauri::command]
-pub async fn cmd_rag_add_project(
+#[allow(clippy::too_many_arguments)] // IPC contract dictates the argument list
+pub async fn cmd_rag_add_project<R: Runtime>(
+    window: tauri::Window<R>,
     name: String,
     path: String,
     embedding_model: String,
     ignore_patterns: Vec<String>,
     state: State<'_, Arc<RwLock<RagStore>>>,
     grants: State<'_, FsAccessGrants>,
-    _app_handle: AppHandle,
+    _app_handle: AppHandle<R>,
 ) -> Result<ApiResponse<RagProject>, String> {
+    if let Err(e) = crate::rate_limiter::check(window.label(), "cmd_rag_add_project") {
+        return Ok(ApiResponse {
+            success: false,
+            data: None,
+            error: Some(e),
+        });
+    }
     let req = projects::AddProjectRequest {
         name,
         path,
@@ -171,10 +180,18 @@ pub async fn cmd_rag_get_file_chunks<R: Runtime>(
 // ====================== FILE LISTING COMMANDS ======================
 
 #[tauri::command]
-pub async fn cmd_rag_list_files(
+pub async fn cmd_rag_list_files<R: Runtime>(
+    window: tauri::Window<R>,
     project_id: String,
     state: State<'_, Arc<RwLock<RagStore>>>,
 ) -> Result<ApiResponse<Vec<FileRecord>>, String> {
+    if let Err(e) = crate::rate_limiter::check(window.label(), "cmd_rag_list_files") {
+        return Ok(ApiResponse {
+            success: false,
+            data: None,
+            error: Some(e),
+        });
+    }
     let req = ListFilesRequest { project_id, state };
     Ok(list_files(req).await)
 }
@@ -182,11 +199,19 @@ pub async fn cmd_rag_list_files(
 // ====================== EMBEDDING MODEL COMMANDS ======================
 
 #[tauri::command]
-pub async fn cmd_rag_set_embedding_model(
+pub async fn cmd_rag_set_embedding_model<R: Runtime>(
+    window: tauri::Window<R>,
     project_id: String,
     model_name: String,
     state: State<'_, Arc<RwLock<RagStore>>>,
 ) -> Result<ApiResponse<bool>, String> {
+    if let Err(e) = crate::rate_limiter::check(window.label(), "cmd_rag_set_embedding_model") {
+        return Ok(ApiResponse {
+            success: false,
+            data: None,
+            error: Some(e),
+        });
+    }
     let req = SetEmbeddingModelRequest {
         project_id,
         model_name,

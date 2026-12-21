@@ -68,11 +68,13 @@ const UNLIMITED_COMMANDS: &[&str] = &[
     "cmd_store_set",
     "cmd_store_save",
     "cmd_store_delete",
-    // RAG project metadata (cheap DB reads/writes, no network)
+    // RAG project metadata (cheap DB reads/writes, no amplification).
+    // Deliberately absent from this group: `cmd_rag_add_project` (fs
+    // canonicalization + insert per call), `cmd_rag_set_embedding_model`
+    // (wipes the project's index on change), and `cmd_rag_list_files`
+    // (DB listing) each carry an explicit per-window policy below instead.
     "cmd_rag_list_projects",
-    "cmd_rag_list_files",
     "cmd_rag_update_project",
-    "cmd_rag_set_embedding_model",
     // Conversation metadata (cheap DB reads/writes)
     "cmd_conversations_list",
     "cmd_conversation_get",
@@ -217,6 +219,38 @@ impl RateLimiter {
             },
         );
 
+        // ── RAG project mutations ────────────────────────────────────────
+        // These amplify per call, so unlike the metadata reads/writes in the
+        // unlimited allowlist they carry explicit windows. The quotas bind
+        // scripted floods, not interactive use: 5 per minute is a sustained
+        // pace of one call every 12 s, while every legitimate add requires a
+        // native folder-picker pass (dialog navigation, naming, submit) and
+        // every legitimate model change is an explicit settings save. Reindex
+        // churn after either action flows through `cmd_rag_index_project`
+        // (its own 2/min policy), never through these commands, so no
+        // legitimate retry loop can exhaust either quota.
+
+        limiter.set_command_config(
+            "cmd_rag_add_project",
+            RateLimitConfig {
+                max_requests: 5,
+                window_ms: 60000, // 5 creations per minute — canonicalize + insert per call
+            },
+        );
+
+        limiter.set_command_config(
+            "cmd_rag_set_embedding_model",
+            RateLimitConfig {
+                max_requests: 5,
+                window_ms: 60000, // 5 changes per minute — each change wipes the
+                                  // project's whole vector index, forcing a
+                                  // full re-embed that is itself capped by the
+                                  // index command's 2/min policy, so even a
+                                  // quota-exhausting burst destroys at most
+                                  // 5 completed indexes per minute
+            },
+        );
+
         limiter.set_command_config(
             "cmd_fs_write_text_file",
             RateLimitConfig {
@@ -260,6 +294,17 @@ impl RateLimiter {
             RateLimitConfig {
                 max_requests: 30,
                 window_ms: 1000, // 30 chunk reads per second — DB scan, up to 100 chunks each
+            },
+        );
+
+        limiter.set_command_config(
+            "cmd_rag_list_files",
+            RateLimitConfig {
+                max_requests: 30,
+                window_ms: 1000, // 30 listings per second — DB listing per project view;
+                                 // browsing a project's files is click-driven
+                                 // (≈1 request per interaction), so the quota
+                                 // only binds scripted floods
             },
         );
 
@@ -710,6 +755,54 @@ mod tests {
                 "expensive command {cmd} must have an explicit rate-limit policy"
             );
         }
+    }
+
+    #[test]
+    fn test_amplifying_rag_commands_have_explicit_policy() {
+        // RAG commands whose per-call cost amplifies (creation canonicalizes
+        // and inserts, a model change wipes the index, the file listing scans
+        // the DB) must each carry an explicit rate-limit config and must not
+        // sit on the unlimited allowlist.
+        let limiter = RateLimiter::new();
+        let amplifying = [
+            "cmd_rag_add_project",
+            "cmd_rag_set_embedding_model",
+            "cmd_rag_list_files",
+        ];
+        for cmd in amplifying {
+            assert!(
+                limiter.command_configs.contains_key(cmd),
+                "amplifying RAG command {cmd} must have an explicit rate-limit policy"
+            );
+            assert!(
+                !UNLIMITED_COMMANDS.contains(&cmd),
+                "amplifying RAG command {cmd} must not be allowlisted as unlimited"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rag_add_project_quota_blocks_sixth_creation_until_the_window_refills() {
+        let (limiter, clock) = limiter_with_fake_clock();
+
+        // Five project creations inside a minute are allowed...
+        for _ in 0..5 {
+            assert!(limiter
+                .check_rate_limit("main", "cmd_rag_add_project")
+                .is_ok());
+        }
+
+        // ...the sixth is refused with the standard rate-limit error code.
+        let err = limiter
+            .check_rate_limit("main", "cmd_rag_add_project")
+            .unwrap_err();
+        assert_eq!(err.code, crate::error_codes::RATE_LIMITED);
+
+        // Once the minute window slides past the burst, creation works again.
+        clock.advance(std::time::Duration::from_millis(60_001));
+        assert!(limiter
+            .check_rate_limit("main", "cmd_rag_add_project")
+            .is_ok());
     }
 
     #[test]
