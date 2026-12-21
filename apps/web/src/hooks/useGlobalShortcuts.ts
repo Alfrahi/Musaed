@@ -38,6 +38,9 @@ export function useGlobalShortcuts() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // OS key-repeat must not retrigger these single-shot actions.
+      if (e.repeat) return;
+
       if ((e.ctrlKey || e.metaKey) && e.key === 'n') {
         e.preventDefault();
         const { sidebarTab } = useUIStore.getState();

@@ -290,4 +290,97 @@ describe('useGlobalShortcuts', () => {
       expect(useUIStore.getState().showAddProject).toBe(false);
     });
   });
+
+  describe('OS key-repeat guard', () => {
+    // Holding a shortcut makes the OS fire a burst of keydown events with
+    // repeat: true after the initial press. Every branch in this handler is a
+    // single-shot action, so a repeat event must never fire it — only the
+    // first (non-repeat) press does.
+    const pressChord = (key: string, repeat = false) =>
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key, ctrlKey: true, metaKey: true, repeat })
+      );
+
+    type RepeatCase = {
+      label: string;
+      setup?: () => void;
+      press: (repeat: boolean) => void;
+      actionFired: () => boolean;
+    };
+
+    const repeatCases: RepeatCase[] = [
+      {
+        label: 'Cmd/Ctrl+N (new conversation)',
+        press: (repeat) => pressChord('n', repeat),
+        actionFired: () => mockActions.createNewConversation.mock.calls.length > 0,
+      },
+      {
+        label: 'Cmd/Ctrl+N (Add Project dialog)',
+        setup: () => useUIStore.setState({ sidebarTab: 'projects' }),
+        press: (repeat) => pressChord('n', repeat),
+        actionFired: () => useUIStore.getState().showAddProject,
+      },
+      {
+        label: 'Cmd/Ctrl+B (sidebar toggle)',
+        press: (repeat) => pressChord('b', repeat),
+        actionFired: () => settingsState.setGlobalSettings.mock.calls.length > 0,
+      },
+      {
+        label: 'Cmd/Ctrl+, (settings modal)',
+        press: (repeat) => pressChord(',', repeat),
+        actionFired: () => useUIStore.getState().activeModal === 'settings',
+      },
+      {
+        label: 'Cmd/Ctrl+L (library modal)',
+        press: (repeat) => pressChord('l', repeat),
+        actionFired: () => useUIStore.getState().activeModal === 'library',
+      },
+      {
+        label: 'Cmd/Ctrl+/ (shortcuts modal)',
+        press: (repeat) => pressChord('/', repeat),
+        actionFired: () => useUIStore.getState().activeModal === 'cheatsheet',
+      },
+      {
+        label: 'Cmd/Ctrl+K (command palette)',
+        press: (repeat) => pressChord('k', repeat),
+        actionFired: () => useUIStore.getState().activeModal === 'commandPalette',
+      },
+      {
+        label: 'Cmd/Ctrl+F (search modal)',
+        press: (repeat) => pressChord('f', repeat),
+        actionFired: () => useUIStore.getState().activeModal === 'search',
+      },
+    ];
+
+    it.each(repeatCases)('$label performs nothing when the keydown is an OS key-repeat', (c) => {
+      c.setup?.();
+      render(<Harness />);
+      c.press(true);
+
+      expect(c.actionFired()).toBe(false);
+    });
+
+    it.each([
+      { label: 'Cmd/Ctrl+,', key: ',', modal: 'settings' },
+      { label: 'Cmd/Ctrl+L', key: 'l', modal: 'library' },
+      { label: 'Cmd/Ctrl+/', key: '/', modal: 'cheatsheet' },
+      { label: 'Cmd/Ctrl+K', key: 'k', modal: 'commandPalette' },
+      { label: 'Cmd/Ctrl+F', key: 'f', modal: 'search' },
+    ])('$label still opens its modal on the initial (non-repeat) press', ({ key, modal }) => {
+      render(<Harness />);
+      pressChord(key);
+
+      expect(useUIStore.getState().activeModal).toBe(modal);
+    });
+
+    it('never stops the stream for an OS key-repeat of Escape', () => {
+      useStreamingStore.setState({
+        activeStreams: { 'conv-active': 'req-1' },
+      });
+      render(<Harness />);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', repeat: true }));
+
+      expect(coordinationMock.abortActiveStream).not.toHaveBeenCalled();
+    });
+  });
 });
