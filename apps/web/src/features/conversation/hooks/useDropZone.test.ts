@@ -8,15 +8,48 @@ import { useDropZone } from './useDropZone';
 // this container is captured at call time).
 const handlerBox: { current: ((event: unknown) => void) | null } = { current: null };
 
+// How many times the produced unlisten function has been invoked.
+let unlistenCallCount = 0;
+
+// When set, listenDragDrop returns a promise that stays pending until
+// `release()` is called — simulating the real async registration so tests
+// can race the cleanup against the not-yet-settled promise.
+const registrationGate: { pending: boolean; release: () => void; reject: boolean } = {
+  pending: false,
+  release: () => {},
+  reject: false,
+};
+
 vi.mock('@/lib/ipc', () => ({
   checkIsTauri: vi.fn(() => true),
   listenDragDrop: (handler: (event: unknown) => void) => {
     handlerBox.current = handler;
-    return () => {
+    const unlisten = () => {
+      unlistenCallCount += 1;
       handlerBox.current = null;
     };
+    if (registrationGate.reject) {
+      return Promise.reject(new Error('transport unavailable'));
+    }
+    if (registrationGate.pending) {
+      return new Promise<typeof unlisten>((resolve) => {
+        registrationGate.release = () => resolve(unlisten);
+      });
+    }
+    return Promise.resolve(unlisten);
   },
 }));
+
+vi.mock('@/lib/logger', () => ({
+  logger: {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  },
+}));
+
+import { logger } from '@/lib/logger';
 
 /**
  * Minimal renderHook helper using @testing-library/react.
@@ -27,13 +60,14 @@ function renderHook<Result>(hook: () => Result) {
     ref.current = hook();
     return null;
   };
-  render(React.createElement(TestComponent));
+  const rendered = render(React.createElement(TestComponent));
   return {
     result: {
       get current() {
         return ref.current!;
       },
     },
+    unmount: rendered.unmount,
   };
 }
 
@@ -55,6 +89,10 @@ function fire(event: unknown) {
 describe('useDropZone', () => {
   beforeEach(() => {
     handlerBox.current = null;
+    unlistenCallCount = 0;
+    registrationGate.pending = false;
+    registrationGate.release = () => {};
+    registrationGate.reject = false;
   });
 
   it('sets isDragOver to true on drag enter', async () => {
@@ -166,5 +204,60 @@ describe('useDropZone', () => {
     handlerBox.current = null;
 
     expect(handlerBox.current).toBeNull();
+  });
+
+  describe('unmount racing the pending registration', () => {
+    it('tears down the late-resolving listener exactly once', async () => {
+      const onDrop = vi.fn();
+      registrationGate.pending = true;
+      const { unmount } = renderHook(() => useDropZone({ onDrop }));
+
+      // Cleanup executes while the registration promise is still pending.
+      unmount();
+
+      // The registration settles AFTER unmount — from here on, the hook
+      // must discard the late listener instead of keeping it registered
+      // for the webview's lifetime.
+      registrationGate.pending = false;
+      registrationGate.release();
+      await waitFor(() => {
+        expect(handlerBox.current).toBeNull();
+      });
+
+      expect(unlistenCallCount).toBe(1);
+    });
+
+    it('never runs the live drop handler after an unmount that raced registration', async () => {
+      const onDrop = vi.fn();
+      registrationGate.pending = true;
+      const { unmount } = renderHook(() => useDropZone({ onDrop }));
+      unmount();
+
+      registrationGate.pending = false;
+      registrationGate.release();
+      await waitFor(() => {
+        expect(handlerBox.current).toBeNull();
+      });
+
+      // The late-registered handler must be dead: a drag event arriving
+      // after the unmount must not reach onDrop (real upload side effects).
+      expect(handlerBox.current).toBeNull();
+      expect(onDrop).not.toHaveBeenCalled();
+    });
+
+    it('a failed registration is logged instead of becoming an unhandled rejection', async () => {
+      const onDrop = vi.fn();
+      registrationGate.reject = true;
+      renderHook(() => useDropZone({ onDrop }));
+
+      await waitFor(() => {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Drag-drop listener registration failed',
+          expect.objectContaining({ error: 'transport unavailable' })
+        );
+      });
+      // The hook still renders a usable (idle) drop zone.
+      expect(onDrop).not.toHaveBeenCalled();
+    });
   });
 });

@@ -9,7 +9,7 @@
 
 use musaed_lib::conversation::store::ConversationStore;
 use musaed_lib::migrations::{
-    cmd_get_migration_status, cmd_run_migrations, rollback_migrations_impl,
+    cmd_get_migration_status, rollback_migrations_impl, run_migrations_impl,
 };
 use std::sync::Arc;
 use tauri::Manager;
@@ -34,14 +34,56 @@ fn managed_store(
 #[tokio::test]
 async fn cmd_run_migrations_executes_against_managed_state() {
     let tmp = TempDir::new().unwrap();
-    let (app, _store) = managed_store(&tmp);
+    let (_app, store) = managed_store(&tmp);
 
-    let state = app.state::<Arc<Mutex<ConversationStore>>>();
-    let resp = cmd_run_migrations(state, "conversations".into(), None)
-        .await
-        .expect("command must execute");
+    let resp = run_migrations_impl(store, "main", "conversations".into(), None).await;
 
     assert!(resp.success, "run_migrations response: {:?}", resp.error);
+}
+
+/// The migration runner's limiter policy is enforced in the run body: once a
+/// window's quota is exhausted, further runs return the standard rate-limit
+/// envelope instead of touching the database. A dedicated window label keeps
+/// this test's burst off the keys any other test (or the boot run) uses.
+#[tokio::test]
+async fn run_migrations_impl_enforces_its_rate_limit_policy() {
+    let tmp = TempDir::new().unwrap();
+    let (_app, store) = managed_store(&tmp);
+
+    for i in 0..10 {
+        let resp = run_migrations_impl(
+            store.clone(),
+            "rate-limit-test",
+            "conversations".into(),
+            None,
+        )
+        .await;
+        assert!(
+            resp.success,
+            "run {i} within the quota must succeed, got: {:?}",
+            resp.error
+        );
+    }
+
+    let refused = run_migrations_impl(
+        store.clone(),
+        "rate-limit-test",
+        "conversations".into(),
+        None,
+    )
+    .await;
+    assert!(!refused.success, "the run past the quota must be refused");
+    let error = refused.error.expect("the refusal must carry the error");
+    assert_eq!(error.code, "RATE_LIMITED", "refusal error: {error:?}");
+
+    // A different window's key is untouched by the exhausted burst.
+    let other_window =
+        run_migrations_impl(store, "other-window", "conversations".into(), None).await;
+    assert!(
+        other_window.success,
+        "another window must be unaffected: {:?}",
+        other_window.error
+    );
 }
 
 #[tokio::test]

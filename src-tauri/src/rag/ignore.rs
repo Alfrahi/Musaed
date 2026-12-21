@@ -121,10 +121,50 @@ pub struct DiscoveredFile {
 /// with zero enumerated entries means the listing itself could not be read
 /// (or the folder is truly empty), a state that must not be interpreted as
 /// corpus removal by callers deciding on deletions.
+///
+/// `walk_error_paths` extends that health signal to PARTIAL failures: a
+/// walk error on a subdirectory (a chmod-000 nested folder, a vanished
+/// directory) removes exactly that subtree's entries from `files` while
+/// leaving the root-level signal healthy, so tracked files under it go
+/// missing from the diff's discovered set. Callers must refuse to delete
+/// tracked paths under these recorded subtrees rather than read their
+/// absence as corpus removal. `walk_degraded` marks the globally ambiguous
+/// shape — errors that carry no path context, or more errors than can be
+/// recorded — where NO absence in the listing can be trusted as evidence of
+/// removal.
 #[derive(Debug, Clone)]
 pub struct DiscoveryOutcome {
     pub files: Vec<DiscoveredFile>,
     pub enumerated_entries: usize,
+    /// Paths of the entries the walker failed to enumerate. Bounded by
+    /// [`MAX_RECORDED_WALK_ERRORS`]; anything beyond it (or an error with no
+    /// path context) trips `walk_degraded` instead.
+    pub walk_error_paths: Vec<PathBuf>,
+    /// True when the listing is too incomplete for ANY absence in it to be
+    /// trusted as evidence that a tracked file was removed.
+    pub walk_degraded: bool,
+}
+
+/// Upper bound on recorded walk-error paths. A listing with more failed
+/// entries than this is treated as globally degraded: scoping deletions to
+/// 64+ subtrees would still trust the rest of a walk that is failing at
+/// scale, and refusing every deletion (the degraded behavior) is the safe
+/// reading of ambiguous evidence.
+const MAX_RECORDED_WALK_ERRORS: usize = 64;
+
+/// Extracts the path an [`ignore::Error`] is associated with, if any. The
+/// crate exposes no accessor: walk errors arrive as nested wrappers
+/// (`WithPath`/`WithDepth` around an `Io`), `Partial` bundles several, and
+/// a detected file loop names the child it could not follow — so unwrap the
+/// wrappers here.
+fn error_path(err: &ignore::Error) -> Option<PathBuf> {
+    match err {
+        ignore::Error::WithPath { path, .. } => Some(path.clone()),
+        ignore::Error::WithDepth { err, .. } => error_path(err),
+        ignore::Error::Partial(errs) => errs.iter().find_map(error_path),
+        ignore::Error::Loop { child, .. } => Some(child.clone()),
+        _ => None,
+    }
 }
 
 /// Walk a project directory respecting ignore patterns.
@@ -188,6 +228,10 @@ pub fn discover_files(
     // near-identical entries. The total count is logged once after the walk
     // so the scale of the failure stays visible.
     let mut walk_error_count: usize = 0;
+    // Where the walk failed, so callers can refuse deletions under the
+    // ambiguous subtrees instead of reading their absence as removal.
+    let mut walk_error_paths: Vec<PathBuf> = Vec::new();
+    let mut walk_degraded: bool = false;
     let walker = builder.build();
 
     for entry in walker {
@@ -280,6 +324,17 @@ pub fn discover_files(
                         e
                     );
                 }
+                // Record where the walk failed so callers can scope their
+                // deletion refusals. Errors without path context (and
+                // overflow past the recorded cap) make the WHOLE listing
+                // ambiguous — absence anywhere in it can no longer be
+                // trusted as evidence of removal.
+                match error_path(&e) {
+                    Some(p) if walk_error_paths.len() < MAX_RECORDED_WALK_ERRORS => {
+                        walk_error_paths.push(p);
+                    }
+                    _ => walk_degraded = true,
+                }
             }
         }
     }
@@ -297,6 +352,8 @@ pub fn discover_files(
     Ok(DiscoveryOutcome {
         files,
         enumerated_entries,
+        walk_error_paths,
+        walk_degraded,
     })
 }
 
@@ -465,6 +522,104 @@ mod tests {
     fn test_discover_nonexistent_path() {
         let result = discover_files(Path::new("/nonexistent/path/12345"), &[]);
         assert!(result.is_err());
+    }
+
+    /// A walk error on a SUBDIRECTORY must be reported on the outcome's
+    /// health signal with the failing entry's path, so callers can refuse
+    /// deletions under it — the partial-listing counterpart of the
+    /// enumerated-entries signal behind the empty-listing rule.
+    #[cfg(unix)]
+    #[test]
+    fn test_discovery_records_the_paths_of_erroring_subtrees() {
+        let dir = setup_test_dir();
+        let locked = dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("hidden.txt"), "unreachable").unwrap();
+        fs::write(dir.join("README.md"), "# Test").unwrap();
+
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
+        // chmod-based scenarios are meaningless when running as root.
+        if fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let outcome = discover_files(&dir, &[]).unwrap();
+
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            outcome
+                .walk_error_paths
+                .iter()
+                .any(|p| p.ends_with("locked")),
+            "the failing subtree's path must be recorded, got {:?}",
+            outcome.walk_error_paths
+        );
+        assert!(
+            !outcome.walk_degraded,
+            "a scoped subtree error must not degrade the whole walk"
+        );
+        // The rest of the listing is unaffected.
+        assert!(
+            outcome.files.iter().any(|f| f.relative_path == "README.md"),
+            "readable entries outside the erroring subtree must still be discovered"
+        );
+    }
+
+    /// A walk failing in MANY places cannot be scoped: beyond the recorded
+    /// cap the listing is globally ambiguous, so the outcome must mark the
+    /// walk degraded instead of implying the rest is trustworthy.
+    #[cfg(unix)]
+    #[test]
+    fn test_discovery_marks_the_walk_degraded_when_errors_exceed_the_recorded_cap() {
+        let dir = setup_test_dir();
+        let cap = MAX_RECORDED_WALK_ERRORS;
+        let mut locked_dirs = Vec::new();
+        for i in 0..cap + 1 {
+            let locked = dir.join(format!("locked_{i}"));
+            fs::create_dir_all(&locked).unwrap();
+            locked_dirs.push(locked);
+        }
+        for locked in &locked_dirs {
+            std::fs::set_permissions(locked, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+                .unwrap();
+        }
+        // chmod-based scenarios are meaningless when running as root.
+        if fs::read_dir(&locked_dirs[0]).is_ok() {
+            for locked in &locked_dirs {
+                std::fs::set_permissions(
+                    locked,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let outcome = discover_files(&dir, &[]).unwrap();
+
+        for locked in &locked_dirs {
+            std::fs::set_permissions(locked, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            outcome.walk_degraded,
+            "more errors than the recorded cap must degrade the walk"
+        );
+        assert_eq!(
+            outcome.walk_error_paths.len(),
+            cap,
+            "the recorded paths must be capped"
+        );
     }
 
     /// The walk-health signal behind the empty-listing rule: a directory

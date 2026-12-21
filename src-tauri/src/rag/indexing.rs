@@ -13,7 +13,7 @@ use crate::rag::store::connection::MAX_EMBEDDING_DIMENSION;
 use crate::rag::store::RagStore;
 use crate::rag::types::{FileRecord, IndexPhase, IndexProgress, ProjectStatus, RawChunk};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::Emitter;
 use tokio::sync::RwLock;
@@ -73,7 +73,11 @@ impl<R: tauri::Runtime> PhaseContext<'_, R> {
 /// listing: the diff phase refuses an empty listing on a tracked,
 /// non-forced run before any deletion is queued (see [`phase_diff`]), so a
 /// corpus replacement is only ever claimed from a listing that actually
-/// saw the project directory.
+/// saw the project directory. Deletions likewise never act on a PARTIALLY
+/// readable listing: tracked files under subtrees the walk failed to
+/// enumerate (or, on a globally degraded walk, any tracked file) are kept
+/// rather than queued, because their absence from the listing is ambiguous
+/// evidence.
 struct DiffOutput {
     files_to_index: Vec<(String, u64, String)>,
     files_to_delete: Vec<i64>,
@@ -332,6 +336,18 @@ fn discover_sync<E: Fn(IndexPhase, usize, usize, String)>(
 /// proceed on an emptied folder; it is the user's deliberate statement
 /// that the corpus is gone. Every other zero-file shape errors out with
 /// the index left untouched.
+///
+/// Subtree-error policy: the same ambiguity applies to a PARTIAL listing.
+/// A walk error on a subdirectory (chmod-000 nested folder, vanished
+/// directory) removes exactly that subtree's entries while the root-level
+/// signal stays healthy, so tracked files under it go missing from the
+/// discovered set without evidence they were really removed. A non-forced
+/// run keeps those rows (warn-logged) instead of queueing them for
+/// deletion; a forced rebuild is the explicit statement that the listing
+/// is the corpus, so it bypasses the refusal — the same escape hatch the
+/// empty-listing rule uses. A globally degraded walk (pathless errors or
+/// more errors than [`MAX_RECORDED_WALK_ERRORS`]) refuses every deletion
+/// on a non-forced run, since no absence in its listing can be trusted.
 async fn phase_diff<R: tauri::Runtime>(
     ctx: &PhaseContext<'_, R>,
     discovered: &DiscoveryOutcome,
@@ -374,6 +390,17 @@ async fn phase_diff<R: tauri::Runtime>(
     let discovered_owned = files.to_vec();
     let cancel = ctx.cancel_token.clone();
     let force = ctx.force;
+    // Deletion-refusal scope derived from the walk's health signal. A
+    // forced rebuild trusts the listing (the user's explicit statement
+    // that it is the corpus); a non-forced run refuses deletions under
+    // erroring subtrees — or everywhere on a degraded walk.
+    let refuse_all_deletions = !force && discovered.walk_degraded;
+    let ambiguous_subtrees: Vec<PathBuf> = if force || discovered.walk_degraded {
+        Vec::new()
+    } else {
+        discovered.walk_error_paths.clone()
+    };
+    let project_root = ctx.project_path.to_path_buf();
     let diff_stats = tokio::task::spawn_blocking(move || -> RagResult<DiffStats> {
         let mut out = DiffStats::default();
 
@@ -415,9 +442,35 @@ async fn phase_diff<R: tauri::Runtime>(
             .iter()
             .map(|f| f.relative_path.clone())
             .collect();
+        let mut skipped_ambiguous: usize = 0;
         for (path, (_, file_id)) in &tracked_map {
-            if !discovered_set.contains(path) {
-                out.files_to_delete.push(*file_id);
+            if discovered_set.contains(path) {
+                continue;
+            }
+            let under_ambiguous_subtree = ambiguous_subtrees
+                .iter()
+                .any(|subtree| project_root.join(path).starts_with(subtree));
+            if refuse_all_deletions || under_ambiguous_subtree {
+                skipped_ambiguous += 1;
+                continue;
+            }
+            out.files_to_delete.push(*file_id);
+        }
+        if skipped_ambiguous > 0 {
+            if refuse_all_deletions {
+                tracing::warn!(
+                    "Refused to delete {} tracked file(s): the walk was globally degraded \
+                     (unscoped or cap-overflowing walk errors), so no absence in the listing \
+                     is trusted as removal; the index rows were left unchanged",
+                    skipped_ambiguous
+                );
+            } else {
+                tracing::warn!(
+                    "Refused to delete {} tracked file(s) under {} unreadable subtree(s) the \
+                     walk could not enumerate; the index rows were left unchanged",
+                    skipped_ambiguous,
+                    ambiguous_subtrees.len()
+                );
             }
         }
         out.tracked_files = tracked_map.len();

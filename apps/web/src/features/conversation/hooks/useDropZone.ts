@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { checkIsTauri, listenDragDrop } from '@/lib/ipc';
+import { logger } from '@/lib/logger';
 
 /**
  * Distinguishes image files from other files by extension.
@@ -44,10 +45,17 @@ export function useDropZone({ onDrop }: UseDropZoneOptions) {
   useEffect(() => {
     if (!checkIsTauri()) return;
 
+    // Set by cleanup; guards both the late-resolving registration and the
+    // handler body (same late-registration teardown pattern as the Tauri
+    // event hooks).
+    let disposed = false;
     let unlisten: (() => void) | undefined;
 
     const setup = async () => {
-      unlisten = await listenDragDrop((event) => {
+      const late = await listenDragDrop((event) => {
+        // Belt-and-braces: a drag event racing the teardown must not touch
+        // state or invoke the consumer's onDrop after unmount.
+        if (disposed) return;
         switch (event.type) {
           case 'enter':
           case 'over':
@@ -75,11 +83,31 @@ export function useDropZone({ onDrop }: UseDropZoneOptions) {
             break;
         }
       });
+
+      // Late-registration teardown: if cleanup already ran while the
+      // registration promise was pending, discard the listener immediately.
+      // Without this, the optional-chain call in cleanup no-oped on the
+      // still-undefined variable and the late assignment left the drag-drop
+      // listener registered for the webview's lifetime — with a live handler
+      // that keeps uploading dropped files after unmount.
+      if (disposed) {
+        late();
+        return;
+      }
+      unlisten = late;
     };
 
-    setup();
+    setup().catch((err: unknown) => {
+      // A failed registration must not surface as an unhandled promise
+      // rejection; the hook simply runs without drag-drop (same convention
+      // as the Tauri event hooks' IPC initialization failure path).
+      logger.error('Drag-drop listener registration failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
 
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);

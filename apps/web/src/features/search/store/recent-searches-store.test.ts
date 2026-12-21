@@ -18,7 +18,11 @@ vi.mock('@/lib/logger', () => ({
   },
 }));
 
-import { useRecentSearchesStore } from './recent-searches-store';
+import {
+  rehydrateRecentSearchesOnce,
+  resetRecentSearchesRehydrationForTests,
+  useRecentSearchesStore,
+} from './recent-searches-store';
 import { installTauriStoreBackend } from '@/tests/support/tauri-store';
 
 const STORE_FILE = 'recent-searches-state.json';
@@ -30,6 +34,7 @@ describe('recent-searches store persisted envelope (round-trip)', () => {
   beforeEach(() => {
     backend = installTauriStoreBackend();
     useRecentSearchesStore.setState({ recentSearches: [] });
+    resetRecentSearchesRehydrationForTests();
   });
 
   it('persists committed searches as a versioned envelope through the storage adapter', async () => {
@@ -81,5 +86,63 @@ describe('recent-searches store persisted envelope (round-trip)', () => {
 
   it('the store version stays at 1 (flat string array, no migration chain)', () => {
     expect(useRecentSearchesStore.persist.getOptions().version).toBe(1);
+  });
+});
+
+describe('recent-searches one-shot session rehydration', () => {
+  let backend: ReturnType<typeof installTauriStoreBackend>;
+
+  beforeEach(() => {
+    backend = installTauriStoreBackend();
+    useRecentSearchesStore.setState({ recentSearches: [] });
+    resetRecentSearchesRehydrationForTests();
+  });
+
+  it('populates the list from the persisted envelope when triggered', async () => {
+    backend.seed(STORE_FILE, STORE_KEY, {
+      state: { recentSearches: ['restored one', 'restored two'] },
+      version: 1,
+    });
+
+    rehydrateRecentSearchesOnce();
+
+    await vi.waitFor(() => {
+      expect(useRecentSearchesStore.getState().recentSearches).toEqual([
+        'restored one',
+        'restored two',
+      ]);
+    });
+  });
+
+  it('reads storage at most once per session no matter how often it is called', async () => {
+    const rehydrateSpy = vi.spyOn(useRecentSearchesStore.persist, 'rehydrate');
+
+    rehydrateRecentSearchesOnce();
+    rehydrateRecentSearchesOnce();
+    rehydrateRecentSearchesOnce();
+
+    await vi.waitFor(() => expect(rehydrateSpy).toHaveBeenCalledTimes(1));
+  });
+
+  it('a second call after the first does not clobber in-memory writes made meanwhile', async () => {
+    backend.seed(STORE_FILE, STORE_KEY, {
+      state: { recentSearches: ['from storage'] },
+      version: 1,
+    });
+
+    rehydrateRecentSearchesOnce();
+    await vi.waitFor(() => {
+      expect(useRecentSearchesStore.getState().recentSearches).toEqual(['from storage']);
+    });
+
+    // The user searches while the session continues; the write persists.
+    useRecentSearchesStore.getState().addRecentSearch('typed during session');
+
+    rehydrateRecentSearchesOnce();
+
+    expect(useRecentSearchesStore.getState().recentSearches).toEqual([
+      'typed during session',
+      'from storage',
+    ]);
   });
 });

@@ -51,9 +51,25 @@ vi.mock('@/store/conversation-store', () => ({
 
 // ── Import after mocks are hoisted ─────────────────────────────────────────
 import SearchModal from './SearchModal';
+// The REAL recent-searches store: the modal owns its persisted rehydration,
+// and in this non-Tauri mock environment (checkIsTauri → false) the storage
+// adapter reads localStorage, so rehydration can be exercised end-to-end.
+import {
+  resetRecentSearchesRehydrationForTests,
+  useRecentSearchesStore,
+} from '../store/recent-searches-store';
+
+// Call-through spy on the store's persisted rehydration. Module scope so
+// `vi.clearAllMocks()` in beforeEach resets its call count per test.
+const rehydrateSpy = vi.spyOn(useRecentSearchesStore.persist, 'rehydrate');
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // Reset the real store's in-memory state and any seeded storage so the
+  // persisted-rehydration tests start from a fresh "after restart" state.
+  useRecentSearchesStore.setState({ recentSearches: [] });
+  resetRecentSearchesRehydrationForTests();
+  localStorage.clear();
   // Reset mock state between tests
   useMessageSearchMock.query = '';
   useMessageSearchMock.setQuery = vi.fn((q: string) => {
@@ -274,6 +290,29 @@ describe('SearchModal', () => {
 
       expect(setCurrentConversationIdMock).toHaveBeenCalledWith('c2');
       expect(onClose).toHaveBeenCalled();
+    });
+  });
+
+  describe('persisted recent searches', () => {
+    it('rehydrates the persisted list from storage when the modal mounts', async () => {
+      // The persisted envelope a previous session wrote (the adapter's
+      // non-Tauri fallback reads localStorage in this mock environment).
+      localStorage.setItem(
+        'musaed-recent-searches-storage',
+        JSON.stringify({ state: { recentSearches: ['persisted query'] }, version: 1 })
+      );
+
+      render(<SearchModal isOpen onClose={vi.fn()} />);
+
+      await waitFor(() => expect(screen.getByText('persisted query')).toBeInTheDocument());
+    });
+
+    it('triggers the persisted rehydration exactly once across modal reopen', async () => {
+      const first = render(<SearchModal isOpen onClose={vi.fn()} />);
+      first.unmount();
+      render(<SearchModal isOpen onClose={vi.fn()} />);
+
+      await waitFor(() => expect(rehydrateSpy).toHaveBeenCalledTimes(1));
     });
   });
 });

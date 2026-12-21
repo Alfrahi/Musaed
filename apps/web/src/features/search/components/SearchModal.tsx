@@ -8,7 +8,10 @@ import { useSetCurrentConversationId } from '@/store/conversation-store';
 import { ModalLayout, InlineError } from '@/components/ui';
 import { Button } from '@/components/ui/button';
 import { useMessageSearch } from '../hooks/useMessageSearch';
-import { useRecentSearchesStore } from '../store/recent-searches-store';
+import {
+  rehydrateRecentSearchesOnce,
+  useRecentSearchesStore,
+} from '../store/recent-searches-store';
 import type { MessageSearchResult } from '@musaed/contracts';
 
 interface SearchModalProps {
@@ -342,6 +345,15 @@ const SearchModal = ({ isOpen, onClose }: SearchModalProps) => {
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [activeIndex, setActiveIndex] = useState(0);
+
+  // First mount reads the persisted recent searches back into the store.
+  // The store skips the boot hydration gate by design (it is feature-private
+  // and the gate owns exactly the four global stores), so this is its only
+  // rehydrate trigger; the callee is once-per-session, so later mounts are
+  // no-ops.
+  useEffect(() => {
+    rehydrateRecentSearchesOnce();
+  }, []);
 
   useEffect(() => {
     if (isOpen && inputRef.current) {

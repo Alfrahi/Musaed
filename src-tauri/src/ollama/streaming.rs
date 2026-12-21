@@ -4,12 +4,14 @@
 //! from Ollama's chat endpoint and emits tokens via a [`TokenSink`].
 //!
 //! Terminal-state contract for the chat loop: every abnormal stream end — a
-//! transport read error, or a clean EOF arriving before the `done` completion
-//! marker — emits exactly one error event through the sink before returning,
-//! so the frontend tears down immediately instead of waiting for its
-//! inactivity watchdog. Cancellation and a normal end (the `done` marker was
-//! seen) finish silently; the idle timeout and Ollama error lines keep their
-//! existing single-emission behavior.
+//! transport read error, a clean EOF arriving before the `done` completion
+//! marker, an idle timeout, or an Ollama error line — emits exactly one
+//! error event through the sink before returning, so the frontend tears down
+//! immediately instead of waiting for its inactivity watchdog. Cancellation
+//! and any event after the `done` marker was seen finish silently: the
+//! frontend resolves the stream at its terminal event, so a second terminal
+//! event would fall through to the unattributed-error path there (spurious
+//! toast + flush-all of the other live streams).
 //!
 //! `TokenSink` abstracts where emitted tokens/errors go so the streaming path
 //! is integration-testable without a Tauri runtime. Production code constructs
@@ -152,7 +154,10 @@ impl OllamaChatLine {
 /// - Cancellation: returns as soon as `cancel_token` fires; no error is
 ///   emitted (the abort path owns the frontend teardown).
 /// - Idle timeout: if no line arrives within `idle_timeout`, emits a
-///   `STREAM_IDLE_TIMEOUT` error and returns. Production callers pass
+///   `STREAM_IDLE_TIMEOUT` error and returns — unless the `done` marker was
+///   already delivered or the request was cancelled, in which case the
+///   timeout is an epilogue to an already-resolved stream and stays silent.
+///   Production callers pass
 ///   [`STREAM_IDLE_TIMEOUT_SECS`](crate::shared::STREAM_IDLE_TIMEOUT_SECS);
 ///   passing it as a parameter keeps the function testable without depending
 ///   on a multi-minute constant.
@@ -161,7 +166,8 @@ impl OllamaChatLine {
 /// - Stream end (`None`): emits a `NETWORK_ERROR` terminal error when EOF
 ///   arrives before the `done` marker; after the marker this is the normal
 ///   end and stays silent.
-/// - Ollama error line (`{"error": ...}`): emits the error and returns.
+/// - Ollama error line (`{"error": ...}`): emits the error and returns —
+///   with the same post-done/cancellation silence as the other arms.
 ///
 /// The absolute timeout (`STREAM_ABSOLUTE_TIMEOUT_SECS`) is **not** enforced
 /// here; the caller wraps this future in `tokio::time::timeout` (see
@@ -184,9 +190,10 @@ pub async fn process_chat_stream<S: TokenSink + ?Sized>(
 
     // Set once a token carrying `done: true` has been emitted. The completion
     // marker is the stream's normal terminal event; once it has been
-    // delivered, any later transport failure or EOF is an epilogue to an
-    // already-terminated stream and must stay silent, so the frontend never
-    // receives a second terminal outcome for one stream.
+    // delivered, any later transport failure, EOF, idle timeout, or Ollama
+    // error line is an epilogue to an already-terminated stream and must
+    // stay silent, so the frontend never receives a second terminal outcome
+    // for one stream.
     let mut saw_done = false;
 
     loop {
@@ -206,10 +213,18 @@ pub async fn process_chat_stream<S: TokenSink + ?Sized>(
                             Ok(line_data) => {
                                 if let Some(err) = line_data.error.0.as_ref() {
                                     let msg = err.as_str().map(str::to_owned).unwrap_or_else(|| err.to_string());
-                                    sink.emit_error(
-                                        &BackendError::new(error_codes::OLLAMA_ERROR, msg)
-                                            .with_request_id(request_id.to_string()),
-                                    );
+                                    // An error line after the done marker is
+                                    // an epilogue to an already-terminated
+                                    // stream (the frontend resolved it at the
+                                    // marker and no longer tracks the request
+                                    // id) — a second terminal event would be
+                                    // treated as unattributed there.
+                                    if !saw_done && !cancel_token.is_cancelled() {
+                                        sink.emit_error(
+                                            &BackendError::new(error_codes::OLLAMA_ERROR, msg)
+                                                .with_request_id(request_id.to_string()),
+                                        );
+                                    }
                                     break;
                                 }
 
@@ -266,10 +281,16 @@ pub async fn process_chat_stream<S: TokenSink + ?Sized>(
                     }
                     Err(_) => {
                         tracing::warn!("Idle timeout on stream for request_id: {}", request_id);
-                        sink.emit_error(
-                            &BackendError::new(error_codes::STREAM_IDLE_TIMEOUT, "No data received for too long")
-                                .with_request_id(request_id.to_string()),
-                        );
+                        // A timeout after the done marker means the server
+                        // (or a proxy) held the completed response open
+                        // without data — the stream is already resolved and
+                        // must not receive a second terminal event.
+                        if !saw_done && !cancel_token.is_cancelled() {
+                            sink.emit_error(
+                                &BackendError::new(error_codes::STREAM_IDLE_TIMEOUT, "No data received for too long")
+                                    .with_request_id(request_id.to_string()),
+                            );
+                        }
                         break;
                     }
                 }

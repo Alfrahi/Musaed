@@ -187,6 +187,19 @@ impl RateLimiter {
             },
         );
 
+        // Migration runs are idempotent (at-target early-return) and the
+        // checksum-verified walk is bounded by the shipped chain, so a burst
+        // costs disk I/O + write-batcher lock contention, not integrity.
+        // 10/min still binds a scripted flood while leaving ample headroom
+        // for the boot run plus settings-triggered re-checks.
+        limiter.set_command_config(
+            "cmd_run_migrations",
+            RateLimitConfig {
+                max_requests: 10,
+                window_ms: 60000, // 10 runs per minute — bounded, non-destructive
+            },
+        );
+
         limiter.set_command_config(
             "cmd_conversations_clear",
             RateLimitConfig {
@@ -779,6 +792,49 @@ mod tests {
                 "amplifying RAG command {cmd} must not be allowlisted as unlimited"
             );
         }
+    }
+
+    #[test]
+    fn test_run_migrations_has_an_explicit_policy_and_is_not_allowlisted() {
+        // The migration runner is the only registered command that was in
+        // neither bucket: no policy, no allowlist entry, and a handler that
+        // never called the limiter — so even the missing-policy warning could
+        // not see the gap. It now carries an explicit window (bounded,
+        // non-destructive I/O), and must never sit on the unlimited
+        // allowlist alongside it.
+        let limiter = RateLimiter::new();
+        assert!(
+            limiter.command_configs.contains_key("cmd_run_migrations"),
+            "cmd_run_migrations must have an explicit rate-limit policy"
+        );
+        assert!(
+            !UNLIMITED_COMMANDS.contains(&"cmd_run_migrations"),
+            "cmd_run_migrations must not be allowlisted as unlimited"
+        );
+    }
+
+    #[test]
+    fn test_run_migrations_quota_blocks_eleventh_run_until_the_window_refills() {
+        let (limiter, clock) = limiter_with_fake_clock();
+
+        // Ten migration runs inside a minute are allowed...
+        for _ in 0..10 {
+            assert!(limiter
+                .check_rate_limit("main", "cmd_run_migrations")
+                .is_ok());
+        }
+
+        // ...the eleventh is refused with the standard rate-limit error code.
+        let err = limiter
+            .check_rate_limit("main", "cmd_run_migrations")
+            .unwrap_err();
+        assert_eq!(err.code, crate::error_codes::RATE_LIMITED);
+
+        // Once the minute window slides past the burst, runs work again.
+        clock.advance(std::time::Duration::from_millis(60_001));
+        assert!(limiter
+            .check_rate_limit("main", "cmd_run_migrations")
+            .is_ok());
     }
 
     #[test]

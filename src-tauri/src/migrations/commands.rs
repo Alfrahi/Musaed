@@ -68,15 +68,46 @@ pub struct MigrationInfo {
 /// Run migrations for a target database
 #[tauri::command]
 pub async fn cmd_run_migrations(
+    window: tauri::Window,
     conversation_store: State<'_, Arc<Mutex<ConversationStore>>>,
     target: String,
     target_version: Option<u32>,
 ) -> Result<ApiResponse<RunMigrationsResponse>, String> {
+    Ok(run_migrations_impl(
+        conversation_store.inner().clone(),
+        window.label(),
+        target,
+        target_version,
+    )
+    .await)
+}
+
+/// Run body, decoupled from the `tauri::Window` so it is callable in tests
+/// with managed state alone (mirrors [`rollback_migrations_impl`]).
+///
+/// The limiter check lives here (not in the command wrapper) so the policy
+/// is enforced for every caller of the body. The command is idempotent and
+/// its work is bounded by the shipped chain, so the window is generous —
+/// this binds a scripted flood's disk I/O and write-batcher lock
+/// contention, not interactive use.
+pub async fn run_migrations_impl(
+    conversation_store: Arc<Mutex<ConversationStore>>,
+    window_label: &str,
+    target: String,
+    target_version: Option<u32>,
+) -> ApiResponse<RunMigrationsResponse> {
+    if let Err(e) = crate::rate_limiter::check(window_label, "cmd_run_migrations") {
+        return ApiResponse {
+            success: false,
+            data: None,
+            error: Some(e),
+        };
+    }
     let request = RunMigrationsRequest {
         target,
         target_version,
     };
-    Ok(crate::migrations::service::run(conversation_store.inner().clone(), request).await)
+    crate::migrations::service::run(conversation_store, request).await
 }
 
 /// Rollback to a previous version

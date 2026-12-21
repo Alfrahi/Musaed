@@ -1643,3 +1643,111 @@ async fn process_chat_stream_connection_drop_mid_stream_surfaces_error() {
         }
     }
 }
+
+// ── streaming: post-done epilogue events must stay silent ──────────
+//
+// The frontend resolves a stream at its terminal event and drops the
+// request id from its active registry; a SECOND terminal event for the
+// same stream then falls through to the unattributed-error path (spurious
+// toast + flush-all of every OTHER live stream). A server (or proxy) that
+// keeps a COMPLETED response open — or sends an Ollama error line after
+// the done marker — must therefore never produce that second terminal
+// event: once `done` was seen, every later abnormal end is an epilogue to
+// an already-terminated stream.
+
+#[tokio::test]
+async fn process_chat_stream_idle_timeout_after_done_marker_stays_silent() {
+    // No setup() — doesn't touch REQUEST_CACHE.
+    let mut server = mockito::Server::new_async().await;
+
+    // The done marker arrives, then the (non-standard) server holds the
+    // completed response open without sending anything: 500ms of silence
+    // against a 250ms idle window (the wide margin keeps the done token's
+    // arrival safely inside the window even under loaded CI schedulers).
+    let done_line = serde_json::json!({
+        "model": "llama3",
+        "message": {"role": "assistant", "content": "final"},
+        "done": true
+    });
+    let chunks: Vec<(String, u64)> = vec![(
+        format!("{}\n", serde_json::to_string(&done_line).unwrap()),
+        500,
+    )];
+
+    let response = mock_chat_response_chunked(&mut server, chunks).await;
+
+    let (token_tx, mut token_rx) = mpsc::unbounded_channel();
+    let (error_tx, mut error_rx) = mpsc::unbounded_channel();
+    let sink = ChannelSink { token_tx, error_tx };
+    let cancel_token = CancellationToken::new();
+    let mut token_count: u64 = 0;
+
+    process_chat_stream(
+        &sink,
+        "test-req-idle-after-done",
+        response,
+        &cancel_token,
+        Duration::from_millis(250),
+        &mut token_count,
+    )
+    .await;
+
+    let done = token_rx
+        .try_recv()
+        .expect("the done token should be emitted");
+    assert!(done.done, "the emitted token must carry the done marker");
+    assert_eq!(token_count, 1);
+
+    assert!(
+        error_rx.try_recv().is_err(),
+        "an idle timeout after the done marker is an epilogue to an already-resolved stream and must stay silent"
+    );
+}
+
+#[tokio::test]
+async fn process_chat_stream_ollama_error_line_after_done_marker_stays_silent() {
+    // No setup() — doesn't touch REQUEST_CACHE.
+    let mut server = mockito::Server::new_async().await;
+
+    let tokens = vec![
+        serde_json::json!({
+            "model": "llama3",
+            "message": {"role": "assistant", "content": "final"},
+            "done": true
+        }),
+        // A non-standard post-done error line: the stream already delivered
+        // its terminal marker, so this must not surface as a second error.
+        serde_json::json!({
+            "error": "post-done backend hiccup"
+        }),
+    ];
+
+    let body = ndjson_body(&tokens);
+    let response = mock_chat_response(&mut server, &body).await;
+
+    let (token_tx, mut token_rx) = mpsc::unbounded_channel();
+    let (error_tx, mut error_rx) = mpsc::unbounded_channel();
+    let sink = ChannelSink { token_tx, error_tx };
+    let cancel_token = CancellationToken::new();
+    let mut token_count: u64 = 0;
+
+    process_chat_stream(
+        &sink,
+        "test-req-error-after-done",
+        response,
+        &cancel_token,
+        Duration::from_millis(500),
+        &mut token_count,
+    )
+    .await;
+
+    let done = token_rx
+        .try_recv()
+        .expect("the done token should be emitted");
+    assert!(done.done, "the emitted token must carry the done marker");
+
+    assert!(
+        error_rx.try_recv().is_err(),
+        "an Ollama error line after the done marker is an epilogue to an already-resolved stream and must stay silent"
+    );
+}

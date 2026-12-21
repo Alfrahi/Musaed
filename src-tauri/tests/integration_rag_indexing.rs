@@ -1459,6 +1459,128 @@ async fn test_unreadable_project_root_fails_run_and_preserves_index() {
     );
 }
 
+/// A walk error on a project SUBDIRECTORY (chmod-000 nested folder) removes
+/// that subtree's entries from the discovery listing while the root-level
+/// health signal stays healthy. The tracked files under the failing subtree
+/// are then missing from the diff's discovered set — but that absence is
+/// ambiguous evidence (the files may still exist on disk), so a non-forced
+/// run must NOT queue them for deletion. The run itself still completes:
+/// files outside the erroring subtree diff and index normally, and the
+/// ambiguous rows are left in place (deleting them is recoverable via a
+/// later re-index once the subtree is readable again, while a wrongful
+/// deletion silently drops them from search until then).
+#[tokio::test]
+async fn test_unreadable_subdirectory_refuses_stale_deletions_of_tracked_files() {
+    let tmp = TempDir::new().unwrap();
+    let store = test_store(&tmp);
+    let dir = project_dir(&tmp);
+    let dir_str = dir.to_str().unwrap().to_string();
+    let proj_id = create_project(&store, "subtree", &dir_str, "test-model", &[]).await;
+
+    // One file at the root, two inside a nested folder.
+    create_text_files(&dir, 1, "doc");
+    let subdir = dir.join("docs");
+    std::fs::create_dir_all(&subdir).unwrap();
+    for name in ["nested_a", "nested_b"] {
+        std::fs::write(
+            subdir.join(format!("{name}.txt")),
+            format!("Content of {name}.\n"),
+        )
+        .expect("Failed to write nested file");
+    }
+
+    let (server, _mock) = mock_embed_server(768).await;
+    let url = mock_url(&server);
+
+    run_pipeline(
+        &store,
+        &proj_id,
+        &dir_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await
+    .expect("initial index must succeed");
+
+    let tracked_before: std::collections::HashMap<String, String> = {
+        store
+            .read()
+            .await
+            .get_project_files(&proj_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.relative_path, f.file_hash))
+            .collect()
+    };
+    assert_eq!(tracked_before.len(), 3, "1 root + 2 nested files tracked");
+
+    // Drop read permission on the nested folder only; the root stays fully
+    // readable, so the run's root-level health signal is healthy.
+    std::fs::set_permissions(&subdir, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    // chmod-based scenarios are meaningless when running as root: the mode
+    // does not restrict the listing there, so the scenario cannot be
+    // exercised on this machine.
+    if std::fs::read_dir(&subdir).is_ok() {
+        std::fs::set_permissions(&subdir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        return;
+    }
+
+    let result = run_pipeline(
+        &store,
+        &proj_id,
+        &dir_str,
+        "test-model",
+        &url,
+        false,
+        &[],
+        Arc::new(CancellationToken::new()),
+    )
+    .await;
+
+    // Restore access before any further store work so cleanup succeeds.
+    std::fs::set_permissions(&subdir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    result.expect("a subdirectory walk error must not fail the run");
+
+    // The ambiguous rows survive: the unreadable subtree's files were not in
+    // the listing, but their absence must not be read as corpus removal.
+    let s = store.read().await;
+    let files = s.get_project_files(&proj_id).await.unwrap();
+    assert_eq!(
+        files.len(),
+        3,
+        "tracked files under the unreadable subtree must survive the re-index"
+    );
+    for file in &files {
+        assert_eq!(
+            &file.file_hash,
+            tracked_before
+                .get(&file.relative_path)
+                .expect("same file set"),
+            "file {} must keep its hash",
+            file.relative_path
+        );
+        assert!(
+            !s.get_file_chunks(file.id.unwrap())
+                .await
+                .unwrap()
+                .is_empty(),
+            "chunks of {} must survive",
+            file.relative_path
+        );
+    }
+    let stats = s.get_project_stats(&proj_id).await.unwrap();
+    assert_eq!(
+        stats.file_count, 3,
+        "the refused deletions must keep the tracked aggregate intact"
+    );
+}
+
 /// A readable project folder that holds no indexable files while the index
 /// still tracks files is ambiguous — the folder may have been emptied, or
 /// the listing may not have been readable. A non-forced run must refuse to
